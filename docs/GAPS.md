@@ -22,6 +22,17 @@ Everything else in [ARCHITECTURE.md](ARCHITECTURE.md) is exercised by
 | ChatGPT desktop, Claude / ChatGPT mobile | **Gap.** Need a public HTTPS URL, i.e. a tunnel the user runs in front of `accordd` plus `--allow-host` / `--allow-origin`. Unverified. ChatGPT connectors may not accept a static bearer token (OAuth or no auth only), in which case this route does not work. |
 | MCP protocol versions | rmcp 3.13, stateless mode. Tests negotiate via `initialize`; the 2026-07-28 protocol path (`server/discover`) is not exercised. |
 
+## Plans and configuration
+
+| item | status |
+|---|---|
+| Configuration tools in real apps | **Never used by a real app or model.** The tools, their descriptions and the `build_plan` prompt are exercised only by a hand-written MCP client (`crates/accord-mcp/tests/config_tools.rs`, systest catalogue checks). Whether a model writes a valid plan from the descriptions alone is untested. |
+| `accord-plan-author` skill | **Never loaded in the Claude app or Claude Code.** `accord skill install` writes the file and `accord skill export` writes a stored zip that passes `unzip -t`; whether the Claude app accepts that zip, and whether the skill triggers, is unverified. |
+| Cross-process locking | `ConfigRepo` serialises with a process mutex plus a file lock in `.git`; two processes on one repository (e.g. `accordd` and a test opening the same home) are untested. Hand edits racing a save are committed by whichever operation syncs next. |
+| Comments | Saving a plan, selector or the skills keeps the YAML as written. Per-project saves (`accord_save_project`, `accord project set`, the per-project form) rewrite `projects.yaml` from its parsed form, dropping comments in that file. |
+| Web editor | Tested in headless Chromium (Playwright) against `accord-ui-dev` and against a real `accordd`; not in Safari or Firefox, and never on a Mac. `accord ui --open` (`open` / `xdg-open`) is not tested. |
+| Project form | Covers `name`, `repo`, `plan`, `notes` and selector overrides; `projects.yaml` has no per-project difficulty or skip fields, so neither does the form. |
+
 ## Workers
 
 | item | status |

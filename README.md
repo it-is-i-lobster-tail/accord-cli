@@ -60,6 +60,9 @@ Support/Accord` on macOS, `~/.local/share/accord` elsewhere, or `$ACCORD_HOME`.
   in front of the port and start `accordd --allow-host <tunnel host>
   --allow-origin <app origin>`. Unverified; see docs/GAPS.md.
 
+Every connected app gets the same user tools: objectives, the board,
+questions, and the plan configuration tools (see [Plans](#plans)).
+
 ## Use
 
 Ask the app to start an objective, then follow it on the board and answer the
@@ -79,6 +82,60 @@ agents' questions. Main tools and the same operations in the terminal:
 
 Output is JSON (`--pretty` for tables). Mutating commands take `--request-id`
 (generated and printed when absent); reuse it only to retry the identical call.
+
+## Plans
+
+A plan says which phases an objective runs, which agents do and check each
+one, how many review rounds they get and when you are asked. Accord ships
+`full`, `standard` and `quick`; your own plans, `selector.yaml` (which plan
+and difficulty a new objective gets) and `projects.yaml` (per-repository
+defaults) live in a Git repository at `<data>/config`. Every save is a
+commit; edits you make there by hand are committed on the next read. Format
+and rules: [docs/PLANS.md](docs/PLANS.md).
+
+```sh
+accord plan init                    # write the built-ins + a commented selector.yaml to edit
+accord --pretty plan list           # name, source, valid, phases, use when
+accord plan show standard > my.yaml # edit my.yaml (set name: my), then:
+accord plan validate my.yaml        # problems with path, line and column; exit 1 if invalid
+accord --pretty plan preview my     # the plan resolved at each difficulty
+accord plan save my.yaml -m "why"   # validate and commit
+accord --pretty plan history        # commits; plan diff <commit>; plan rollback <commit> [--file F]
+accord project set site --repo ~/src/site --plan quick --notes "Static site"
+accord selector show                # selector.yaml (save with: accord selector save FILE)
+```
+
+**Web editor.** `accord ui` prints `http://127.0.0.1:<port>/ui/#token=…`;
+`accord ui --open` opens it. The link carries your user token in the URL
+fragment (not sent to the server): anyone with it can change your
+configuration, so do not share it. The editor has form and YAML views kept in
+step, live validation, a per-difficulty preview, per-project editing and
+History with one-click rollback.
+
+**Let the app write plans.** Apps connected to Accord get the configuration
+tools (`accord_plan_guide`, `accord_validate_plan`, `accord_preview_plan`,
+`accord_save_plan`, …) and the MCP prompt `build_plan`. For Claude, also
+install the shipped skill `accord-plan-author`:
+
+```sh
+accord skill install          # writes ~/.claude/skills/accord-plan-author/SKILL.md (Claude Code)
+accord skill export           # accord-plan-author.zip, to upload in the Claude app (Settings → Capabilities → Skills)
+accord skill show             # print it
+```
+
+Then ask, e.g., "make me an Accord plan for documentation changes".
+
+**Per-project plans.** Either record the default in Accord (`accord project
+set …`, used whenever an objective's repository matches) or tell the app in
+its project instructions, e.g. in a Claude or ChatGPT project:
+
+> This project is the repository /Users/me/src/site. When you start Accord
+> objectives here, pass `plan: quick` for content edits and `plan: standard`
+> for template or build changes. Call `accord_get_project` with the repo path
+> first and follow its notes.
+
+A plan given when the objective starts beats the project's entry, which
+beats `selector.yaml`.
 
 ## How work flows
 

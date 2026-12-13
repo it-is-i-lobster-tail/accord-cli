@@ -168,10 +168,21 @@ function previewTab() {
 
 /**
  * The server's JSON sorts mapping keys; put `agents` back in the order the
- * YAML lists them (block style), so form edits do not reorder the file.
+ * YAML lists them, so form edits do not reorder the file. `order` is the
+ * server's `agent_order` (authoritative); without it the block-style YAML is
+ * scanned.
  */
-export function keepAgentOrder(model, yaml) {
+export function keepAgentOrder(model, yaml, order) {
   if (!model || !model.agents || typeof model.agents !== 'object' || Array.isArray(model.agents)) return model;
+  const names = Array.isArray(order) ? order.slice() : scanAgentOrder(yaml);
+  const ordered = {};
+  for (const n of names) if (n in model.agents) ordered[n] = model.agents[n];
+  for (const [k, v] of Object.entries(model.agents)) if (!(k in ordered)) ordered[k] = v;
+  model.agents = ordered;
+  return model;
+}
+
+function scanAgentOrder(yaml) {
   const names = [];
   let inAgents = false;
   let indent = -1;
@@ -183,11 +194,7 @@ export function keepAgentOrder(model, yaml) {
     if (indent < 0) indent = m[1].length;
     if (m[1].length === indent) names.push(m[2].replace(/^["']|["']$/g, ''));
   }
-  const ordered = {};
-  for (const n of names) if (n in model.agents) ordered[n] = model.agents[n];
-  for (const [k, v] of Object.entries(model.agents)) if (!(k in ordered)) ordered[k] = v;
-  model.agents = ordered;
-  return model;
+  return names;
 }
 
 function newPlanModel() {
@@ -216,7 +223,7 @@ export async function planEditor(main, name, params) {
       let model;
       if (params.get('from')) {
         const src = await api.plan(params.get('from'));
-        model = src.parsed ? structuredClone(src.parsed) : newPlanModel();
+        model = src.parsed ? keepAgentOrder(structuredClone(src.parsed), src.yaml, src.agent_order) : newPlanModel();
         model.name = `${params.get('from')}-copy`;
       } else {
         model = newPlanModel();
@@ -225,7 +232,7 @@ export async function planEditor(main, name, params) {
       }
       const yaml = emit('plan', model);
       const v = await api.validatePlan(yaml);
-      doc = { yaml, parsed: v.parsed, problems: v.problems };
+      doc = { yaml, parsed: v.parsed, problems: v.problems, agent_order: v.agent_order };
     } else {
       doc = await api.plan(name);
       const list = await api.plans();
@@ -259,6 +266,7 @@ export async function planEditor(main, name, params) {
     yaml: doc.yaml,
     parsed: doc.parsed,
     problems: doc.problems,
+    agentOrder: doc.agent_order,
     dirty: isNew,
     validate: (y) => api.validatePlan(y),
     normalize: keepAgentOrder,

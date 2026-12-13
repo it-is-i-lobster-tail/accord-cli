@@ -42,12 +42,94 @@ export async function saveFlow({ file, note, save }) {
   try {
     const r = await save(message.trim() || undefined);
     toast(`Saved · commit ${shortId(r.commit)}`, 'success');
+    refreshStatus();
     return r;
   } catch (e) {
     if (e.problems && e.problems.length) toast(`Not saved: ${e.problems.length} problem${e.problems.length === 1 ? '' : 's'} — ${e.problems[0].message}`, 'error');
     else toast(`Not saved: ${e.message}`, 'error');
     return null;
   }
+}
+
+// ------------------------------------------------- problems elsewhere banner
+
+const DISMISSED = 'accord-ui-dismissed';
+
+function dismissed() {
+  try { return new Set(JSON.parse(sessionStorage.getItem(DISMISSED) || '[]')); } catch { return new Set(); }
+}
+
+function dismiss(key) {
+  const s = dismissed();
+  s.add(key);
+  try { sessionStorage.setItem(DISMISSED, JSON.stringify([...s])); } catch { /* memory only */ }
+}
+
+/** The repository file the current page edits, if any. */
+function currentFile() {
+  const { parts } = parseHash();
+  if (parts[0] === 'plans' && parts[1] && parts[1] !== 'new') return `plans/${parts[1]}.yaml`;
+  if (parts[0] === 'selector') return 'selector.yaml';
+  if (parts[0] === 'projects') return 'projects.yaml';
+  if (parts[0] === 'skills' && parts[1]) return `skills/${parts[1]}/SKILL.md`;
+  return null;
+}
+
+function fileHref(file) {
+  let m = /^plans\/([^/]+)\.yaml$/.exec(file);
+  if (m) return `#/plans/${encodeURIComponent(m[1])}`;
+  if (file === 'selector.yaml') return '#/selector';
+  if (file === 'projects.yaml') return '#/projects/file';
+  m = /^skills\/([^/]+)\/SKILL\.md$/.exec(file);
+  if (m) return `#/skills/${encodeURIComponent(m[1])}`;
+  return `#/history?file=${encodeURIComponent(file)}`;
+}
+
+let statusSeq = 0;
+
+/**
+ * Banners above the page: files elsewhere in the repository with problems
+ * (invalid plans cannot be selected) and edits made outside Accord that were
+ * just committed. Each can be dismissed for this tab.
+ */
+export async function refreshStatus() {
+  const mine = ++statusSeq;
+  let st;
+  try { st = await api.status(); } catch { return; }
+  if (mine !== statusSeq) return;
+  const el = main();
+  if (!el) return;
+  for (const old of el.querySelectorAll(':scope > .status-banners')) old.remove();
+  const gone = dismissed();
+  const here = currentFile();
+  const banners = [];
+  for (const ed of st.outside_edits || []) {
+    const key = `outside:${ed.commit}`;
+    if (gone.has(key)) continue;
+    const bad = (ed.problems || []).length;
+    banners.push(h('div', { class: ['banner', bad ? 'banner-warn' : 'banner-info'], role: 'status', dataset: { banner: 'outside' } }, icon('history', 16),
+      h('div', { class: 'banner-text' },
+        h('p', {}, h('strong', { text: 'Edits made outside Accord were committed ' }),
+          h('a', { href: `#/history?commit=${ed.commit}`, text: shortId(ed.commit) }), h('span', { text: `: ${ed.files.join(', ')}.` })),
+        bad ? h('p', { text: `${bad} file${bad === 1 ? '' : 's'} now ha${bad === 1 ? 's' : 've'} problems.` }) : null),
+      button('Dismiss', () => { dismiss(key); refreshStatus(); }, { variant: 'ghost', small: true })));
+  }
+  const elsewhere = (st.problems || []).filter((f) => f.file !== here);
+  const pkey = `problems:${elsewhere.map((f) => `${f.file}#${f.problems.length}`).join(',')}`;
+  if (elsewhere.length && !gone.has(pkey)) {
+    banners.push(h('div', { class: 'banner banner-error', role: 'status', dataset: { banner: 'problems' } }, icon('alert', 16),
+      h('div', { class: 'banner-text' },
+        h('p', {}, h('strong', { text: `${elsewhere.length} file${elsewhere.length === 1 ? '' : 's'} elsewhere in the configuration ha${elsewhere.length === 1 ? 's' : 've'} problems. ` }),
+          h('span', { text: 'Invalid plans cannot be selected.' })),
+        h('ul', { class: 'banner-list' }, elsewhere.map((f) => h('li', {},
+          h('a', { class: 'mono', href: fileHref(f.file), text: f.file }),
+          h('span', { text: ` — ${f.problems[0] ? f.problems[0].message : 'invalid'}${f.problems.length > 1 ? ` (+${f.problems.length - 1} more)` : ''}` }))))),
+      button('Dismiss', () => { dismiss(pkey); refreshStatus(); }, { variant: 'ghost', small: true })));
+  }
+  if (!banners.length) return;
+  const box = h('div', { class: 'status-banners' }, banners);
+  const headEl = el.querySelector(':scope > .page-head');
+  if (headEl) headEl.after(box); else el.prepend(box);
 }
 
 export function navigate(hash, { force = false } = {}) {
@@ -101,7 +183,7 @@ async function route() {
     if (section === 'plans' && parts[1]) page = await planEditor(el, parts[1], params);
     else if (section === 'plans') page = await plansList(el);
     else if (section === 'selector') page = await selectorPage(el);
-    else if (section === 'projects') page = await projectsPage(el);
+    else if (section === 'projects') page = await projectsPage(el, parts[1], params);
     else if (section === 'skills') page = await skillsPage(el, parts[1], params);
     else if (section === 'history') page = await historyPage(el, params);
     else {
@@ -112,6 +194,7 @@ async function route() {
     clear(el).append(pageHead('Something went wrong', e.message || String(e)));
   }
   current = page || {};
+  refreshStatus();
   document.title = `${(document.querySelector('.page-title span') || {}).textContent || 'Accord'} · Accord configuration`;
 }
 

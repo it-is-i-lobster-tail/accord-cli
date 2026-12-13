@@ -70,6 +70,7 @@ fn run(yaml: &str, check: impl FnOnce(&mut Checker, &Value)) -> Validation {
         Err(p) => Validation {
             parsed: None,
             problems: vec![p],
+            agent_order: None,
         },
         Ok(v) => {
             let mut c = Checker::default();
@@ -90,14 +91,58 @@ fn run(yaml: &str, check: impl FnOnce(&mut Checker, &Value)) -> Validation {
             Validation {
                 parsed: Some(v),
                 problems,
+                agent_order: None,
             }
         }
     }
 }
 
+/// The keys of a plan's `agents` mapping in document order (`None` when
+/// the YAML does not parse or `agents` is not a mapping). JSON objects in
+/// this crate sort their keys, so this is how the YAML order is kept.
+pub fn agent_order(yaml: &str) -> Option<Vec<String>> {
+    use serde::de::{Deserializer, IgnoredAny, MapAccess, Visitor};
+
+    struct Keys(Vec<String>);
+    impl<'de> serde::Deserialize<'de> for Keys {
+        fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            struct V;
+            impl<'de> Visitor<'de> for V {
+                type Value = Keys;
+                fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    f.write_str("a mapping")
+                }
+                fn visit_map<A: MapAccess<'de>>(self, mut m: A) -> Result<Keys, A::Error> {
+                    let mut out = Vec::new();
+                    while let Some(k) = m.next_key::<String>()? {
+                        m.next_value::<IgnoredAny>()?;
+                        out.push(k);
+                    }
+                    Ok(Keys(out))
+                }
+            }
+            d.deserialize_map(V)
+        }
+    }
+
+    #[derive(serde::Deserialize)]
+    struct Top {
+        #[serde(default)]
+        agents: Option<Keys>,
+    }
+    serde_saphyr::from_str::<Top>(yaml)
+        .ok()?
+        .agents
+        .map(|k| k.0)
+}
+
 /// Validate a plan.
 pub fn validate_plan(yaml: &str, ctx: &Context) -> Validation {
-    run(yaml, |c, v| c.plan(v, ctx))
+    let mut v = run(yaml, |c, v| c.plan(v, ctx));
+    if v.parsed.is_some() {
+        v.agent_order = agent_order(yaml);
+    }
+    v
 }
 
 /// Validate `selector.yaml`.
@@ -1053,6 +1098,17 @@ mod tests {
                 .iter()
                 .any(|p| p.message.contains("needs an `implement`"))
         );
+    }
+
+    #[test]
+    fn agent_order_follows_the_yaml() {
+        let y = "version: 1\nagents:\n  zed: {profile: p}\n  alpha:\n    profile: p\n  mid: {}\nphases: []\n";
+        assert_eq!(
+            agent_order(y),
+            Some(vec!["zed".to_owned(), "alpha".to_owned(), "mid".to_owned()])
+        );
+        assert_eq!(agent_order("version: 1\n"), None);
+        assert_eq!(agent_order("a: [1,\n"), None);
     }
 
     #[test]

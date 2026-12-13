@@ -21,6 +21,12 @@ accord-store = { path = "../accord-store" }
 accord-mcp = { path = "../accord-mcp" }
 accord-sched = { path = "../accord-sched" }
 accord-config = { path = "../accord-config" }
+accord-plan = { path = "../accord-plan" }
+accord-ui = { path = "../accord-ui" }
+async-trait = "0.1"
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
+serde_json.workspace = true
+time.workspace = true
 clap = { version = "4.5", features = ["derive"] }
 thiserror.workspace = true
 tokio.workspace = true
@@ -30,5 +36,5 @@ tracing-subscriber = { version = "0.3", default-features = false, features = ["f
 
 [dev-dependencies]
 tempfile.workspace = true
-serde_json.workspace = true
+reqwest = { version = "0.13", default-features = false }
 clap = { version = "4.5", features = ["derive"] }

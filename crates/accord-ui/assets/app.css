@@ -202,6 +202,7 @@ code { background: var(--surface-2); border: 1px solid var(--border); border-rad
 .input:focus-visible, .input:focus { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); border-radius: var(--radius-sm); }
 .input[aria-invalid="true"] { border-color: var(--danger); }
 .input:disabled { background: var(--surface-2); color: var(--text-3); }
+.input[readonly] { background: var(--surface-2); color: var(--text-2); cursor: default; }
 .input.mono { font-family: var(--mono); font-size: 13px; }
 .textarea { height: auto; padding: 8px 10px; resize: vertical; line-height: 1.5; min-height: 38px; }
 .select {
@@ -586,3 +587,12 @@ button.problem:hover { background: var(--surface-2); }
   .grid-2 { grid-template-columns: minmax(0, 1fr); }
   .master-detail, .master-wide { grid-template-columns: 260px minmax(0, 1fr); }
 }
+
+/* Problems elsewhere / outside edits */
+.status-banners { flex: none; display: flex; flex-direction: column; gap: 8px; padding: 12px 28px 0; }
+.status-banners .banner { align-items: center; }
+.status-banners .banner-text { flex: 1 1 auto; min-width: 0; }
+.banner-list { margin: 4px 0 0; padding-left: 18px; }
+.banner-list li { overflow-wrap: anywhere; }
+.project-page { display: flex; flex-direction: column; gap: 14px; max-width: 980px; }
+.project-repo { overflow-wrap: anywhere; font-size: 12.5px; }

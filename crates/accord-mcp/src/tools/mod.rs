@@ -19,6 +19,7 @@
 //! Handlers are synchronous (the engine blocks on SQLite) and run on tokio's
 //! blocking pool.
 
+mod config;
 mod schema;
 mod user;
 mod worker;
@@ -33,8 +34,11 @@ use async_trait::async_trait;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
 
-use crate::backend::{AuthError, ServerMeta, ToolBackend, ToolDef, ToolError, codes};
+use crate::backend::{
+    AuthError, PromptDef, PromptText, ServerMeta, ToolBackend, ToolDef, ToolError, codes,
+};
 
+pub use config::{BUILD_PLAN_PROMPT, CONFIG_TOOLS, PLAN_AUTHOR_SKILL};
 pub use worker::terminal_tools;
 
 /// Error code for arguments that fail the tool's schema.
@@ -117,12 +121,23 @@ struct Entry {
     def: ToolDef,
 }
 
+fn entry(spec: Spec) -> Entry {
+    let mut def = ToolDef::new(spec.name, spec.description, (spec.schema)()).with_title(spec.title);
+    def.read_only = spec.flags.read_only;
+    def.destructive = spec.flags.destructive;
+    def.idempotent = spec.flags.idempotent;
+    Entry { spec, def }
+}
+
 /// What a handler gets besides its arguments.
 pub(crate) struct Ctx<'a> {
     pub engine: &'a Engine,
     pub who: &'a Identity,
     pub tool: &'a str,
     pub rt: tokio::runtime::Handle,
+    /// The configuration repository (config tools; see
+    /// [`EngineBackend::with_config`]).
+    pub config: Option<&'a accord_config::ConfigRepo>,
 }
 
 /// Validated tool arguments (a JSON object).
@@ -280,6 +295,7 @@ pub struct EngineBackend {
     /// objective's plan), so `tools/list` needs no database read.
     kinds: Mutex<HashMap<String, Vec<Op>>>,
     meta: ServerMeta,
+    config: Option<accord_config::ConfigRepo>,
 }
 
 impl std::fmt::Debug for EngineBackend {
@@ -299,22 +315,13 @@ impl EngineBackend {
     pub fn new(engine: Engine, version: impl Into<String>) -> Self {
         let mut specs = user::specs();
         specs.extend(worker::specs());
-        let entries = specs
-            .into_iter()
-            .map(|spec| {
-                let mut def = ToolDef::new(spec.name, spec.description, (spec.schema)())
-                    .with_title(spec.title);
-                def.read_only = spec.flags.read_only;
-                def.destructive = spec.flags.destructive;
-                def.idempotent = spec.flags.idempotent;
-                Entry { spec, def }
-            })
-            .collect();
+        let entries = specs.into_iter().map(entry).collect();
         EngineBackend {
             engine,
             entries,
             user_ops: allowed_ops_for(Persona::User, None),
             kinds: Mutex::new(HashMap::new()),
+            config: None,
             meta: ServerMeta {
                 name: "accord".into(),
                 version: version.into(),
@@ -327,6 +334,22 @@ impl EngineBackend {
     /// The engine.
     pub fn engine(&self) -> &Engine {
         &self.engine
+    }
+
+    /// Attaches the configuration repository: registers the plan-authoring
+    /// user tools ([`CONFIG_TOOLS`]) and the `build_plan` prompt.
+    #[must_use]
+    pub fn with_config(mut self, repo: accord_config::ConfigRepo) -> Self {
+        if self.config.is_none() {
+            self.entries.extend(config::specs().into_iter().map(entry));
+        }
+        self.config = Some(repo);
+        self
+    }
+
+    /// The configuration repository, when attached.
+    pub fn config(&self) -> Option<&accord_config::ConfigRepo> {
+        self.config.as_ref()
     }
 
     /// Names of the tools `who` sees, in listing order.
@@ -429,6 +452,7 @@ impl ToolBackend for EngineBackend {
             .map_err(bad_args)?;
         let handler = entry.spec.handler;
         let engine = self.engine.clone();
+        let repo = self.config.clone();
         let who = who.clone();
         let name = entry.spec.name;
         let rt = tokio::runtime::Handle::current();
@@ -438,6 +462,7 @@ impl ToolBackend for EngineBackend {
                 who: &who,
                 tool: name,
                 rt,
+                config: repo.as_ref(),
             };
             handler(&ctx, &Args(args))
         })
@@ -447,6 +472,33 @@ impl ToolBackend for EngineBackend {
 
     fn server_info(&self) -> ServerMeta {
         self.meta.clone()
+    }
+
+    fn has_prompts(&self) -> bool {
+        self.config.is_some()
+    }
+
+    fn prompts(&self, who: &Identity) -> Vec<PromptDef> {
+        if self.config.is_some() && who.is_user() {
+            vec![config::build_plan_prompt()]
+        } else {
+            Vec::new()
+        }
+    }
+
+    async fn get_prompt(
+        &self,
+        who: &Identity,
+        name: &str,
+        args: Map<String, Value>,
+    ) -> Result<PromptText, ToolError> {
+        if self.config.is_none() || !who.is_user() || name != BUILD_PLAN_PROMPT {
+            return Err(ToolError::new(
+                codes::UNKNOWN_TOOL,
+                format!("unknown prompt: {name}"),
+            ));
+        }
+        Ok(config::render_build_plan(&Args(args)))
     }
 }
 

@@ -150,6 +150,11 @@ pub fn router(backend: Arc<dyn ConfigBackend>, auth: UiAuth) -> Router {
         .route("/selector/validate", post(validate_selector))
         .route("/projects", get(get_projects).put(save_projects))
         .route("/projects/validate", post(validate_projects))
+        .route(
+            "/projects/{name}",
+            axum::routing::put(save_project).delete(delete_project),
+        )
+        .route("/status", get(status))
         .route("/skills", get(list_skills))
         .route(
             "/skills/{name}",
@@ -437,6 +442,14 @@ struct SkillBody {
     message: Option<String>,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProjectBody {
+    project: serde_json::Value,
+    #[serde(default)]
+    message: Option<String>,
+}
+
 #[derive(Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 struct MessageQuery {
@@ -544,6 +557,35 @@ async fn save_projects(
     ok(s.backend
         .save_projects(&b.yaml, note(&p, b.message))
         .await?)
+}
+
+async fn save_project(
+    State(s): State<AppState>,
+    Extension(p): Extension<Principal>,
+    Path(name): Path<String>,
+    Json(b): Json<ProjectBody>,
+) -> ApiResult {
+    check_name(&name)?;
+    if !b.project.is_object() {
+        return Err(BackendError::BadRequest("project must be an object".into()).into());
+    }
+    ok(s.backend
+        .save_project(&name, b.project, note(&p, b.message))
+        .await?)
+}
+
+async fn delete_project(
+    State(s): State<AppState>,
+    Extension(p): Extension<Principal>,
+    Path(name): Path<String>,
+    Query(q): Query<MessageQuery>,
+) -> ApiResult {
+    check_name(&name)?;
+    ok(s.backend.delete_project(&name, note(&p, q.message)).await?)
+}
+
+async fn status(State(s): State<AppState>) -> ApiResult {
+    ok(s.backend.status().await?)
 }
 
 async fn list_skills(State(s): State<AppState>) -> ApiResult {

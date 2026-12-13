@@ -114,6 +114,11 @@ pub struct Document {
     /// (selector and projects are optional files).
     #[serde(default = "yes")]
     pub exists: bool,
+    /// For a plan: the names under `agents` in the order the YAML lists
+    /// them. `parsed` is a JSON object whose keys are sorted, so this is
+    /// the authority for agent order.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_order: Option<Vec<String>>,
 }
 
 fn yes() -> bool {
@@ -125,6 +130,9 @@ fn yes() -> bool {
 pub struct Validation {
     pub parsed: Option<Value>,
     pub problems: Vec<Problem>,
+    /// For a plan: agent names in YAML order (see [`Document::agent_order`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_order: Option<Vec<String>>,
 }
 
 impl Validation {
@@ -278,4 +286,33 @@ pub struct CommitDiff {
     pub file: Option<String>,
     /// Unified diff text (`diff --git` style headers, `@@` hunks).
     pub diff: String,
+}
+
+/// Problems of one file of the configuration repository.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileProblems {
+    /// Repository-relative path.
+    pub file: String,
+    pub problems: Vec<Problem>,
+}
+
+/// Edits made outside Accord (by hand, with git or another tool) that the
+/// backend found and committed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OutsideEdit {
+    /// The commit recording them.
+    pub commit: String,
+    /// The files added, changed or removed.
+    pub files: Vec<String>,
+    /// Problems of those files and of the files depending on them.
+    pub problems: Vec<FileProblems>,
+}
+
+/// The repository as a whole, for the "problems elsewhere" banner.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ConfigStatus {
+    /// Every file with problems (invalid plans are not selectable).
+    pub problems: Vec<FileProblems>,
+    /// Outside edits committed recently (newest last).
+    pub outside_edits: Vec<OutsideEdit>,
 }

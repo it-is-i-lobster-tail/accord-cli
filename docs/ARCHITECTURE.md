@@ -81,6 +81,9 @@ push/publish/deploy.
 | scheduler / executor | `accord-sched` | claim, leases, budgets, recovery, sleep; workspace prep, prompts, launch, outcome; `WorkspaceInspector` |
 | providers | `accord-provider` | launch `claude -p`, `codex exec`, script workers with MCP config, sandbox and tool rules |
 | worktrees | `accord-worktree` | git worktrees/branches, merges, commits; never pushes; user checkout untouched |
+| configuration repository | `accord-config` (`ConfigRepo`), opened once in `accordd/src/config_repo.rs` | `<data>/config` Git repo: plans, selector, projects, skills; validate-then-commit, history, rollback, outside-edit sync; one instance shared (clone) by the MCP tools, the web editor and (planned) the engine's plan source |
+| configuration tools | `accord-mcp/src/tools/config.rs` | the plan-authoring tools and the `build_plan` prompt over `ConfigRepo` (below) |
+| web editor | `accord-ui` (assets + axum router), backend `accordd/src/ui.rs` | `/ui` on the MCP listener: static app + `/ui/api/*` over `ConfigRepo` |
 
 ### Crates
 
@@ -95,9 +98,12 @@ push/publish/deploy.
 | `accord-worktree` | lib | git operations |
 | `accord-provider` | lib | provider adapters, process handling (scrubbed env, process group kill, redacted log tee) |
 | `accord-sched` | lib | `Scheduler` |
-| `accord-mcp` | lib | transport + tool registry (`EngineBackend`) |
-| `accordd` | bin | wiring: data dir, lock, config, token, engine, HTTP, scheduler, signals |
-| `accord` | bin | CLI over MCP, `accord mcp` bridge, `accord connect`, launchd (`accord service`) |
+| `accord-plan` | lib | plan/selector/projects file types, validation with located problems, resolution and preview, built-in plans, authoring guide, JSON schemas |
+| `accord-config` | lib | `ConfigRepo`: the Git-backed configuration repository (system `git`; process mutex + file lock in `.git`) |
+| `accord-ui` | lib | web editor: embedded HTML/JS/CSS, axum router, `ConfigBackend` trait, `UiAuth`, `MemoryBackend` + `accord-ui-dev` binary for UI work |
+| `accord-mcp` | lib | transport + tool registry (`EngineBackend`, `with_config`), prompts |
+| `accordd` | bin | wiring: data dir, lock, config, token, config repository, engine, HTTP (MCP + `/ui`), scheduler, signals |
+| `accord` | bin | CLI over MCP, `accord mcp` bridge, `accord connect`, launchd (`accord service`), `accord plan/selector/project`, `accord skill` (offline), `accord ui` |
 | `accord-e2e`, `accord-systest` | test | black-box suites against real `accordd`/`accord` processes with fake script workers; `accord-fakeworker` binary |
 
 Conventions: edition 2024, `#![forbid(unsafe_code)]`, tokio; the engine, store
@@ -115,6 +121,7 @@ Directories are created 0700.
 | `accord.sqlite3` (+ `-wal`, `-shm`) | the database (WAL, foreign keys on), 0600 |
 | `artifacts/<sha[0:2]>/<sha256>` | content-addressed blobs (index in table `artifacts`), 0600; unreferenced ones pruned after `retention.artifact_days` |
 | `config.json` | optional; merged over the defaults |
+| `config/` | the configuration repository (Git): `plans/<name>.yaml`, `selector.yaml`, `projects.yaml`, `skills/<name>/SKILL.md` (docs/PLANS.md) |
 | `user.token` | user bearer token, 0600, created on first start |
 | `endpoint.json` | `{url, pid, instance_key}` of the running service, 0600; removed on shutdown |
 | `accord.lock` | exclusive lock; a second `accordd` on the same directory refuses to start |
@@ -249,6 +256,50 @@ agent's consumer is always its assignment ID, scoped to its objective.
 | `accord_report_finding` / `_dismiss_` / `_resolve_finding` | `finding.open` / `.dismiss` / `.resolve` | `accord finding open/dismiss/resolve` |
 | `accord_control` (pause, resume, cancel, retry_job) | `objective.pause/resume/cancel`, `job.retry` | `accord objective pause/resume/cancel`, `accord retry` |
 | `accord_report` (raw report, e.g. `objective.update`) | per change | `accord report --file <file\|->` |
+
+### Configuration tools (user only; docs/PLANS.md "Authoring plans")
+
+Offered when the backend has a `ConfigRepo` attached (`EngineBackend::with_config`;
+`accordd` always attaches one). No engine ops; workers get `unknown_tool`.
+Repository calls run on the blocking pool. Validation failures are tool
+errors `invalid` with `details.problems[]` = `{path, message, line, column}`
+(line/column located in the YAML); deletions refused for references carry
+`details.referrers`. Write tools take `message` and `via` (`app` | `cli`),
+recorded as the commit's actor.
+
+| tool | CLI |
+|---|---|
+| `accord_plan_guide` (skill text, guide, profiles, built-ins, schemas) | `accord skill show` (skill only) |
+| `accord_list_plans` / `accord_get_plan` | `accord plan list` / `show` |
+| `accord_validate_plan` / `accord_preview_plan` | `accord plan validate` / `preview` |
+| `accord_save_plan` / `accord_delete_plan` / `accord_init_plans` | `accord plan save` / `delete` / `init` |
+| `accord_get_selector` / `accord_save_selector` | `accord selector show` / `save` |
+| `accord_list_projects` / `_get_` / `_save_` / `_delete_project` | `accord project list` / `show` / `set` / `delete` |
+| `accord_list_skills` / `_get_` / `_save_` / `_delete_skill` | — |
+| `accord_config_history` (optionally `diff_commit`) / `accord_config_rollback` | `accord plan history` / `diff` / `rollback` |
+
+MCP prompt `build_plan` (optional argument `work`): the shipped
+`skills/accord-plan-author/SKILL.md` plus an instruction to start with
+`accord_plan_guide`; the prompts capability is advertised and the bridge
+forwards `prompts/list` / `prompts/get`. `accord skill install|export` write
+the same file to `~/.claude/skills` or a zip; `accord ui` prints the web
+editor link. Neither is a tool call.
+
+### Web editor (`/ui`)
+
+Merged into the MCP HTTP server (`serve_http_with`); paths it does not serve
+fall through to the MCP router, so they stay behind the bearer check.
+`GET /ui/` and `/ui/assets/*` are public static files (strict CSP, no
+external requests). `/ui/api/*` requires `Authorization: Bearer <user
+token>`, the same Host allowlist and Origin rules as `/mcp`, refuses
+cross-site state changes and is `no-store`. Routes: `session`; `plans`
+(`GET`, `/{name}` `GET|PUT|DELETE`, `validate`, `preview`); `selector`
+(`GET|PUT`, `validate`); `projects` (`GET|PUT` whole file, `validate`,
+`/{name}` `PUT|DELETE` one entry); `skills`; `profiles`; `schema`;
+`history`, `history/{commit}/diff`, `history/{commit}/rollback`; `status`
+(files with problems + recent outside edits). Each request first syncs the
+repository (committing hand edits). Commits record the actor `web_editor`.
+Validation returns `agent_order` so the editor keeps the YAML's agent order.
 
 ### Worker tools (attempt identities)
 

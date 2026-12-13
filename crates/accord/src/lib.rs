@@ -14,6 +14,7 @@
 #![forbid(unsafe_code)]
 
 pub mod launchd;
+pub mod plan_cmd;
 
 use std::ffi::OsString;
 use std::io::{Read, Write};
@@ -289,6 +290,29 @@ pub enum Cmd {
     /// install | uninstall | status | plist (launchd, macOS)
     #[command(subcommand)]
     Service(ServiceCmd),
+    /// Orchestration plans: init, list, show, validate, preview, save,
+    /// delete, history, diff, rollback.
+    #[command(subcommand)]
+    Plan(plan_cmd::PlanCmd),
+    /// The selector (which plan and difficulty an objective gets).
+    #[command(subcommand)]
+    Selector(plan_cmd::SelectorCmd),
+    /// Per-project defaults (projects.yaml).
+    #[command(subcommand)]
+    Project(plan_cmd::ProjectCmd),
+    /// The plan-authoring skill for Claude: install, export, show.
+    #[command(subcommand)]
+    Skill(plan_cmd::SkillCmd),
+    /// Print the web editor's sign-in URL (--open: open it in the browser).
+    ///
+    /// The URL carries your user token in its #fragment, which the browser
+    /// does not send to the server; anyone with the URL can change your
+    /// configuration, so do not share or paste it anywhere.
+    Ui {
+        /// Open the URL with `open` (macOS) or `xdg-open`.
+        #[arg(long)]
+        open: bool,
+    },
     /// Print MCP client configuration for Claude Desktop / Claude Code.
     Connect {
         /// Include the bearer token in the URL form.
@@ -1029,6 +1053,11 @@ impl App {
             Cmd::Mcp => self.mcp().await,
             Cmd::Service(c) => self.service(c),
             Cmd::Connect { show_token } => self.connect(show_token),
+            Cmd::Plan(c) => self.plan(c).await,
+            Cmd::Selector(c) => self.selector(c).await,
+            Cmd::Project(c) => self.project(c).await,
+            Cmd::Skill(c) => self.skill(c),
+            Cmd::Ui { open } => self.ui(open).await,
         }
     }
 

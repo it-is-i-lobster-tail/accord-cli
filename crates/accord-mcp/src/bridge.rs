@@ -19,8 +19,9 @@ use std::{sync::Arc, time::Duration};
 use rmcp::{
     ErrorData, RoleServer, ServerHandler, ServiceExt,
     model::{
-        CacheScope, CallToolRequestParams, CallToolResponse, InitializeRequestParams,
-        InitializeResult, ListToolsResult, PaginatedRequestParams, ServerConfig,
+        CacheScope, CallToolRequestParams, CallToolResponse, GetPromptRequestParams,
+        GetPromptResponse, InitializeRequestParams, InitializeResult, ListPromptsResult,
+        ListToolsResult, PaginatedRequestParams, ServerConfig,
     },
     service::{RequestContext, ServiceError},
 };
@@ -145,7 +146,7 @@ impl ServerHandler for Bridge {
             .ok()
             .and_then(|i| i.clone())
             .unwrap_or_else(Self::default_meta);
-        server_config(&meta)
+        server_config(&meta, true)
     }
 
     async fn initialize(
@@ -187,6 +188,44 @@ impl ServerHandler for Bridge {
         Err(rpc_error(&last.unwrap_or_else(|| {
             ToolError::new(codes::UNAVAILABLE, "accord service unreachable")
         })))
+    }
+
+    async fn list_prompts(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ListPromptsResult, ErrorData> {
+        let c = self.client().await.map_err(|e| rpc_error(&e))?;
+        match c.list_prompts_service().await {
+            Ok(prompts) => Ok(ListPromptsResult::with_all_items(prompts)
+                .with_cache_scope(CacheScope::Private)
+                .with_ttl_ms(0)),
+            Err(ServiceError::McpError(e)) => Err(e),
+            Err(e) => {
+                self.reset(&c).await;
+                Err(rpc_error(&service_error(c.url(), &e)))
+            }
+        }
+    }
+
+    async fn get_prompt(
+        &self,
+        request: GetPromptRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<GetPromptResponse, ErrorData> {
+        let c = self.client().await.map_err(|e| rpc_error(&e))?;
+        let mut params = GetPromptRequestParams::new(request.name.clone());
+        if let Some(a) = request.arguments {
+            params = params.with_arguments(a);
+        }
+        match c.get_prompt_service(params).await {
+            Ok(r) => Ok(r.into()),
+            Err(ServiceError::McpError(e)) => Err(e),
+            Err(e) => {
+                self.reset(&c).await;
+                Err(rpc_error(&service_error(c.url(), &e)))
+            }
+        }
     }
 
     async fn call_tool(

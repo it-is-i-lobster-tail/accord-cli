@@ -361,6 +361,23 @@ impl MemoryBackend {
         Ok(Saved { commit: id })
     }
 
+    /// `projects.yaml` (or the empty template) parsed; refused when it does
+    /// not parse.
+    fn projects_value(&self, tree: &Tree) -> BackendResult<Value> {
+        let yaml = tree.get(PROJECTS).map_or(PROJECTS_TEMPLATE, String::as_str);
+        let mut v = validate::parse(yaml).map_err(|p| Self::invalid("projects.yaml", vec![p]))?;
+        let Some(obj) = v.as_object_mut() else {
+            return Err(Self::invalid(
+                "projects.yaml",
+                vec![Problem::new("", "the document must be a mapping")],
+            ));
+        };
+        if !obj.get("projects").is_some_and(Value::is_array) {
+            obj.insert("projects".into(), Value::Array(Vec::new()));
+        }
+        Ok(v)
+    }
+
     fn invalid(what: &str, problems: Vec<Problem>) -> BackendError {
         BackendError::Invalid {
             message: format!("{what} is invalid and was not saved"),
@@ -384,6 +401,7 @@ impl MemoryBackend {
             parsed: v.parsed,
             problems: v.problems,
             exists,
+            agent_order: None,
         }
     }
 }
@@ -469,6 +487,7 @@ impl ConfigBackend for MemoryBackend {
             parsed: v.parsed,
             problems: v.problems,
             exists: true,
+            agent_order: v.agent_order,
         })
     }
 
@@ -608,6 +627,68 @@ impl ConfigBackend for MemoryBackend {
         }
         self.write(&note, "Update project defaults".into(), |t| {
             t.insert(PROJECTS.into(), yaml.to_owned());
+        })
+    }
+
+    async fn save_project(
+        &self,
+        name: &str,
+        project: Value,
+        note: ChangeNote,
+    ) -> BackendResult<Saved> {
+        check_name(name)?;
+        if project.get("name").and_then(Value::as_str) != Some(name) {
+            return Err(BackendError::BadRequest(format!(
+                "the project's name must be {name:?}"
+            )));
+        }
+        let tree = self.lock()?.tree.clone();
+        let mut doc = self.projects_value(&tree)?;
+        let list = doc
+            .get_mut("projects")
+            .and_then(Value::as_array_mut)
+            .ok_or_else(|| BackendError::Internal("projects is not a list".into()))?;
+        let verb = match list
+            .iter_mut()
+            .find(|p| p.get("name").and_then(Value::as_str) == Some(name))
+        {
+            Some(slot) => {
+                *slot = project;
+                "Update"
+            }
+            None => {
+                list.push(project);
+                "Add"
+            }
+        };
+        let yaml = serde_saphyr::to_string(&doc)
+            .map_err(|e| BackendError::Internal(format!("cannot write projects.yaml: {e}")))?;
+        let v = validate::validate_projects(&yaml, &self.full_context(&tree));
+        if !v.is_valid() {
+            return Err(Self::invalid("projects.yaml", v.problems));
+        }
+        self.write(&note, format!("{verb} project {name}"), |t| {
+            t.insert(PROJECTS.into(), yaml);
+        })
+    }
+
+    async fn delete_project(&self, name: &str, note: ChangeNote) -> BackendResult<Saved> {
+        check_name(name)?;
+        let tree = self.lock()?.tree.clone();
+        let mut doc = self.projects_value(&tree)?;
+        let list = doc
+            .get_mut("projects")
+            .and_then(Value::as_array_mut)
+            .ok_or_else(|| BackendError::Internal("projects is not a list".into()))?;
+        let n = list.len();
+        list.retain(|p| p.get("name").and_then(Value::as_str) != Some(name));
+        if list.len() == n {
+            return Err(BackendError::NotFound(format!("no project named {name}")));
+        }
+        let yaml = serde_saphyr::to_string(&doc)
+            .map_err(|e| BackendError::Internal(format!("cannot write projects.yaml: {e}")))?;
+        self.write(&note, format!("Delete project {name}"), |t| {
+            t.insert(PROJECTS.into(), yaml);
         })
     }
 

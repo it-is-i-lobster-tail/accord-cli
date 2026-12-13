@@ -18,8 +18,10 @@ function renderDiff(text) {
   let pre = null;
   let oldNo = 0;
   let newNo = 0;
+  let inHunk = false;
   for (const line of text.replace(/\n$/, '').split('\n')) {
     if (line.startsWith('diff --git ')) {
+      inHunk = false;
       const m = / b\/(.+)$/.exec(line);
       pre = h('div', { class: 'diff-lines', role: 'table', 'aria-label': m ? `Changes to ${m[1]}` : 'Changes' });
       file = h('section', { class: 'diff-file' }, h('h3', { class: 'diff-file-name mono', text: m ? m[1] : line }), pre);
@@ -27,13 +29,16 @@ function renderDiff(text) {
       continue;
     }
     if (!pre) continue;
-    if (line.startsWith('--- ') || line.startsWith('+++ ') || line === 'new file') {
-      if (line === 'new file' || line === '--- /dev/null') file.querySelector('.diff-file-name').dataset.state = 'added';
-      if (line === '+++ /dev/null') file.querySelector('.diff-file-name').dataset.state = 'deleted';
+    // git's extended headers (index, new/deleted file mode, Binary files …).
+    if (!inHunk && !line.startsWith('@@')) {
+      if (line.startsWith('new file mode') || line === 'new file' || line === '--- /dev/null') file.querySelector('.diff-file-name').dataset.state = 'added';
+      if (line.startsWith('deleted file mode') || line === '+++ /dev/null') file.querySelector('.diff-file-name').dataset.state = 'deleted';
       continue;
     }
+    if (line.startsWith('\\ ')) continue;
     const hunk = /^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/.exec(line);
     if (hunk) {
+      inHunk = true;
       oldNo = Number(hunk[1]);
       newNo = Number(hunk[2]);
       pre.append(h('div', { class: 'dl dl-hunk', role: 'row' },
