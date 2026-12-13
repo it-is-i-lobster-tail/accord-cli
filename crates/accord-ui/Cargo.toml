@@ -1,0 +1,31 @@
+[package]
+name = "accord-ui"
+description = "Accord's local web editor for the configuration repository: JSON API, embedded static app and the ConfigBackend trait it talks to."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "accord_ui"
+
+[[bin]]
+name = "accord-ui-dev"
+path = "src/bin/accord-ui-dev.rs"
+
+[dependencies]
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "json", "query"] }
+async-trait = "0.1"
+serde = { workspace = true }
+serde_json = { workspace = true }
+serde-saphyr = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+sha2 = { workspace = true }
+hex = { workspace = true }
+rand = { workspace = true }
+time = { workspace = true }
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }
+http-body-util = "0.1"

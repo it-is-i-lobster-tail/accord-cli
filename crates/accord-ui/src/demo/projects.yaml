@@ -1,0 +1,15 @@
+version: 1
+projects:
+  - name: accord
+    repo: /Users/me/src/accord
+    plan: standard
+    selector:
+      mode: agent
+      rules:
+        trivial: {plan: quick}
+        large: {plan: full}
+    notes: Rust workspace; tests are slow, so prefer fewer review rounds.
+  - name: website
+    repo: /Users/me/src/website
+    plan: docs
+    notes: Static site. Content changes only.

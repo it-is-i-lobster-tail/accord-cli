@@ -1,0 +1,30 @@
+version: 1
+name: docs
+description: Documentation changes, reviewed for accuracy against the code.
+use_when: README, guides and doc comments; no behaviour changes.
+
+acceptance: user
+
+agents:
+  writer:
+    description: Writes in the house style.
+    instructions: |
+      Write for a reader who has never seen the code.
+      Every claim about behaviour must be checked against the source.
+    profile: claude-high
+    skills: [house-style]
+  fact-checker:
+    profile: codex-high
+
+phases:
+  - id: write
+    kind: implement
+    agent: writer
+    handoff: [objective, criteria, decisions]
+    check:
+      agent: fact-checker
+      independent_provider: true
+      max_rounds: 2
+      on_no_accord: ask_human
+    human:
+      approve: true

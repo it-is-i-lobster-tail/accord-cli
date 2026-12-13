@@ -1,0 +1,295 @@
+// The structured plan form (left side of the plan editor).
+
+import { h, icon, button } from './dom.js';
+import {
+  field, textInput, numberInput, textArea, select, toggle, segmented, chipToggles, chipList, setKey, pruneEmpty, section,
+} from './docedit.js';
+
+export const KINDS = ['research', 'design', 'breakdown', 'implement', 'integrate', 'verify'];
+export const DIFFICULTIES = ['trivial', 'small', 'medium', 'large'];
+const HANDOFF = ['objective', 'criteria', 'brief', 'design', 'decisions', 'work_plan', 'task', 'diff', 'findings', 'evidence', 'answers'];
+const KIND_HINT = {
+  research: 'Produces a brief.',
+  design: 'Produces design sections and a baseline.',
+  breakdown: 'Produces the work plan and tasks.',
+  implement: 'A commit per task.',
+  integrate: 'Produces the integration candidate.',
+  verify: 'Evidence per criterion.',
+};
+
+export function profileOptions(profiles) {
+  return profiles.map((p) => ({
+    value: p.name,
+    label: `${p.name} — ${p.model}${p.effort ? ` · ${p.effort}` : ''}`,
+    group: p.provider,
+  }));
+}
+
+export function profileSummary(profile) {
+  if (profile === undefined || profile === null || profile === '') return 'no profile';
+  if (typeof profile === 'string') return profile;
+  if (Array.isArray(profile)) return `pick: ${profile.join(' | ')}`;
+  if (typeof profile === 'object') {
+    const parts = [profile.default ?? '—'];
+    for (const d of DIFFICULTIES) if (profile[d]) parts.push(`${d}: ${profile[d]}`);
+    return parts.join(', ');
+  }
+  return String(profile);
+}
+
+function profileMode(p) {
+  if (p === 'ask') return 'ask';
+  if (Array.isArray(p)) return 'list';
+  if (p && typeof p === 'object') return 'map';
+  return 'single';
+}
+
+function firstProfile(p) {
+  if (typeof p === 'string' && p !== 'ask') return p;
+  if (Array.isArray(p)) return p[0];
+  if (p && typeof p === 'object') return p.default;
+  return undefined;
+}
+
+function profileEditor(agent, path, ctx, env) {
+  const mode = profileMode(agent.profile);
+  const opts = profileOptions(env.profiles);
+  const mut = (fn, rerender) => ctx.update((m) => fn(m.agents[path.name]), { rerender });
+  const modeCtl = segmented('pmode', mode, [
+    { value: 'single', label: 'One profile' },
+    { value: 'list', label: 'Pick from list', title: 'A deterministic pick per objective, filtered by provider independence' },
+    { value: 'map', label: 'By difficulty' },
+    { value: 'ask', label: 'Ask', title: 'Raise a question when the agent is needed' },
+  ], (next) => mut((a) => {
+    const first = firstProfile(a.profile) || (env.profiles[0] && env.profiles[0].name);
+    if (next === 'single') a.profile = first;
+    else if (next === 'list') a.profile = first ? [first] : [];
+    else if (next === 'map') a.profile = { default: first };
+    else a.profile = 'ask';
+  }, true), { label: 'How the profile is chosen' });
+
+  let body = null;
+  if (mode === 'single') {
+    body = field('Profile', select(agent.profile, opts, (v) => mut((a) => { a.profile = v; }), { placeholder: 'Choose a profile…' }), { path: `${path.base}.profile` });
+  } else if (mode === 'list') {
+    body = field('Profiles', chipList(agent.profile, (v) => mut((a) => { a.profile = v || []; }), { label: 'Profiles', suggestions: opts, placeholder: 'Add profile…' }),
+      { path: `${path.base}.profile`, hint: 'Picked deterministically per objective and subject.' });
+  } else if (mode === 'map') {
+    const grid = h('div', { class: 'grid grid-5' });
+    for (const d of ['default'].concat(DIFFICULTIES)) {
+      grid.append(field(d === 'default' ? 'Default' : d[0].toUpperCase() + d.slice(1),
+        select(agent.profile[d], opts, (v) => mut((a) => { setKey(a.profile, d, v); }), { placeholder: d === 'default' ? 'Choose…' : 'Default' }),
+        { path: `${path.base}.profile.${d}` }));
+    }
+    body = h('div', { dataset: { path: `${path.base}.profile` } }, grid, h('div', { class: 'field-errors' }));
+  } else {
+    body = h('p', { class: 'hint', dataset: { path: `${path.base}.profile` }, text: 'The user is asked which profile to use each time this agent is needed.' });
+  }
+  return h('div', { class: 'profile-editor' }, h('div', { class: 'field-label', text: 'Profile' }), modeCtl, body);
+}
+
+function usage(model, name) {
+  const out = [];
+  (model.phases || []).forEach((p) => {
+    if (p && p.agent === name) out.push(p.id || p.kind);
+    if (p && p.check && p.check.agent === name) out.push(`${p.id || p.kind} check`);
+  });
+  return out;
+}
+
+function agentCard(name, agent, ctx, env) {
+  const model = ctx.model;
+  const base = `agents.${name}`;
+  const used = usage(model, name);
+  const ui = ctx.ui;
+  ui.openAgents = ui.openAgents || new Set();
+  const mut = (fn, rerender) => ctx.update((m) => fn(m.agents[name], m), { rerender });
+
+  const body = h('div', { class: 'card-body' },
+    h('div', { class: 'grid grid-2' },
+      field('Name', textInput(name, () => {}, {
+        mono: true,
+        onChange: (v) => {
+          const next = v.trim();
+          if (!next || next === name) return;
+          ctx.update((m) => {
+            const renamed = {};
+            for (const [k, val] of Object.entries(m.agents)) renamed[k === name ? next : k] = val;
+            m.agents = renamed;
+            for (const p of m.phases || []) {
+              if (p.agent === name) p.agent = next;
+              if (p.check && p.check.agent === name) p.check.agent = next;
+            }
+            ui.openAgents.delete(name);
+            ui.openAgents.add(next);
+          }, { rerender: true });
+        },
+      }), { path: base, hint: 'Renaming updates the phases that use it.' }),
+      field('Description', textInput(agent.description, (v) => mut((a) => setKey(a, 'description', v))), { path: `${base}.description` })),
+    field('Instructions', textArea(agent.instructions, (v) => mut((a) => setKey(a, 'instructions', v)), { rows: 3, placeholder: 'Appended to the built-in instructions for the phase role.' }), { path: `${base}.instructions` }),
+    profileEditor(agent, { name, base }, ctx, env),
+    h('div', { class: 'grid grid-2' },
+      field('Tools', chipList(agent.tools, (v) => mut((a) => setKey(a, 'tools', v)), { label: 'Tools', mono: true, placeholder: 'Add tool, press Enter' }), { path: `${base}.tools`, hint: 'Provider tools added to what the role gets.' }),
+      field('Skills', chipList(agent.skills, (v) => mut((a) => setKey(a, 'skills', v)), { label: 'Skills', suggestions: env.skills, placeholder: 'Add skill…' }), { path: `${base}.skills` })),
+    h('div', { class: 'grid grid-2' },
+      field('Denied tools', chipList(agent.tools_deny, (v) => mut((a) => setKey(a, 'tools_deny', v)), { label: 'Denied tools', mono: true, placeholder: 'Add tool, press Enter' }), { path: `${base}.tools_deny` }),
+      toggle('Network access', agent.network === true, (v) => mut((a) => setKey(a, 'network', v ? true : undefined)), { path: `${base}.network`, hint: 'Codex sandbox network setting.' })),
+    h('div', { class: 'card-foot' },
+      button('Remove agent', () => ctx.update((m) => { delete m.agents[name]; pruneEmpty(m, 'agents'); }, { rerender: true }), { variant: 'ghost', icon: 'trash', small: true, class: 'btn-danger-text' })));
+
+  const details = h('details', { class: 'card agent-card', dataset: { path: base }, open: ui.openAgents.has(name) },
+    h('summary', { class: 'card-summary' },
+      h('span', { class: 'agent-name mono', text: name }),
+      h('span', { class: 'agent-profile', text: profileSummary(agent.profile) }),
+      h('span', { class: 'agent-used', text: used.length ? used.join(', ') : 'unused' })),
+    h('div', { class: 'field-errors' }),
+    body);
+  details.addEventListener('toggle', () => { if (details.open) ui.openAgents.add(name); else ui.openAgents.delete(name); });
+  return details;
+}
+
+function phaseCard(phase, i, ctx, env) {
+  const model = ctx.model;
+  const base = `phases[${i}]`;
+  const count = model.phases.length;
+  const agents = Object.keys(model.agents || {});
+  const mut = (fn, rerender) => ctx.update((m) => fn(m.phases[i], m), { rerender });
+  const label = phase.id || phase.kind || `phase ${i + 1}`;
+
+  const move = async (delta) => {
+    await ctx.update((m) => {
+      const [p] = m.phases.splice(i, 1);
+      m.phases.splice(i + delta, 0, p);
+    }, { rerender: true });
+    const find = (dir) => [...document.querySelectorAll('.phase-actions button')]
+      .find((b) => b.getAttribute('aria-label') === `Move ${label} ${dir}` && !b.disabled);
+    const target = find(delta < 0 ? 'up' : 'down') || find(delta < 0 ? 'down' : 'up');
+    if (target) target.focus();
+  };
+
+  const check = phase.check;
+  const checkBody = check ? h('div', { class: 'subpanel', dataset: { path: `${base}.check` } },
+    h('div', { class: 'grid grid-3' },
+      field('Checker', select(check.agent, agents, (v) => mut((p) => setKey(p.check, 'agent', v)), { placeholder: 'Choose agent…' }), { path: `${base}.check.agent` }),
+      field('Max rounds', numberInput(check.max_rounds, (v) => mut((p) => setKey(p.check, 'max_rounds', v)), { placeholder: '3' }), { path: `${base}.check.max_rounds`, hint: 'Rejections allowed.' }),
+      field('When no accord', select(check.on_no_accord, [
+        { value: 'ask_human', label: 'Ask me' }, { value: 'fail', label: 'Fail the objective' }, { value: 'accept', label: 'Accept latest result' },
+      ], (v) => mut((p) => setKey(p.check, 'on_no_accord', v)), { placeholder: 'Default (ask me)' }), { path: `${base}.check.on_no_accord` })),
+    h('div', { class: 'grid grid-2' },
+      toggle('Independent provider', check.independent_provider === true, (v) => mut((p) => setKey(p.check, 'independent_provider', v ? true : undefined)),
+        { path: `${base}.check.independent_provider`, hint: 'The checker runs on a different provider from the author.' }),
+      field('Checker tools', chipList(check.tools, (v) => mut((p) => setKey(p.check, 'tools', v)), { label: 'Checker tools', mono: true, placeholder: 'Add tool, press Enter' }), { path: `${base}.check.tools` })),
+    h('div', { class: 'field-errors' })) : null;
+
+  const showCorrections = phase.kind === 'verify' || phase.max_correction_rounds !== undefined || phase.on_no_accord !== undefined;
+
+  return h('li', { class: 'card phase-card', dataset: { path: base } },
+    h('div', { class: 'phase-head' },
+      h('span', { class: 'phase-num', text: String(i + 1), 'aria-hidden': 'true' }),
+      h('div', { class: 'phase-title' },
+        h('span', { class: 'phase-id mono', text: label }),
+        phase.kind ? h('span', { class: 'kind-chip', text: phase.kind }) : null,
+        phase.optional ? h('span', { class: 'tag', text: 'optional' }) : null,
+        phase.human && phase.human.approve ? h('span', { class: 'tag tag-accent', text: 'you approve' }) : null),
+      h('div', { class: 'phase-actions' },
+        button('', () => move(-1), { variant: 'ghost', icon: 'up', small: true, label: `Move ${label} up`, disabled: i === 0, class: 'btn-sq' }),
+        button('', () => move(1), { variant: 'ghost', icon: 'down', small: true, label: `Move ${label} down`, disabled: i === count - 1, class: 'btn-sq' }),
+        button('', () => ctx.update((m) => { m.phases.splice(i, 1); }, { rerender: true }), { variant: 'ghost', icon: 'trash', small: true, label: `Remove ${label}`, class: 'btn-sq btn-danger-text' }))),
+    h('div', { class: 'field-errors' }),
+    h('div', { class: 'grid grid-3' },
+      field('Id', textInput(phase.id, (v) => mut((p) => setKey(p, 'id', v)), { mono: true }), { path: `${base}.id` }),
+      field('Kind', select(phase.kind, KINDS.map((k) => ({ value: k, label: k })), (v) => mut((p) => setKey(p, 'kind', v), true), { placeholder: 'Choose kind…' }), { path: `${base}.kind`, hint: KIND_HINT[phase.kind] }),
+      field('Agent', select(phase.agent, agents, (v) => mut((p) => setKey(p, 'agent', v)), { placeholder: agents.length ? 'Choose agent…' : 'Define an agent first' }), { path: `${base}.agent` })),
+    field('Handoff', chipToggles(phase.handoff, HANDOFF, (v) => mut((p) => setKey(p, 'handoff', v)), { label: 'Handoff' }),
+      { path: `${base}.handoff`, hint: 'What goes into the agent’s prompt. None selected: the default set for the kind.' }),
+    h('div', { class: 'grid grid-2' },
+      field('Extra tools', chipList(phase.tools, (v) => mut((p) => setKey(p, 'tools', v)), { label: 'Extra tools', mono: true, placeholder: 'Add tool, press Enter' }), { path: `${base}.tools` }),
+      field('Extra skills', chipList(phase.skills, (v) => mut((p) => setKey(p, 'skills', v)), { label: 'Extra skills', suggestions: env.skills, placeholder: 'Add skill…' }), { path: `${base}.skills` })),
+    h('div', { class: 'toggles' },
+      toggle('Optional', phase.optional === true, (v) => mut((p) => setKey(p, 'optional', v ? true : undefined), true), { path: `${base}.optional`, hint: 'The selector or you may skip it.' }),
+      toggle('I approve the result', !!(phase.human && phase.human.approve), (v) => mut((p) => {
+        if (v) p.human = { ...(p.human || {}), approve: true };
+        else if (p.human) { delete p.human.approve; pruneEmpty(p, 'human'); }
+      }, true), { path: `${base}.human.approve`, hint: 'Before the next phase starts.' }),
+      toggle('Checked by a second agent', !!check, (v) => mut((p) => {
+        if (v) p.check = { agent: agents.find((a) => a !== p.agent) || agents[0], max_rounds: 3, on_no_accord: 'ask_human' };
+        else delete p.check;
+      }, true), { path: `${base}.check`, hint: 'Without a check the result is accepted as submitted.' })),
+    checkBody,
+    showCorrections ? h('div', { class: 'grid grid-2' },
+      field('Correction rounds', numberInput(phase.max_correction_rounds, (v) => mut((p) => setKey(p, 'max_correction_rounds', v)), { placeholder: '3' }), { path: `${base}.max_correction_rounds` }),
+      field('When corrections run out', select(phase.on_no_accord, [
+        { value: 'ask_human', label: 'Ask me' }, { value: 'fail', label: 'Fail the objective' }, { value: 'accept', label: 'Accept' },
+      ], (v) => mut((p) => setKey(p, 'on_no_accord', v)), { placeholder: 'Default (ask me)' }), { path: `${base}.on_no_accord` })) : null);
+}
+
+/** `env`: { profiles, skills (names) } → renderForm(ctx). */
+export function planForm(env) {
+  return (ctx) => {
+    const m = ctx.model;
+    if (!Array.isArray(m.phases)) m.phases = m.phases ? [] : [];
+    const agentsObj = m.agents && typeof m.agents === 'object' && !Array.isArray(m.agents) ? m.agents : {};
+    const defaults = m.defaults && typeof m.defaults === 'object' ? m.defaults : {};
+
+    const general = section('Plan', 'What the plan is for. Apps and the selector read the description and when to use it.',
+      h('div', { class: 'grid grid-2' },
+        field('Name', textInput(m.name, (v) => ctx.update((x) => setKey(x, 'name', v)), { mono: true, placeholder: 'my-plan' }), { path: 'name', hint: 'Also the file name: plans/<name>.yaml' }),
+        field('Acceptance', segmented('acc', m.acceptance || 'evidence', [
+          { value: 'evidence', label: 'Evidence', title: 'Every required criterion has passing evidence (needs verify)' },
+          { value: 'user', label: 'User', title: 'You accept the result' },
+          { value: 'none', label: 'None', title: 'Done when every phase is done' },
+        ], (v) => ctx.update((x) => { x.acceptance = v; }), { label: 'Acceptance' }), { path: 'acceptance', hint: 'How the objective completes.' })),
+      field('Description', textInput(m.description, (v) => ctx.update((x) => setKey(x, 'description', v)), { spellcheck: 'true' }), { path: 'description' }),
+      field('Use when', textArea(m.use_when, (v) => ctx.update((x) => setKey(x, 'use_when', v)), { rows: 2 }), { path: 'use_when' }),
+      h('div', { class: 'grid grid-2', dataset: { path: 'defaults' } },
+        field('Agents may ask me questions', select(defaults.questions, [{ value: 'allowed', label: 'Allowed' }, { value: 'forbidden', label: 'Forbidden' }],
+          (v) => ctx.update((x) => { x.defaults = x.defaults || {}; setKey(x.defaults, 'questions', v); pruneEmpty(x, 'defaults'); }), { placeholder: 'Default (allowed)' }), { path: 'defaults.questions' }),
+        field('When attempts run out', select(defaults.on_attempts_exhausted, [{ value: 'ask_human', label: 'Ask me' }, { value: 'fail', label: 'Fail' }],
+          (v) => ctx.update((x) => { x.defaults = x.defaults || {}; setKey(x.defaults, 'on_attempts_exhausted', v); pruneEmpty(x, 'defaults'); }), { placeholder: 'Default (ask me)' }), { path: 'defaults.on_attempts_exhausted' })));
+
+    const used = new Set(m.phases.map((p) => p && p.kind));
+    const free = KINDS.filter((k) => !used.has(k));
+    let addKind = free[0];
+    const adder = free.length ? h('div', { class: 'adder' },
+      select(addKind, free.map((k) => ({ value: k, label: k })), (v) => { addKind = v; }, { label: 'Kind of the new phase' }),
+      button('Add phase', async () => {
+        await ctx.update((x) => {
+          x.phases = x.phases || [];
+          const agentNames = Object.keys(x.agents || {});
+          const p = { id: addKind, kind: addKind };
+          if (agentNames.length) p.agent = agentNames[0];
+          const at = x.phases.findIndex((q) => KINDS.indexOf(q.kind) > KINDS.indexOf(addKind));
+          if (at < 0) x.phases.push(p); else x.phases.splice(at, 0, p);
+        }, { rerender: true });
+      }, { icon: 'plus' })) : h('p', { class: 'hint', text: 'Every kind is used; each kind may appear once.' });
+
+    const phases = section('Phases', 'In order. Kinds run research → design → breakdown → implement → integrate → verify, each at most once.',
+      h('div', { dataset: { path: 'phases' } }, h('div', { class: 'field-errors' })),
+      m.phases.length
+        ? h('ol', { class: 'phase-list' }, m.phases.map((p, i) => phaseCard(p && typeof p === 'object' ? p : {}, i, ctx, env)))
+        : h('div', { class: 'empty empty-inline' }, h('p', { text: 'No phases yet. A plan needs at least one.' })),
+      adder);
+
+    const agentNames = Object.keys(agentsObj);
+    const agents = section('Agents', 'Named agents; phases and checks refer to them. The profile can follow difficulty.',
+      h('div', { dataset: { path: 'agents' } }, h('div', { class: 'field-errors' })),
+      agentNames.length
+        ? h('div', { class: 'agent-list' }, agentNames.map((n) => agentCard(n, agentsObj[n] && typeof agentsObj[n] === 'object' ? agentsObj[n] : {}, ctx, env)))
+        : h('div', { class: 'empty empty-inline' }, h('p', { text: 'No agents yet.' })),
+      h('div', { class: 'adder' }, button('Add agent', async () => {
+        let n = 1;
+        while ((ctx.model.agents || {})[`agent-${n}`]) n += 1;
+        const name = `agent-${n}`;
+        ctx.ui.openAgents = ctx.ui.openAgents || new Set();
+        ctx.ui.openAgents.add(name);
+        await ctx.update((x) => {
+          x.agents = x.agents || {};
+          x.agents[name] = { profile: env.profiles[0] ? env.profiles[0].name : 'ask' };
+        }, { rerender: true });
+      }, { icon: 'plus' })));
+
+    return h('div', { class: 'form' }, general, phases, agents);
+  };
+}
+
+export { icon };

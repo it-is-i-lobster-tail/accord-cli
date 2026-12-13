@@ -1,0 +1,321 @@
+// Plans: the list and the plan editor.
+
+import { api } from './api.js';
+import { h, clear, button, badge, toast, dialog, emptyState, errorState, shortId, icon, debounce } from './dom.js';
+import { docEditor, chipToggles } from './docedit.js';
+import { planForm, DIFFICULTIES } from './planform.js';
+import { emit } from './yaml.js';
+import { navigate, pageHead, saveFlow, loading } from './app.js';
+
+const SOURCE = {
+  builtin: ['Built-in', 'neutral', 'Compiled into Accord'],
+  user: ['Custom', 'accent', 'Your plan'],
+  override: ['Override', 'warn', 'Your file replaces the built-in plan of the same name'],
+};
+
+// --------------------------------------------------------------------- list
+
+export async function plansList(main) {
+  clear(main);
+  const head = pageHead('Plans', 'The phases an objective goes through, who does each one and how agreement is checked.',
+    button('New plan', () => navigate('#/plans/new'), { variant: 'primary', icon: 'plus' }));
+  const body = h('div', { class: 'page-body' }, loading());
+  main.append(head, body);
+  let plans;
+  try {
+    plans = await api.plans();
+  } catch (e) {
+    clear(body).append(errorState('Could not load plans', e, () => plansList(main)));
+    return {};
+  }
+  clear(body);
+  if (!plans.length) {
+    body.append(emptyState('No plans yet', 'Create a plan to describe how objectives are run.', button('New plan', () => navigate('#/plans/new'), { variant: 'primary', icon: 'plus' })));
+    return {};
+  }
+  const grid = h('ul', { class: 'plan-grid', 'aria-label': 'Plans' });
+  for (const p of plans) {
+    const [srcLabel, srcKind, srcTitle] = SOURCE[p.source] || SOURCE.user;
+    const phases = h('ul', { class: 'phase-chips', 'aria-label': 'Phases' },
+      p.phases.map((ph) => h('li', { class: ['phase-chip', ph.optional && 'phase-chip-optional'], title: `${ph.id} (${ph.kind})${ph.optional ? ', optional' : ''}`, text: ph.id })));
+    grid.append(h('li', {},
+      h('a', { class: ['plan-card', !p.valid && 'plan-card-invalid'], href: `#/plans/${encodeURIComponent(p.name)}` },
+        h('div', { class: 'plan-card-head' },
+          h('h2', { class: 'plan-card-name', text: p.name }),
+          h('div', { class: 'badges' },
+            p.valid ? null : badge('Invalid', 'danger', `${p.problems.length} problem${p.problems.length === 1 ? '' : 's'}`),
+            badge(srcLabel, srcKind, srcTitle))),
+        p.description ? h('p', { class: 'plan-card-desc', text: p.description }) : h('p', { class: 'plan-card-desc muted', text: 'No description.' }),
+        p.use_when ? h('p', { class: 'plan-card-use' }, h('span', { class: 'label', text: 'Use when' }), h('span', { text: p.use_when })) : null,
+        p.phases.length ? phases : null,
+        !p.valid && p.problems[0] ? h('p', { class: 'plan-card-problem' }, icon('alert', 13), h('span', { text: p.problems[0].message })) : null)));
+  }
+  body.append(grid);
+  return {};
+}
+
+// ------------------------------------------------------------------ preview
+
+function previewTab() {
+  let getYaml = () => '';
+  let isValid = () => false;
+  let getModel = () => ({});
+  let visible = false;
+  let skips = [];
+  let seq = 0;
+  const controls = h('div', { class: 'preview-controls' });
+  const out = h('div', { class: 'preview-out', 'aria-live': 'polite' });
+  const el = h('div', { class: 'preview' }, controls, out);
+
+  function renderControls() {
+    clear(controls);
+    const ids = (getModel().phases || []).map((p) => p && p.id).filter(Boolean);
+    skips = skips.filter((s) => ids.includes(s));
+    if (!ids.length) return;
+    controls.append(h('span', { class: 'field-label', text: 'Skip' }),
+      chipToggles(skips, ids, (v) => { skips = v; refresh(); }, { label: 'Phases to skip in the preview' }));
+  }
+
+  const refresh = debounce(async () => {
+    if (!visible) return;
+    renderControls();
+    if (!isValid()) {
+      clear(out).append(h('div', { class: 'empty empty-inline' }, h('p', { text: 'Fix the problems in the plan to see the preview.' })));
+      return;
+    }
+    const mine = ++seq;
+    try {
+      const pv = await api.previewPlan(getYaml(), skips);
+      if (mine !== seq) return;
+      renderPreview(pv);
+    } catch (e) {
+      if (mine !== seq) return;
+      clear(out).append(errorState('Could not build the preview', e));
+    }
+  }, 250);
+
+  function profileCell(agent) {
+    if (!agent) return h('span', { class: 'muted', text: '—' });
+    if (agent.selection === 'ask') return h('span', { class: 'pv-ask', text: 'ask' });
+    if (agent.selection === 'pick') {
+      return h('span', { class: 'pv-pick', title: 'A deterministic pick per objective' },
+        h('span', { class: 'pv-pick-label', text: 'pick one' }),
+        agent.profiles.map((p) => h('span', { class: 'pv-prof', text: p })));
+    }
+    return h('span', { class: 'pv-prof', text: agent.profiles[0] || '—' });
+  }
+
+  function renderPreview(pv) {
+    clear(out);
+    if (pv.problems.length) {
+      out.append(h('div', { class: 'banner banner-error' }, icon('alert', 16), h('div', {}, pv.problems.map((p) => h('p', { text: p.message })))));
+    }
+    if (!pv.resolved.length) return;
+    const first = pv.resolved[0];
+    out.append(h('p', { class: 'preview-summary' },
+      h('span', { text: `Acceptance: ${first.acceptance}` }),
+      first.skipped.length ? h('span', { text: ` · Skipped: ${first.skipped.join(', ')}` }) : null));
+    const table = h('table', { class: 'pv-table' });
+    table.append(h('thead', {}, h('tr', {},
+      h('th', { scope: 'col', text: 'Phase' }),
+      pv.resolved.map((r) => h('th', { scope: 'col', text: r.difficulty })))));
+    const tbody = h('tbody');
+    const byId = pv.resolved.map((r) => new Map(r.phases.map((p) => [p.id, p])));
+    for (const ph of first.phases) {
+      const meta = [];
+      if (ph.check) {
+        meta.push(`checked by ${ph.check.agent.name}`);
+        meta.push(`${ph.check.max_rounds} round${ph.check.max_rounds === 1 ? '' : 's'}${ph.check.independent_provider ? ', other provider' : ''}`);
+        meta.push(`no accord: ${ph.check.on_no_accord.replace('_', ' ')}`);
+      }
+      if (ph.human_approve) meta.push('you approve');
+      tbody.append(h('tr', { class: 'pv-author' },
+        h('th', { scope: 'row', rowspan: ph.check ? 2 : 1 },
+          h('div', { class: 'pv-phase' }, h('span', { text: ph.id }), ph.kind !== ph.id ? h('span', { class: 'kind-chip', text: ph.kind }) : null),
+          h('div', { class: 'pv-agent', text: ph.agent.name }),
+          meta.length ? h('ul', { class: 'pv-meta' }, meta.map((t) => h('li', { text: t }))) : null),
+        byId.map((m, i) => {
+          const p = m.get(ph.id);
+          const prev = i > 0 ? byId[i - 1].get(ph.id) : null;
+          const changed = prev && p && JSON.stringify(prev.agent.profiles) !== JSON.stringify(p.agent.profiles);
+          return h('td', { class: changed && 'pv-changed' }, profileCell(p && p.agent));
+        })));
+      if (ph.check) {
+        tbody.append(h('tr', { class: 'pv-check' }, byId.map((m, i) => {
+          const p = m.get(ph.id);
+          const prev = i > 0 ? byId[i - 1].get(ph.id) : null;
+          const changed = prev && p && p.check && prev.check && JSON.stringify(prev.check.agent.profiles) !== JSON.stringify(p.check.agent.profiles);
+          return h('td', { class: ['pv-checkcell', changed && 'pv-changed'] }, h('span', { class: 'pv-role', title: 'Checker' }, icon('check', 12)), profileCell(p && p.check && p.check.agent));
+        })));
+      }
+    }
+    table.append(tbody);
+    out.append(h('div', { class: 'table-wrap' }, table),
+      h('p', { class: 'hint', text: 'Each cell is the author’s profile; ticked rows are the checker’s. Highlighted cells change from the level before. “Pick one” is decided per objective.' }));
+  }
+
+  return (apiArg) => {
+    ({ getYaml, isValid, getModel } = apiArg);
+    return {
+      el,
+      onShow() { visible = true; refresh(); },
+      onYaml() { if (visible && !el.closest('[hidden]')) refresh(); else visible = false; },
+    };
+  };
+}
+
+// ------------------------------------------------------------------- editor
+
+/**
+ * The server's JSON sorts mapping keys; put `agents` back in the order the
+ * YAML lists them (block style), so form edits do not reorder the file.
+ */
+export function keepAgentOrder(model, yaml) {
+  if (!model || !model.agents || typeof model.agents !== 'object' || Array.isArray(model.agents)) return model;
+  const names = [];
+  let inAgents = false;
+  let indent = -1;
+  for (const line of String(yaml).split('\n')) {
+    if (/^\S/.test(line)) { inAgents = /^agents\s*:\s*(#.*)?$/.test(line); indent = -1; continue; }
+    if (!inAgents || !line.trim() || line.trim().startsWith('#')) continue;
+    const m = /^( +)("[^"]+"|'[^']+'|[^\s:#][^:]*?)\s*:/.exec(line);
+    if (!m) continue;
+    if (indent < 0) indent = m[1].length;
+    if (m[1].length === indent) names.push(m[2].replace(/^["']|["']$/g, ''));
+  }
+  const ordered = {};
+  for (const n of names) if (n in model.agents) ordered[n] = model.agents[n];
+  for (const [k, v] of Object.entries(model.agents)) if (!(k in ordered)) ordered[k] = v;
+  model.agents = ordered;
+  return model;
+}
+
+function newPlanModel() {
+  return {
+    version: 1,
+    name: 'new-plan',
+    description: '',
+    use_when: '',
+    acceptance: 'user',
+    agents: { implementer: { profile: undefined } },
+    phases: [{ id: 'implement', kind: 'implement', agent: 'implementer' }],
+  };
+}
+
+export async function planEditor(main, name, params) {
+  clear(main);
+  main.append(loading());
+  let doc;
+  let profiles;
+  let skills;
+  let summary = null;
+  const isNew = name === 'new';
+  try {
+    [profiles, skills] = await Promise.all([api.profiles(), api.skills()]);
+    if (isNew) {
+      let model;
+      if (params.get('from')) {
+        const src = await api.plan(params.get('from'));
+        model = src.parsed ? structuredClone(src.parsed) : newPlanModel();
+        model.name = `${params.get('from')}-copy`;
+      } else {
+        model = newPlanModel();
+        const first = profiles[0] && profiles[0].name;
+        model.agents.implementer.profile = first || 'ask';
+      }
+      const yaml = emit('plan', model);
+      const v = await api.validatePlan(yaml);
+      doc = { yaml, parsed: v.parsed, problems: v.problems };
+    } else {
+      doc = await api.plan(name);
+      const list = await api.plans();
+      summary = list.find((p) => p.name === name) || null;
+    }
+  } catch (e) {
+    clear(main).append(pageHead(isNew ? 'New plan' : name, null), h('div', { class: 'page-body' },
+      errorState(e.status === 404 ? `No plan named “${name}”` : 'Could not load the plan', e, e.status === 404 ? null : () => planEditor(main, name, params))));
+    return {};
+  }
+
+  const saveBtn = button('Save', () => onSave(), { variant: 'primary', disabled: true });
+  const status = h('span', { class: 'save-status', 'aria-live': 'polite' });
+  const actions = [];
+  if (!isNew) {
+    actions.push(button('Duplicate', () => navigate(`#/plans/new?from=${encodeURIComponent(name)}`), { icon: 'copy' }));
+    actions.push(button('History', () => navigate(`#/history?file=${encodeURIComponent(`plans/${name}.yaml`)}`), { icon: 'history' }));
+    if (summary && summary.source !== 'builtin') {
+      actions.push(button(summary.source === 'override' ? 'Remove override' : 'Delete', () => onDelete(), { icon: 'trash', class: 'btn-danger-text' }));
+    }
+  }
+  const [srcLabel, srcKind, srcTitle] = summary ? SOURCE[summary.source] : ['New', 'accent', 'Not saved yet'];
+  const head = pageHead(isNew ? 'New plan' : name, null, status, ...actions, saveBtn);
+  head.querySelector('.page-title').append(badge(srcLabel, srcKind, srcTitle));
+  head.prepend(h('a', { class: 'crumb', href: '#/plans' }, icon('back', 14), h('span', { text: 'Plans' })));
+
+  const env = { profiles, skills: skills.map((s) => s.name) };
+  let lastCommit = null;
+  const editor = docEditor({
+    doc: 'plan',
+    yaml: doc.yaml,
+    parsed: doc.parsed,
+    problems: doc.problems,
+    dirty: isNew,
+    validate: (y) => api.validatePlan(y),
+    normalize: keepAgentOrder,
+    renderForm: planForm(env),
+    tabs: [{ id: 'preview', label: 'Preview', render: previewTab() }],
+    onChange: (st) => {
+      saveBtn.disabled = !st.dirty || !st.valid || st.validating;
+      saveBtn.title = !st.valid ? 'Fix the problems first' : (!st.dirty ? 'No changes' : '');
+      clear(status);
+      if (st.validating) status.append(h('span', { class: 'muted', text: 'Checking…' }));
+      else if (!st.valid) status.append(h('span', { class: 'status-bad' }, icon('alert', 14), h('span', { text: 'Invalid — cannot save' })));
+      else if (st.dirty) status.append(h('span', { class: 'status-dirty', text: 'Unsaved changes' }));
+      else if (lastCommit) status.append(h('a', { class: 'status-ok', href: `#/history?commit=${lastCommit}` }, icon('check', 14), h('span', { text: `Saved · ${shortId(lastCommit)}` })));
+    },
+  });
+
+  async function onSave() {
+    const st = editor.state();
+    if (!st.valid) return;
+    const target = st.model.name;
+    const renamed = !isNew && target !== name;
+    const saved = await saveFlow({
+      file: `plans/${target}.yaml`,
+      note: renamed ? `This saves a new plan “${target}”; “${name}” stays as it is.` : (isNew ? null : null),
+      save: (message) => api.savePlan(target, st.yaml, message),
+    });
+    if (!saved) return;
+    lastCommit = saved.commit;
+    editor.markSaved(st.yaml);
+    if (isNew || renamed) {
+      navigate(`#/plans/${encodeURIComponent(target)}`, { force: true });
+    }
+  }
+
+  async function onDelete() {
+    const override = summary.source === 'override';
+    const ok = await dialog({
+      title: override ? `Remove your override of “${name}”?` : `Delete plan “${name}”?`,
+      body: override
+        ? [`plans/${name}.yaml is deleted and the built-in “${name}” plan is used again.`, 'This is a commit; you can roll it back from History.']
+        : [`plans/${name}.yaml is deleted. Objectives already running keep the plan they started with.`, 'This is a commit; you can roll it back from History.'],
+      confirm: override ? 'Remove override' : 'Delete plan',
+      danger: true,
+    });
+    if (!ok) return;
+    try {
+      const r = await api.deletePlan(name);
+      toast(`Deleted · ${shortId(r.commit)}`, 'success');
+      editor.markSaved(editor.yaml);
+      navigate('#/plans', { force: true });
+    } catch (e) {
+      toast(e.message, 'error');
+    }
+  }
+
+  clear(main).append(head, editor.el);
+  return { dirty: () => editor.state().dirty };
+}
+
+export { DIFFICULTIES };

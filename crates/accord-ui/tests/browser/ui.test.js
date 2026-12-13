@@ -1,0 +1,257 @@
+// Browser test of the web editor against `accord-ui-dev` (MemoryBackend).
+//
+//   cargo build -p accord-ui
+//   node crates/accord-ui/tests/browser/ui.test.js [path/to/accord-ui-dev] [screenshot-dir]
+//
+// Defaults: $CARGO_TARGET_DIR/debug/accord-ui-dev (or target/debug), and
+// screenshots in $UI_SHOTS or ./ui-shots. Uses the pre-installed Playwright.
+'use strict';
+
+const { spawn } = require('child_process');
+const path = require('path');
+const fs = require('fs');
+const { chromium } = require('playwright');
+
+const root = path.resolve(__dirname, '../../../..');
+const bin = process.argv[2]
+  || path.join(process.env.CARGO_TARGET_DIR || path.join(root, 'target'), 'debug', 'accord-ui-dev');
+const shots = process.argv[3] || process.env.UI_SHOTS || path.join(process.cwd(), 'ui-shots');
+fs.mkdirSync(shots, { recursive: true });
+
+let failures = 0;
+let passes = 0;
+function check(cond, what) {
+  if (cond) { passes += 1; console.log(`  ok   ${what}`); } else { failures += 1; console.log(`  FAIL ${what}`); }
+}
+
+function startServer() {
+  return new Promise((resolve, reject) => {
+    const child = spawn(bin, ['--port', '0', '--token', 'browser-test-token'], { stdio: ['ignore', 'pipe', 'pipe'] });
+    let out = '';
+    const timer = setTimeout(() => reject(new Error(`no URL from ${bin}: ${out}`)), 15000);
+    child.stdout.on('data', (d) => {
+      out += d;
+      const m = /(http:\/\/\S+\/ui\/)#token=(\S+)/.exec(out);
+      if (m) { clearTimeout(timer); resolve({ child, base: m[1], token: m[2] }); }
+    });
+    child.stderr.on('data', () => {});
+    child.on('exit', (code) => reject(new Error(`accord-ui-dev exited ${code}: ${out}`)));
+  });
+}
+
+function watch(page, problems) {
+  page.on('console', (m) => { if (m.type() === 'error' || m.type() === 'warning') problems.push(`console ${m.type()}: ${m.text()}`); });
+  page.on('pageerror', (e) => problems.push(`page error: ${e.message}`));
+  page.on('requestfailed', (r) => problems.push(`request failed: ${r.url()}`));
+  page.on('request', (r) => { if (!r.url().startsWith('http://127.0.0.1')) problems.push(`external request: ${r.url()}`); });
+}
+
+async function cspViolations(page) {
+  return page.evaluate(() => window.__csp || []);
+}
+
+async function newPage(browser, scheme, problems, width = 1440, height = 900) {
+  const ctx = await browser.newContext({ viewport: { width, height }, deviceScaleFactor: 2, colorScheme: scheme });
+  await ctx.addInitScript(() => {
+    window.__csp = [];
+    document.addEventListener('securitypolicyviolation', (e) => window.__csp.push(`${e.violatedDirective} ${e.blockedURI}`));
+  });
+  const page = await ctx.newPage();
+  watch(page, problems);
+  return page;
+}
+
+async function shot(page, name) {
+  await page.waitForTimeout(250);
+  await page.screenshot({ path: path.join(shots, `${name}.png`) });
+}
+
+(async () => {
+  const { child, base, token } = await startServer();
+  const browser = await chromium.launch();
+  const problems = [];
+  try {
+    const page = await newPage(browser, 'light', problems);
+
+    console.log('sign-in');
+    await page.goto(base);
+    await page.getByRole('heading', { name: 'Sign in to the configuration editor' }).waitFor();
+    check(true, 'sign-in form without a token');
+    await page.getByLabel('User token').fill('wrong-token');
+    await page.getByRole('button', { name: 'Sign in' }).click();
+    await page.getByText('That token was not accepted').waitFor();
+    check(true, 'a wrong token is refused');
+    // The browser logs the expected 401 of the wrong token; start counting after it.
+    problems.length = 0;
+    await page.goto(`${base}#token=${token}`);
+    await page.getByRole('heading', { name: 'Plans', level: 1 }).waitFor();
+    check(!page.url().includes(token), 'token removed from the address bar');
+    check((await page.evaluate(() => location.hash)) === '#/plans', 'lands on #/plans');
+    check((await page.evaluate(() => sessionStorage.getItem('accord-ui-token'))) === token, 'token kept in sessionStorage');
+
+    console.log('plans list');
+    const cards = page.locator('.plan-card');
+    await cards.first().waitFor();
+    check((await cards.count()) === 4, 'four plans listed');
+    check(await page.locator('.plan-card', { hasText: 'quick' }).getByText('Override').isVisible(), 'override badge on quick');
+    check(await page.locator('.plan-card', { hasText: 'docs' }).getByText('Custom').isVisible(), 'custom badge on docs');
+    await shot(page, 'plans-list-light');
+
+    console.log('comment warning (built-in with comments)');
+    await page.locator('.plan-card', { hasText: 'full' }).click();
+    const yaml = page.getByRole('textbox', { name: 'YAML', exact: true });
+    await yaml.waitFor();
+    const fullYaml = await yaml.inputValue();
+    if (/^\s*#/m.test(fullYaml)) {
+      const desc = page.locator('.form-section').first().getByLabel('Description', { exact: true });
+      await desc.fill('Changed');
+      await page.getByRole('heading', { name: 'Edit with the form?' }).waitFor();
+      check(true, 'warned that form edits drop YAML comments');
+      await page.getByRole('button', { name: 'Keep comments' }).click();
+      check((await yaml.inputValue()) === fullYaml, 'YAML unchanged after keeping comments');
+      check((await desc.inputValue()) !== 'Changed', 'form restored after keeping comments');
+    } else {
+      check(true, 'full has no comments (warning not applicable)');
+    }
+
+    console.log('plan editor: form -> YAML');
+    await page.goto(`${base}#/plans/docs`);
+    await yaml.waitFor();
+    await page.waitForFunction(() => document.querySelector('.code-text')?.value.includes('name: docs'));
+    const desc = page.locator('.form-section').first().getByLabel('Description', { exact: true });
+    await desc.fill('Docs: README, guides and comments: reviewed #1');
+    await page.waitForFunction(() => document.querySelector('.code-text').value.includes('description: "Docs: README, guides and comments: reviewed #1"'));
+    check(true, 'form edit regenerates YAML (with quoting)');
+    const regenerated = await yaml.inputValue();
+    check(regenerated.indexOf('  writer:') < regenerated.indexOf('  fact-checker:'), 'agents keep their YAML order');
+    const save = page.getByRole('button', { name: 'Save', exact: true });
+    await page.waitForFunction(() => !document.querySelector('.page-actions .btn-primary').disabled);
+    check(await save.isEnabled(), 'save enabled after a valid edit');
+    await shot(page, 'plan-editor-light');
+
+    console.log('preview');
+    await page.getByRole('tab', { name: 'Preview' }).click();
+    await page.locator('.pv-table').waitFor();
+    const headers = await page.locator('.pv-table thead th').allTextContents();
+    check(headers.join(',') === 'Phase,trivial,small,medium,large', 'preview has a column per difficulty');
+    check((await page.locator('.pv-table tbody').textContent()).includes('codex-high'), 'preview shows the checker profile');
+    await shot(page, 'plan-preview-light');
+    await page.getByRole('tab', { name: 'YAML' }).click();
+
+    console.log('unsaved-changes guard');
+    await page.getByRole('link', { name: 'Selector' }).click();
+    await page.getByRole('heading', { name: 'Discard unsaved changes?' }).waitFor();
+    await page.getByRole('button', { name: 'Keep editing' }).click();
+    check((await page.evaluate(() => location.hash)) === '#/plans/docs', 'stays on the editor after Keep editing');
+
+    console.log('break the YAML');
+    const good = await yaml.inputValue();
+    await yaml.fill(good.replace('max_rounds: 2', 'max_rounds: 0'));
+    const inline = page.locator('[data-path="phases[0].check.max_rounds"] .field-error');
+    await inline.waitFor();
+    check((await inline.textContent()).includes('at least 1'), 'semantic problem shown at its field');
+    check(await save.isDisabled(), 'save disabled while invalid');
+    const listed = page.locator('.problems-list .problem-where');
+    check((await listed.first().textContent()).startsWith('Line '), 'problem listed with its line');
+    check((await page.locator('.ln-err').count()) >= 1, 'gutter marks the problem line');
+    await shot(page, 'plan-problem-light');
+
+    await yaml.fill(good.replace('acceptance: user', 'acceptance: [user'));
+    await page.getByText('The form is paused.').waitFor();
+    check(true, 'syntax error pauses the form');
+    check(await save.isDisabled(), 'save disabled on syntax error');
+
+    console.log('fix and save');
+    await yaml.fill(good.replace('max_rounds: 2', 'max_rounds: 3'));
+    await page.waitForFunction(() => !document.querySelector('.page-actions .btn-primary').disabled);
+    check((await page.locator('.form-pane .field-error').count()) === 0, 'inline problems cleared');
+    check(await page.getByText('Valid', { exact: true }).isVisible(), 'problem list says valid');
+    check((await page.locator('[data-path="phases[0].check.max_rounds"] input').inputValue()) === '3', 'form refilled from YAML');
+    await save.click();
+    await page.getByLabel('Message (optional)').fill('Three review rounds for docs');
+    await page.locator('dialog').getByRole('button', { name: 'Save' }).click();
+    await page.locator('.toast.show', { hasText: 'Saved · commit' }).waitFor();
+    check(await page.locator('.save-status', { hasText: 'Saved ·' }).isVisible(), 'commit id shown after save');
+
+    console.log('history');
+    await page.getByRole('link', { name: 'History' }).click();
+    await page.locator('.commit').first().waitFor();
+    check((await page.locator('.commit .commit-msg').first().textContent()) === 'Three review rounds for docs', 'save appears first in history');
+    await page.locator('.diff-lines').first().waitFor();
+    check(await page.locator('.dl-add', { hasText: 'max_rounds: 3' }).isVisible(), 'diff shows the added line');
+    check(await page.locator('.dl-del', { hasText: 'max_rounds: 2' }).isVisible(), 'diff shows the removed line');
+    await page.locator('.toast.show').waitFor({ state: 'detached', timeout: 8000 }).catch(() => {});
+    await page.waitForFunction(() => !document.querySelector('.toast.show'));
+    await shot(page, 'history-diff-light');
+
+    console.log('rollback');
+    await page.getByLabel('File', { exact: true }).selectOption('plans/docs.yaml');
+    await page.waitForFunction(() => location.hash.includes('file=plans%2Fdocs.yaml'));
+    await page.locator('.commit', { hasText: 'Add a docs plan' }).click();
+    await page.locator('.detail-head h2', { hasText: 'Add a docs plan' }).waitFor();
+    await page.getByRole('button', { name: 'Roll back to this version' }).click();
+    const dlg = page.locator('dialog');
+    await dlg.getByRole('heading', { name: 'Roll back this file?' }).waitFor();
+    check((await dlg.textContent()).includes('plans/docs.yaml'), 'confirm names the file');
+    check((await dlg.textContent()).includes('Add a docs plan'), 'confirm names the commit');
+    await dlg.getByRole('button', { name: 'Roll back' }).click();
+    await page.locator('.toast.show', { hasText: 'Rolled back' }).waitFor();
+    await page.locator('.commit .commit-msg', { hasText: 'Roll back plans/docs.yaml' }).first().waitFor();
+    check(true, 'rollback recorded as a new commit');
+    await page.goto(`${base}#/plans/docs`);
+    await yaml.waitFor();
+    await page.waitForFunction(() => document.querySelector('.code-text')?.value.includes('name: docs'));
+    check((await yaml.inputValue()).includes('max_rounds: 2'), 'plan restored to the old content');
+
+    console.log('other pages');
+    for (const [hash, heading] of [['#/selector', 'Selector'], ['#/projects', 'Projects'], ['#/skills/house-style', 'Skills']]) {
+      await page.goto(`${base}${hash}`);
+      await page.getByRole('heading', { name: heading, level: 1 }).waitFor();
+      check(true, `${heading} page renders`);
+    }
+    await shot(page, 'skills-light');
+    await page.goto(`${base}#/selector`);
+    await page.locator('table.rules').waitFor();
+    await shot(page, 'selector-light');
+
+    check((await cspViolations(page)).length === 0, 'no CSP violations (light)');
+
+    console.log('dark screenshots');
+    const dark = await newPage(browser, 'dark', problems);
+    await dark.goto(`${base}#token=${token}`);
+    await dark.locator('.plan-card').first().waitFor();
+    await shot(dark, 'plans-list-dark');
+    await dark.goto(`${base}#/plans/full`);
+    await dark.locator('.code-text').waitFor();
+    await dark.waitForTimeout(400);
+    await shot(dark, 'plan-editor-dark');
+    await dark.getByRole('tab', { name: 'Preview' }).click();
+    await dark.locator('.pv-table').waitFor();
+    await shot(dark, 'plan-preview-dark');
+    await dark.goto(`${base}#/history`);
+    await dark.locator('.diff-lines').first().waitFor();
+    await shot(dark, 'history-diff-dark');
+    check((await cspViolations(dark)).length === 0, 'no CSP violations (dark)');
+
+    console.log('narrow window (900px)');
+    const narrow = await newPage(browser, 'light', problems, 900, 800);
+    await narrow.goto(`${base}#token=${token}`);
+    await narrow.locator('.plan-card').first().waitFor();
+    await narrow.goto(`${base}#/plans/full`);
+    await narrow.locator('.code-text').waitFor();
+    await narrow.waitForTimeout(400);
+    const overflow = await narrow.evaluate(() => document.documentElement.scrollWidth > window.innerWidth);
+    check(!overflow, 'no horizontal page overflow at 900px');
+    await shot(narrow, 'plan-editor-900');
+
+    check(problems.length === 0, `no console errors or external requests${problems.length ? `: ${problems.join(' | ')}` : ''}`);
+  } catch (e) {
+    failures += 1;
+    console.log(`  FAIL ${e.stack || e}`);
+  } finally {
+    await browser.close();
+    child.kill();
+  }
+  console.log(`\n${passes} passed, ${failures} failed; screenshots in ${shots}`);
+  process.exit(failures ? 1 : 0);
+})();

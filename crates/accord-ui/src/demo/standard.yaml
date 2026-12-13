@@ -1,0 +1,46 @@
+version: 1
+name: standard
+description: A checked design, independently reviewed implementation and verification.
+use_when: Self-contained features and fixes with a clear scope.
+
+acceptance: evidence
+
+defaults:
+  questions: allowed
+  on_attempts_exhausted: ask_human
+
+agents:
+  architect:
+    profile:
+      default: claude-high
+      trivial: claude-fast
+  implementer:
+    profile:
+      default: claude-high
+      small: claude-fast
+  reviewer:
+    profile: [codex-high, claude-high]
+  tester:
+    profile: claude-high
+
+phases:
+  - id: design
+    kind: design
+    agent: architect
+    check:
+      agent: reviewer
+      max_rounds: 2
+      on_no_accord: ask_human
+  - id: implement
+    kind: implement
+    agent: implementer
+    check:
+      agent: reviewer
+      independent_provider: true
+      max_rounds: 3
+      on_no_accord: ask_human
+  - id: verify
+    kind: verify
+    agent: tester
+    max_correction_rounds: 2
+    on_no_accord: ask_human
