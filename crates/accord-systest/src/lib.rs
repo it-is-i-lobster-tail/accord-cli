@@ -587,6 +587,26 @@ impl Api {
         }
     }
 
+    /// The objective completes when the last terminal report is processed; the
+    /// service marks that attempt and its job `succeeded` only once it sees
+    /// the worker process end, a moment later. Waits (bounded, 20s) until no
+    /// job is queued or running so that job states can be asserted.
+    pub async fn wait_jobs_idle(&self, obj: &str) {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let act = self.activity(obj).await;
+            let busy = act["jobs"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|j| matches!(j["state"].as_str(), Some("queued" | "running")));
+            if !busy || Instant::now() >= deadline {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
     /// `(state, phase, readiness)` of an objective.
     pub async fn objective_state(&self, obj: &str) -> (String, String, String) {
         let r = self.record(obj, false).await;
@@ -606,6 +626,7 @@ impl Api {
             let (state, phase, ready) = self.objective_state(obj).await;
             if state == "completed" {
                 assert_eq!(ready, "ready", "objective completed with readiness {ready}");
+                self.wait_jobs_idle(obj).await;
                 return;
             }
             let act = self.activity(obj).await;

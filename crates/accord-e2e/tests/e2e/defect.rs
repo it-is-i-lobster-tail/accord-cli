@@ -125,20 +125,26 @@ fn milestone4(tester_files_finding: bool) {
         "failing round-trip evidence and a corrective task implementing",
         LONG_WAIT,
         || {
-            let (Some(a), Some(w)) = (
-                e.try_json(&["board", &obj, "acceptance"]),
-                e.try_json(&["board", &obj, "work"]),
-            ) else {
+            // Sample the work view FIRST: the corrective task only exists once
+            // the tester's terminal report was processed, and the gate then
+            // holds it, so an acceptance view read afterwards is stable and
+            // reflects that terminal state (the other way round it could be
+            // the pre-terminal view with partial evidence).
+            let Some(w) = e.try_json(&["board", &obj, "work"]) else {
                 return false;
             };
-            let ev = &crit_status(&a, "round trip")["evidence"];
-            if ev.is_null() || ev.s("result") != "fail" {
-                return false;
-            }
             let ok = w
                 .a("tasks")
                 .iter()
                 .any(|t| !t.s("corrects_finding").is_empty() && t.s("state") == "implementing");
+            if !ok {
+                return false;
+            }
+            let Some(a) = e.try_json(&["board", &obj, "acceptance"]) else {
+                return false;
+            };
+            let ev = &crit_status(&a, "round trip")["evidence"];
+            let ok = !ev.is_null() && ev.s("result") == "fail";
             if ok {
                 acc_a = a;
                 work_a = w;
@@ -660,8 +666,13 @@ fn bug_tester_blocked_after_failing_evidence() {
     // The failing system criterion comes first.
     let crits = [c[2].as_str(), c[0].as_str(), c[1].as_str()];
     let obj = e.start_objective("kv toolkit", &crits);
+    // The trace line is written by the worker after its terminal report; the
+    // job turns succeeded when the service sees the process end. Wait for both.
     e.wait_until("the first verification to end", LONG_WAIT, || {
         e.trace().iter().any(|t| t.job == "verify")
+            && e.jobs_of("verify")
+                .iter()
+                .any(|j| j.state.as_str() == "succeeded")
     });
     // Hold the corrective task so the picture is stable.
     let mut s = Soft::new();

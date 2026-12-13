@@ -591,6 +591,44 @@ impl Env {
             self.try_json(&["board", &self.obj, "overview"])
                 .is_some_and(|v| v.s("state") == state)
         });
+        self.settle_trace(false);
+    }
+
+    /// A fake worker appends its trace line only after its terminal report
+    /// was accepted and the service may already have acted on that report, so
+    /// the objective can read completed (or any later state) a moment before
+    /// the last run's line exists. Waits until every attempt whose terminal
+    /// report was accepted (`Succeeded`, plus `Running` ones when
+    /// `include_running`, for a completed objective) has its line and, with
+    /// `include_running`, no attempt is still running. Bounded:
+    /// killed workers never write one, and the tests then assert on what is
+    /// there.
+    pub fn settle_trace(&self, include_running: bool) {
+        use accord_core::AttemptState;
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            let act = self.activity();
+            let running = act
+                .attempts
+                .iter()
+                .filter(|a| a.state == AttemptState::Running)
+                .count();
+            let want = act
+                .attempts
+                .iter()
+                .filter(|a| {
+                    a.state == AttemptState::Succeeded
+                        || (include_running && a.state == AttemptState::Running)
+                })
+                .count();
+            // The attempt (and its job) turns succeeded only when the service
+            // sees the process end, a moment after the line is written.
+            let ended = !include_running || running == 0;
+            if (self.trace().len() >= want && ended) || Instant::now() > deadline {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
     }
 
     pub fn wait_completed(&self, timeout: Duration) {
@@ -613,6 +651,7 @@ impl Env {
                 s => s == "completed",
             }
         });
+        self.settle_trace(true);
     }
 
     /// Waits for an open question matching `pred` and returns it.

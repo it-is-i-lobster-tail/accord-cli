@@ -556,6 +556,22 @@ fn approve_with_blocking_finding_is_a_challenge() {
     let mut sc = kv_scenario();
     sc.review_blocking
         .insert("t1-writer".into(), vec![true, false]);
+    // Park any follow-up implementation (rework or corrective task) so the
+    // picture after the challenge is stable while it is inspected.
+    sc.gates = vec![
+        Gate {
+            job: job::IMPLEMENT.into(),
+            key_prefix: "t1-writer".into(),
+            skip: 1,
+            name: "rework".into(),
+        },
+        Gate {
+            job: job::IMPLEMENT.into(),
+            key_prefix: "fix-".into(),
+            skip: 0,
+            name: "fix".into(),
+        },
+    ];
     let e = run(sc);
     let mut s = Soft::new();
     e.wait_until("the reviewer's verdict on t1", LONG_WAIT, || {

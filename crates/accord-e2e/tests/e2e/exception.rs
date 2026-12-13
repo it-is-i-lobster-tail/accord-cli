@@ -132,6 +132,16 @@ fn failed_check_blocks_readiness_despite_approvals() {
         "gaps should include the failing criterion, the findings and the open question: {kinds:?}"
     );
     // The coordinator must not loop on its own while waiting for the user.
+    // First let the last worker process end (its job turns succeeded when the
+    // service sees the exit, after the state we waited on), then give a
+    // runaway coordinator time to show itself.
+    e.wait_until("no job queued or running", LONG_WAIT, || {
+        !e.activity()
+            .jobs
+            .iter()
+            .any(|j| matches!(j.state.as_str(), "queued" | "running"))
+    });
+    e.settle_trace(true);
     std::thread::sleep(Duration::from_millis(1500));
     for j in e.activity().jobs {
         chk!(
