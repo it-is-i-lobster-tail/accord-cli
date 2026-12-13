@@ -1,0 +1,193 @@
+//! Read-only service calls (port of `reads.go`). Each runs in one read
+//! transaction, re-validates the caller's identity inside it, and never
+//! schedules work or writes anything (artifact upload and backup write
+//! files, not database state).
+
+use std::path::{Path, PathBuf};
+
+use accord_core::record::{ArtifactRef, Kind, QuestionState};
+use accord_core::service::{
+    Activity, BackupResult, GetRecordRequest, PutArtifactRequest, RecordWithHistory, Snapshot,
+    SnapshotRequest, Status, ViewRequest,
+};
+use accord_core::{Error, Identity, JobState, Record, Result};
+use serde_json::Value;
+
+use crate::events::require_objective;
+use crate::permission::{own_objective, resolve};
+use crate::wtx::load_board;
+use crate::{Inner, validation};
+
+pub(crate) fn snapshot(inner: &Inner, who: &Identity, req: SnapshotRequest) -> Result<Snapshot> {
+    inner.store.read(|tx| {
+        let agent = resolve(tx, who)?;
+        own_objective(agent.as_ref(), &req.objective_id)?;
+        require_objective(tx, &req.objective_id)?;
+        Ok(Snapshot {
+            objective_id: req.objective_id.clone(),
+            records: tx.list_records(&req.objective_id, &req.kinds)?,
+            assignments: tx.list_assignments(&req.objective_id)?,
+            jobs: tx.list_jobs(&req.objective_id)?,
+            cursor: tx.max_seq()?,
+        })
+    })
+}
+
+pub(crate) fn view(inner: &Inner, who: &Identity, req: ViewRequest) -> Result<Value> {
+    inner.store.read(|tx| {
+        let agent = resolve(tx, who)?;
+        own_objective(agent.as_ref(), &req.objective_id)?;
+        require_objective(tx, &req.objective_id)?;
+        let b = load_board(tx, &inner.cfg, &req.objective_id, true)?;
+        b.view(req.view).to_value()
+    })
+}
+
+pub(crate) fn list_objectives(inner: &Inner, who: &Identity) -> Result<Vec<Record>> {
+    inner.store.read(|tx| {
+        let agent = resolve(tx, who)?;
+        let all = tx.list_objectives()?;
+        Ok(all
+            .into_iter()
+            .filter(|r| {
+                agent
+                    .as_ref()
+                    .is_none_or(|a| a.assignment.objective_id == r.id)
+            })
+            .collect())
+    })
+}
+
+pub(crate) fn get_record(
+    inner: &Inner,
+    who: &Identity,
+    req: GetRecordRequest,
+) -> Result<RecordWithHistory> {
+    inner.store.read(|tx| {
+        let agent = resolve(tx, who)?;
+        let record = tx.get_record(&req.id)?;
+        own_objective(agent.as_ref(), &record.objective_id)?;
+        let revisions = if req.history {
+            tx.revisions(&record.id)?
+        } else {
+            Vec::new()
+        };
+        Ok(RecordWithHistory { record, revisions })
+    })
+}
+
+pub(crate) fn activity(inner: &Inner, who: &Identity, objective_id: &str) -> Result<Activity> {
+    inner.store.read(|tx| {
+        let agent = resolve(tx, who)?;
+        own_objective(agent.as_ref(), objective_id)?;
+        require_objective(tx, objective_id)?;
+        let jobs = tx.list_jobs(objective_id)?;
+        let mut attempts = Vec::new();
+        for j in &jobs {
+            attempts.extend(tx.list_attempts_by_job(&j.id)?);
+        }
+        Ok(Activity {
+            assignments: tx.list_assignments(objective_id)?,
+            jobs,
+            attempts,
+        })
+    })
+}
+
+pub(crate) fn put_artifact(
+    inner: &Inner,
+    who: &Identity,
+    req: PutArtifactRequest,
+) -> Result<ArtifactRef> {
+    inner.store.read(|tx| resolve(tx, who).map(|_| ()))?;
+    if validation::blank(&req.name) {
+        return Err(Error::invalid("artifact name is required"));
+    }
+    Ok(inner
+        .store
+        .put_artifact(&req.name, &req.media_type, &req.content)?)
+}
+
+pub(crate) fn get_artifact(inner: &Inner, who: &Identity, sha256: &str) -> Result<Vec<u8>> {
+    inner.store.read(|tx| -> Result<()> {
+        resolve(tx, who)?;
+        tx.get_artifact_meta(sha256)?;
+        Ok(())
+    })?;
+    Ok(inner.store.artifacts().get(sha256)?)
+}
+
+pub(crate) fn status(inner: &Inner, who: &Identity) -> Result<Status> {
+    let info = inner
+        .sched_info
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    let started = inner
+        .started
+        .replace_nanosecond(0)
+        .unwrap_or(inner.started)
+        .format(&time::format_description::well_known::Rfc3339)
+        .map_err(|e| Error::internal(format!("format time: {e}")))?;
+    let mut st = Status {
+        version: inner.version.clone(),
+        instance: inner.instance.clone(),
+        data_dir: inner.data_dir.display().to_string(),
+        started_at: started,
+        ..Default::default()
+    };
+    if let Some(f) = &info {
+        (st.scheduler_on, st.running_jobs) = f();
+    }
+    inner.store.read(|tx| -> Result<()> {
+        resolve(tx, who)?;
+        st.queued_jobs = tx.count_jobs(Some(JobState::Queued))?;
+        if info.is_none() {
+            st.running_jobs = tx.count_jobs(Some(JobState::Running))?;
+        }
+        st.open_questions = tx
+            .list_records("", &[Kind::Question])?
+            .iter()
+            .filter(|q| q.state == QuestionState::Open.as_str())
+            .count()
+            .try_into()
+            .unwrap_or(i64::MAX);
+        st.last_event_seq = tx.max_seq()?;
+        Ok(())
+    })?;
+    Ok(st)
+}
+
+pub(crate) fn backup(inner: &Inner, who: &Identity, dest_dir: &str) -> Result<BackupResult> {
+    if !who.is_user() {
+        return Err(Error::forbidden("backups are user only"));
+    }
+    let parent = inner.data_dir.join("backups");
+    let dest: PathBuf = if dest_dir.is_empty() {
+        parent.join(accord_store::backup_dir_name(inner.clock.now()))
+    } else {
+        PathBuf::from(dest_dir)
+    };
+    let abs = std::path::absolute(&dest).map_err(|e| Error::invalid(e.to_string()))?;
+    let info = inner
+        .store
+        .backup(&abs)
+        .map_err(|e| Error::internal(e.to_string()))?;
+    let keep = usize::try_from(inner.cfg.retention.keep_backups).unwrap_or(0);
+    if keep > 0
+        && inside(&parent, &abs)
+        && let Err(e) = accord_store::prune_backups(&parent, keep)
+    {
+        tracing::warn!(error = %e, "engine: prune backups");
+    }
+    Ok(BackupResult {
+        dir: abs.display().to_string(),
+        db_bytes: i64::try_from(info.db_bytes).unwrap_or(i64::MAX),
+        artifacts: i64::try_from(info.artifacts).unwrap_or(i64::MAX),
+    })
+}
+
+/// Whether `p` is strictly inside `parent`.
+fn inside(parent: &Path, p: &Path) -> bool {
+    std::path::absolute(parent).is_ok_and(|ap| p != ap && p.starts_with(&ap))
+}

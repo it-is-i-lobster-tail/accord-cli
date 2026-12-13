@@ -1,0 +1,632 @@
+//! Op appliers (port of `ops.go`): decode, validate (see
+//! [`crate::validation`]) and write each change.
+
+use accord_core::ops::{
+    ApprovalSubmit, BaselinePropose, CandidateRecord, EvidenceRecord, FindingOpen, JobRetry,
+    ObjectiveCreate, ObjectiveUpdate, PlanPropose, QuestionAsk, Reason, SectionPut, SectionRemove,
+    TaskSubmit, VerifyComplete,
+};
+use accord_core::record::{
+    Answer, Approval, ApprovalState, BaselineState, Brief, BriefState, Criterion, CriterionState,
+    Escalation, EvidenceState, Exception, ExceptionState, FindingState, Kind, Objective,
+    ObjectiveState, Phase, PlanState, QuestionState, Readiness, Section, SectionState, TaskState,
+    Verdict,
+};
+use accord_core::{Change, Code, Error, ObservedCommit, Op, Record, Result};
+
+use crate::validation::{self, ApprovalEffect, Caller, PlanEntry};
+use crate::workflow::grants;
+use crate::wtx::{COORDINATOR, Wtx};
+
+fn require_no_id(ch: &Change) -> Result<()> {
+    if ch.id.is_empty() {
+        Ok(())
+    } else {
+        Err(Error::invalid(format!(
+            "{} creates a record; id must be empty",
+            ch.op
+        )))
+    }
+}
+
+/// An inspector observation; a missing worktree (`not_found`) falls back to
+/// the worker's payload.
+fn observed(r: Result<ObservedCommit>) -> Result<Option<ObservedCommit>> {
+    match r {
+        Ok(o) => Ok(Some(o)),
+        Err(e) if e.code == Code::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+impl Wtx<'_, '_> {
+    /// The record a change names, checking kind and objective.
+    fn target(&self, ch: &Change, kind: Kind) -> Result<Record> {
+        if ch.id.is_empty() {
+            return Err(Error::invalid(format!("{} requires an id", ch.op)));
+        }
+        let r = self.tx.get_record(&ch.id)?;
+        if r.objective_id != self.obj_id {
+            return Err(Error::forbidden(format!(
+                "record {} belongs to another objective",
+                ch.id
+            )));
+        }
+        if r.kind != kind {
+            return Err(Error::invalid(format!(
+                "record {} is a {}, not a {kind}",
+                ch.id, r.kind
+            )));
+        }
+        Ok(r)
+    }
+
+    fn objective_target(&self, ch: &Change) -> Result<()> {
+        if !ch.id.is_empty() && ch.id != self.obj_id {
+            return Err(Error::invalid(format!(
+                "{} targets the report's objective; id must be empty or {}",
+                ch.op, self.obj_id
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Applies change `i`.
+pub(crate) fn apply(w: &mut Wtx<'_, '_>, i: usize, ch: &Change) -> Result<()> {
+    let actor = w.actor_string();
+    let asg = w.assignment().cloned();
+    let caller = Caller {
+        persona: w.actor.persona,
+        assignment: asg.as_ref(),
+    };
+    match ch.op {
+        Op::ObjectiveCreate => {
+            if w.obj_id.is_empty() {
+                objective_create(w, i, ch, &actor)
+            } else {
+                Err(Error::invalid(
+                    "objective.create must be the only change in its report",
+                ))
+            }
+        }
+        Op::ObjectiveUpdate => {
+            w.objective_target(ch)?;
+            let p: ObjectiveUpdate = ch.decode()?;
+            validation::objective_update(&w.eng.cfg, &p)?;
+            w.set_objective(None, &actor, |o| {
+                if let Some(t) = &p.title {
+                    t.trim().clone_into(&mut o.title);
+                }
+                if let Some(d) = &p.description {
+                    d.clone_into(&mut o.description);
+                }
+                if p.overrides.is_some() {
+                    o.overrides.clone_from(&p.overrides);
+                }
+            })
+        }
+        Op::ObjectivePause => {
+            w.objective_target(ch)?;
+            let p: Reason = ch.decode()?;
+            let (r, _) = w.objective()?;
+            validation::pause(r.state_as::<Objective>()?)?;
+            let reason = if p.reason.is_empty() {
+                "paused by user".to_owned()
+            } else {
+                p.reason
+            };
+            w.set_objective(Some(ObjectiveState::Paused), &actor, |o| {
+                o.status_reason = reason;
+            })
+        }
+        Op::ObjectiveResume => {
+            w.objective_target(ch)?;
+            let _: Reason = ch.decode()?;
+            let (r, _) = w.objective()?;
+            validation::resume(r.state_as::<Objective>()?)?;
+            w.set_objective(Some(ObjectiveState::Active), &actor, |o| {
+                o.status_reason.clear();
+            })
+        }
+        Op::ObjectiveCancel => {
+            w.objective_target(ch)?;
+            let p: Reason = ch.decode()?;
+            let reason = if p.reason.is_empty() {
+                "cancelled by user".to_owned()
+            } else {
+                p.reason
+            };
+            w.cancel_objective(&reason, &actor)
+        }
+        Op::CriterionAdd => {
+            require_no_id(ch)?;
+            let cr: Criterion = ch.decode()?;
+            validation::criterion(&cr)?;
+            let id = w.change_id(Kind::Criterion, i, 0);
+            w.create(
+                &id,
+                Kind::Criterion,
+                "",
+                CriterionState::Active.as_str(),
+                &cr,
+                &actor,
+            )?;
+            Ok(())
+        }
+        Op::CriterionUpdate => {
+            let r = w.target(ch, Kind::Criterion)?;
+            if r.state != CriterionState::Active.as_str() {
+                return Err(Error::gate(format!("criterion {} is {}", r.id, r.state)));
+            }
+            let cr: Criterion = ch.decode()?;
+            validation::criterion(&cr)?;
+            w.update(&r.id, "", &cr, &actor)?;
+            Ok(())
+        }
+        Op::CriterionRemove => {
+            let r = w.target(ch, Kind::Criterion)?;
+            let _: Reason = ch.decode()?;
+            if r.state != CriterionState::Active.as_str() {
+                return Err(Error::gate(format!(
+                    "criterion {} is already {}",
+                    r.id, r.state
+                )));
+            }
+            w.set_state(&r.id, CriterionState::Removed.as_str(), &actor)?;
+            Ok(())
+        }
+        Op::BriefPut => {
+            require_no_id(ch)?;
+            let br: Brief = ch.decode()?;
+            validation::brief(&br)?;
+            if let Ok(ex) = w.tx.get_record_by_key(&w.obj_id, Kind::Brief, "brief") {
+                w.update(&ex.id, BriefState::Current.as_str(), &br, &actor)?;
+            } else {
+                let id = w.change_id(Kind::Brief, i, 0);
+                w.create(
+                    &id,
+                    Kind::Brief,
+                    "brief",
+                    BriefState::Current.as_str(),
+                    &br,
+                    &actor,
+                )?;
+            }
+            Ok(())
+        }
+        Op::SectionPut => {
+            require_no_id(ch)?;
+            let p: SectionPut = ch.decode()?;
+            let b = w.board()?;
+            validation::section_put(&b, &p)?;
+            let data = Section {
+                title: p.title.clone(),
+                body: p.body.clone(),
+            };
+            if let Some(s) = b.section_by_key(&p.key) {
+                if s.state == SectionState::Current && s.data == data {
+                    return Ok(()); // unchanged: no new revision, approvals stay current
+                }
+                w.update(&s.rec.id, SectionState::Current.as_str(), &data, &actor)?;
+            } else {
+                let id = w.change_id(Kind::Section, i, 0);
+                w.create(
+                    &id,
+                    Kind::Section,
+                    &p.key,
+                    SectionState::Current.as_str(),
+                    &data,
+                    &actor,
+                )?;
+            }
+            Ok(())
+        }
+        Op::SectionRemove => {
+            require_no_id(ch)?;
+            let p: SectionRemove = ch.decode()?;
+            let b = w.board()?;
+            let id = validation::section_remove(&b, &p.key)?;
+            w.set_state(&id, SectionState::Removed.as_str(), &actor)?;
+            Ok(())
+        }
+        Op::BaselinePropose => {
+            require_no_id(ch)?;
+            let p: BaselinePropose = ch.decode()?;
+            let b = w.board()?;
+            let bl = validation::baseline_propose(&b, &p)?;
+            let id = w.change_id(Kind::Baseline, i, 0);
+            let rec = w.create(
+                &id,
+                Kind::Baseline,
+                "",
+                BaselineState::Proposed.as_str(),
+                &bl,
+                &actor,
+            )?;
+            let appr = Approval {
+                target: rec.to_ref(),
+                target_kind: Kind::Baseline,
+                candidate_commit: String::new(),
+                verdict: Verdict::Approve,
+                rationale: p.rationale,
+                conditions: Vec::new(),
+                persona: w.actor.persona,
+                provider: asg.as_ref().map(|a| a.provider.clone()).unwrap_or_default(),
+                assignment_id: asg.as_ref().map(|a| a.id.clone()).unwrap_or_default(),
+            };
+            let aid = w.change_id(Kind::Approval, i, 1);
+            w.create(
+                &aid,
+                Kind::Approval,
+                "",
+                ApprovalState::Recorded.as_str(),
+                &appr,
+                &actor,
+            )?;
+            Ok(())
+        }
+        Op::PlanPropose => {
+            require_no_id(ch)?;
+            let p: PlanPropose = ch.decode()?;
+            let b = w.board()?;
+            let d = validation::plan_propose(&b, &p)?;
+            let mut id_by_key = std::collections::HashMap::new();
+            let mut refs = Vec::with_capacity(d.entries.len());
+            for (pk, e) in &d.entries {
+                match e {
+                    PlanEntry::Keep(r) => {
+                        id_by_key.insert(pk.clone(), r.id.clone());
+                        refs.push(r.clone());
+                    }
+                    PlanEntry::New {
+                        key,
+                        content,
+                        index,
+                        ..
+                    } => {
+                        let mut t = (**content).clone();
+                        t.deps = t
+                            .deps
+                            .iter()
+                            .map(|dk| id_by_key.get(dk).cloned().unwrap_or_default())
+                            .collect();
+                        let id = w.change_id(Kind::Task, i, index + 1);
+                        let rec = w.create(
+                            &id,
+                            Kind::Task,
+                            key,
+                            TaskState::Planned.as_str(),
+                            &t,
+                            &actor,
+                        )?;
+                        id_by_key.insert(pk.clone(), rec.id.clone());
+                        refs.push(rec.to_ref());
+                    }
+                }
+            }
+            // Engine obligation: earlier tasks not carried over are cancelled.
+            for id in &d.cancel {
+                w.set_state(id, TaskState::Cancelled.as_str(), COORDINATOR)?;
+            }
+            let plan = validation::plan_record(&d, refs);
+            let id = w.change_id(Kind::Plan, i, 0);
+            w.create(
+                &id,
+                Kind::Plan,
+                "",
+                PlanState::Proposed.as_str(),
+                &plan,
+                &actor,
+            )?;
+            Ok(())
+        }
+        Op::ApprovalSubmit => {
+            require_no_id(ch)?;
+            let p: ApprovalSubmit = ch.decode()?;
+            if p.target.id.is_empty() {
+                return Err(Error::invalid("approval target id is required"));
+            }
+            let tr = w.tx.get_record(&p.target.id)?;
+            if tr.objective_id != w.obj_id {
+                return Err(Error::forbidden(format!(
+                    "record {} belongs to another objective",
+                    tr.id
+                )));
+            }
+            let b = w.board()?;
+            let cfg = w.config()?;
+            let g = grants(&b, Escalation::ReviewCycles, &tr.id);
+            let (appr, effect) =
+                validation::approval_submit(&b, &cfg, caller, p, &w.opened_blocking.clone(), g)?;
+            let id = w.change_id(Kind::Approval, i, 0);
+            w.create(
+                &id,
+                Kind::Approval,
+                "",
+                ApprovalState::Recorded.as_str(),
+                &appr,
+                &actor,
+            )?;
+            match effect {
+                ApprovalEffect::Baseline(id, st) => {
+                    w.set_state(&id, st.as_str(), &actor)?;
+                }
+                ApprovalEffect::PlanApproved(id, tasks) => {
+                    w.set_state(&id, PlanState::Approved.as_str(), &actor)?;
+                    for t in tasks {
+                        w.set_state(&t, TaskState::Pending.as_str(), &actor)?;
+                    }
+                }
+                ApprovalEffect::PlanChallenged(id) => {
+                    w.set_state(&id, PlanState::Challenged.as_str(), &actor)?;
+                }
+                ApprovalEffect::TaskApproved(id) => {
+                    w.set_state(&id, TaskState::Approved.as_str(), &actor)?;
+                }
+                ApprovalEffect::TaskChallenged(id, st, d) => {
+                    w.update(&id, st.as_str(), &*d, &actor)?;
+                }
+                ApprovalEffect::None => {}
+            }
+            Ok(())
+        }
+        Op::TaskSubmit | Op::TaskBlock => {
+            let r = w.target(ch, Kind::Task)?;
+            crate::permission::check_implementer(asg.as_ref(), &r.id)?;
+            let b = w.board()?;
+            let Some(t) = b.task_by_id(&r.id) else {
+                return Err(Error::not_found(format!("task {} not found", r.id)));
+            };
+            if ch.op == Op::TaskBlock {
+                let p: Reason = ch.decode()?;
+                let d = validation::task_block(t, &p.reason)?;
+                w.update(&r.id, TaskState::Blocked.as_str(), &d, &actor)?;
+                return Ok(());
+            }
+            let p: TaskSubmit = ch.decode()?;
+            let obs = match w.eng.inspector() {
+                Some(insp) => observed(insp.observe_task(&w.obj_id, &r.id))?,
+                None => None,
+            };
+            let d = validation::task_submit(t, &p, obs.as_ref())?;
+            w.update(&r.id, TaskState::InReview.as_str(), &d, &actor)?;
+            Ok(())
+        }
+        Op::CandidateRecord => {
+            require_no_id(ch)?;
+            let p: CandidateRecord = ch.decode()?;
+            let b = w.board()?;
+            let obs = match w.eng.inspector() {
+                Some(insp) => observed(insp.observe_integration(&w.obj_id))?,
+                None => None,
+            };
+            let (_, od) = w.objective()?;
+            let env = accord_core::config::verification_env_name(od.overrides.as_ref()).to_owned();
+            let d = validation::candidate_record(&b, &p, obs.as_ref(), &env)?;
+            for id in &d.supersede {
+                w.set_state(
+                    id,
+                    accord_core::record::CandidateState::Superseded.as_str(),
+                    &actor,
+                )?;
+            }
+            let id = w.change_id(Kind::Candidate, i, 0);
+            w.create(
+                &id,
+                Kind::Candidate,
+                "",
+                d.state.as_str(),
+                &d.candidate,
+                &actor,
+            )?;
+            Ok(())
+        }
+        Op::EvidenceRecord => {
+            require_no_id(ch)?;
+            let p: EvidenceRecord = ch.decode()?;
+            let b = w.board()?;
+            let ev = validation::evidence_record(&b, caller, &p)?;
+            let id = w.change_id(Kind::Evidence, i, 0);
+            w.create(
+                &id,
+                Kind::Evidence,
+                "",
+                EvidenceState::Recorded.as_str(),
+                &ev,
+                &actor,
+            )?;
+            Ok(())
+        }
+        Op::FindingOpen => {
+            require_no_id(ch)?;
+            let p: FindingOpen = ch.decode()?;
+            let b = w.board()?;
+            let f = validation::finding_open(&b, &p, &actor)?;
+            let id = w.change_id(Kind::Finding, i, 0);
+            w.create(
+                &id,
+                Kind::Finding,
+                "",
+                FindingState::Open.as_str(),
+                &f,
+                &actor,
+            )?;
+            Ok(())
+        }
+        Op::FindingResolve | Op::FindingDismiss => {
+            let state = if ch.op == Op::FindingResolve {
+                FindingState::Resolved
+            } else {
+                FindingState::Dismissed
+            };
+            let r = w.target(ch, Kind::Finding)?;
+            let p: Reason = ch.decode()?;
+            let b = w.board()?;
+            let Some(f) = b.finding_by_id(&r.id) else {
+                return Err(Error::not_found(format!("finding {} not found", r.id)));
+            };
+            validation::finding_close(f)?;
+            let mut d = f.data.clone();
+            d.resolution = if p.reason.is_empty() {
+                format!("{state} by user")
+            } else {
+                p.reason
+            };
+            w.update(&r.id, state.as_str(), &d, &actor)?;
+            w.retire_finding_work(&d.corrective_task_id, &d.question_id)
+        }
+        Op::QuestionAsk => {
+            require_no_id(ch)?;
+            let p: QuestionAsk = ch.decode()?;
+            let b = w.board()?;
+            let q = validation::question_ask(&b, &p, &actor)?;
+            let id = w.change_id(Kind::Question, i, 0);
+            w.create(
+                &id,
+                Kind::Question,
+                "",
+                QuestionState::Open.as_str(),
+                &q,
+                &actor,
+            )?;
+            Ok(())
+        }
+        Op::QuestionAnswer => {
+            let r = w.target(ch, Kind::Question)?;
+            let ans: Answer = ch.decode()?;
+            let b = w.board()?;
+            let Some(q) = b.question_by_id(&r.id) else {
+                return Err(Error::not_found(format!("question {} not found", r.id)));
+            };
+            validation::question_answer(q, &ans)?;
+            let mut d = q.data.clone();
+            d.answer = Some(ans);
+            w.update(&r.id, QuestionState::Answered.as_str(), &d, &actor)?;
+            w.on_answer(&r.id, &d)
+        }
+        Op::ExceptionAccept => {
+            require_no_id(ch)?;
+            let ex: Exception = ch.decode()?;
+            let b = w.board()?;
+            validation::exception_accept(&b, &ex)?;
+            let id = w.change_id(Kind::Exception, i, 0);
+            w.create(
+                &id,
+                Kind::Exception,
+                "",
+                ExceptionState::Accepted.as_str(),
+                &ex,
+                &actor,
+            )?;
+            // Accepted findings need no corrective work.
+            for fid in &ex.findings {
+                if let Some(f) = b.finding_by_id(fid)
+                    && f.state == FindingState::Routed
+                    && !f.data.corrective_task_id.is_empty()
+                {
+                    w.retire_finding_work(&f.data.corrective_task_id, "")?;
+                }
+            }
+            Ok(())
+        }
+        Op::ExceptionRevoke => {
+            let r = w.target(ch, Kind::Exception)?;
+            let _: Reason = ch.decode()?;
+            if r.state != ExceptionState::Accepted.as_str() {
+                return Err(Error::gate(format!("exception {} is {}", r.id, r.state)));
+            }
+            w.set_state(&r.id, ExceptionState::Revoked.as_str(), &actor)?;
+            let ex = r.decode::<Exception>()?;
+            let b = w.board()?;
+            // A routed finding whose corrective task was retired goes back
+            // to open so that it is routed again.
+            for fid in &ex.findings {
+                let Some(f) = b.finding_by_id(fid) else {
+                    continue;
+                };
+                if f.state != FindingState::Routed || f.data.corrective_task_id.is_empty() {
+                    continue;
+                }
+                if b.exception_covering(fid).is_some() {
+                    continue;
+                }
+                if b.task_by_id(&f.data.corrective_task_id)
+                    .is_some_and(|t| t.state == TaskState::Cancelled)
+                {
+                    let mut d = f.data.clone();
+                    d.corrective_task_id.clear();
+                    w.update(&f.rec.id, FindingState::Open.as_str(), &d, COORDINATOR)?;
+                }
+            }
+            Ok(())
+        }
+        Op::JobRetry => {
+            let p: JobRetry = ch.decode()?;
+            let id = if p.job_id.is_empty() {
+                ch.id.clone()
+            } else {
+                p.job_id
+            };
+            if id.is_empty() {
+                return Err(Error::invalid("job_id is required"));
+            }
+            let j = w.tx.get_job(&id)?;
+            validation::job_retry(&j, &w.obj_id)?;
+            let jid = j.id.clone();
+            w.requeue_job(j, true)?;
+            w.clear_job_escalations(&jid, "retried via job.retry")?;
+            let (r, _) = w.objective()?;
+            if r.state == ObjectiveState::Failed.as_str() {
+                w.set_objective(Some(ObjectiveState::Active), &actor, |o| {
+                    o.status_reason.clear();
+                })?;
+            }
+            Ok(())
+        }
+        Op::VerifyComplete => {
+            // Checked once every change of the report is applied.
+            let _: VerifyComplete = ch.decode()?;
+            Ok(())
+        }
+    }
+}
+
+fn objective_create(w: &mut Wtx<'_, '_>, i: usize, ch: &Change, actor: &str) -> Result<()> {
+    require_no_id(ch)?;
+    let p: ObjectiveCreate = ch.decode()?;
+    validation::objective_create(&w.eng.cfg, &p)?;
+    let (top, branch) = validation::repo_info(&p.repo_path, &p.base_branch)?;
+    let id = w.change_id(Kind::Objective, i, 0);
+    w.obj_id.clone_from(&id);
+    let od = Objective {
+        title: p.title.trim().to_owned(),
+        description: p.description.clone(),
+        repo_path: top,
+        base_branch: branch,
+        phase: Phase::Research,
+        status_reason: String::new(),
+        readiness: Readiness::NotReady,
+        overrides: p.overrides.clone(),
+    };
+    w.create(
+        &id,
+        Kind::Objective,
+        "",
+        ObjectiveState::Active.as_str(),
+        &od,
+        actor,
+    )?;
+    for (k, cr) in p.criteria.iter().enumerate() {
+        let cid = w.change_id(Kind::Criterion, i, k + 1);
+        w.create(
+            &cid,
+            Kind::Criterion,
+            "",
+            CriterionState::Active.as_str(),
+            cr,
+            actor,
+        )?;
+    }
+    Ok(())
+}

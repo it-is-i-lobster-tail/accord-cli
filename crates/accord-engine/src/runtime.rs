@@ -1,0 +1,263 @@
+//! The scheduler's write path (port of `runtime.go`).
+//!
+//! * [`Engine::exec`](crate::Engine::exec) / [`Engine::query`](crate::Engine::query)
+//!   run a closure in one write / read transaction (the scheduler claims
+//!   jobs, creates attempts and issues tokens with
+//!   [`crate::persona::issue_attempt_token`] inside `exec`).
+//! * [`Engine::finish_attempt`](crate::Engine::finish_attempt) records an
+//!   attempt's outcome, revokes its token, and reconciles the job, all in
+//!   one transaction, then settles the objective:
+//!   * `Succeeded` → job succeeded;
+//!   * `Abandoned` → job re-queued now (resuming);
+//!   * `Retry` → re-queued after [`Limits::retry_backoff`] of the attempts
+//!     used, or failed once the attempt budget is spent;
+//!   * `Rejected` → re-queued now with fresh context, or failed once the
+//!     budget is spent;
+//!   * `Failed` → job failed.
+//!
+//!   A failed job raises a `job_failed` question (retry / stop). On a
+//!   cancelled or failed objective a re-queue becomes a cancellation. It is
+//!   idempotent: an attempt that is no longer running/uncertain is left
+//!   alone.
+//! * [`Engine::budget_exhausted`](crate::Engine::budget_exhausted) fails an
+//!   objective whose attempt or cost budget is spent and cancels its queued
+//!   jobs (idempotent).
+//!
+//! [`Limits::retry_backoff`]: accord_core::config::Limits::retry_backoff
+
+use accord_core::record::{ArtifactRef, Escalation, Objective, ObjectiveState, Question};
+use accord_core::{Actor, AttemptState, Config, Error, JobState, Result};
+use accord_store::WriteTx;
+
+use crate::Inner;
+use crate::events::committed;
+use crate::persona::revoke_attempt_token;
+use crate::workflow::retry_options;
+use crate::wtx::{COORDINATOR, Wtx};
+
+/// How an attempt ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OutcomeKind {
+    /// The worker made its terminal report.
+    Succeeded,
+    /// Reports were rejected; re-run with fresh context.
+    Rejected,
+    /// A transient failure; retry after backoff.
+    Retry,
+    /// The attempt was abandoned (service restart, lease lost); resume.
+    Abandoned,
+    /// A permanent failure.
+    Failed,
+}
+
+/// An attempt's outcome, reported by the scheduler.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AttemptOutcome {
+    /// The attempt.
+    pub attempt_id: String,
+    /// How it ended.
+    pub kind: OutcomeKind,
+    /// Human-readable error, if any.
+    pub error: String,
+    /// The error code of a rejected report, if any.
+    pub error_code: String,
+    /// Provider session ID (kept for resumption).
+    pub session_id: String,
+    /// Cost of the attempt.
+    pub cost_usd: f64,
+    /// The attempt log artifact.
+    pub log: Option<ArtifactRef>,
+}
+
+impl AttemptOutcome {
+    /// An outcome of `kind` for `attempt_id` with no other details.
+    pub fn new(attempt_id: impl Into<String>, kind: OutcomeKind) -> Self {
+        AttemptOutcome {
+            attempt_id: attempt_id.into(),
+            kind,
+            error: String::new(),
+            error_code: String::new(),
+            session_id: String::new(),
+            cost_usd: 0.0,
+            log: None,
+        }
+    }
+}
+
+pub(crate) fn exec<T>(inner: &Inner, f: impl FnOnce(&mut WriteTx<'_>) -> Result<T>) -> Result<T> {
+    inner.write(|tx| {
+        let start = tx.max_seq()?;
+        let v = f(tx)?;
+        let c = committed(tx, start, "")?;
+        Ok((v, c))
+    })
+}
+
+pub(crate) fn objective_config(inner: &Inner, objective_id: &str) -> Result<Config> {
+    inner.store.read(|tx| {
+        let r = tx.get_record(objective_id)?;
+        let od = r.decode::<Objective>()?;
+        Ok(inner.cfg.resolve(od.overrides.as_ref()))
+    })
+}
+
+pub(crate) fn finish_attempt(inner: &Inner, out: AttemptOutcome) -> Result<()> {
+    inner.write(|tx| {
+        let start = tx.max_seq()?;
+        let mut at = tx.get_attempt(&out.attempt_id)?;
+        if at.state != AttemptState::Running && at.state != AttemptState::Uncertain {
+            return Ok(((), None));
+        }
+        let mut j = tx.get_job(&at.job_id)?;
+        let obj = j.objective_id.clone();
+        let now = inner.clock.now();
+        at.state = match out.kind {
+            OutcomeKind::Succeeded => AttemptState::Succeeded,
+            OutcomeKind::Abandoned => AttemptState::Abandoned,
+            OutcomeKind::Rejected | OutcomeKind::Retry | OutcomeKind::Failed => {
+                AttemptState::Failed
+            }
+        };
+        at.ended_at = Some(now);
+        at.error.clone_from(&out.error);
+        at.cost_usd += out.cost_usd;
+        if !out.session_id.is_empty() {
+            at.session_id.clone_from(&out.session_id);
+        }
+        if out.log.is_some() {
+            at.log.clone_from(&out.log);
+        }
+        revoke_attempt_token(&mut at);
+        tx.update_attempt(&at)?;
+        if let Ok(mut a) = tx.get_assignment(&j.assignment_id) {
+            a.attempts += 1;
+            a.cost_usd += out.cost_usd;
+            if !out.session_id.is_empty() {
+                a.session_id.clone_from(&out.session_id);
+            }
+            tx.update_assignment(&a)?;
+        }
+        let mut w = Wtx::new(inner, tx, format!("finish:{}", at.id), Actor::coordinator());
+        w.obj_id.clone_from(&obj);
+        if j.state == JobState::Running {
+            let (obj_rec, _) = w.objective()?;
+            let obj_state = obj_rec.state_as::<Objective>()?;
+            let dead = matches!(obj_state, ObjectiveState::Cancelled | ObjectiveState::Failed);
+            let used = j.attempts_used();
+            j.error.clone_from(&out.error);
+            let limits = w.config()?.limits;
+            enum Next {
+                Succeed,
+                Requeue(time::OffsetDateTime, String),
+                Fail(String),
+            }
+            let exhausted = used >= j.max_attempts;
+            let next = match out.kind {
+                OutcomeKind::Succeeded => Next::Succeed,
+                OutcomeKind::Abandoned => Next::Requeue(now, "attempt abandoned; resuming".into()),
+                OutcomeKind::Retry if exhausted => Next::Fail("attempts exhausted".into()),
+                OutcomeKind::Retry => {
+                    let n = u32::try_from(used.max(1)).unwrap_or(u32::MAX);
+                    Next::Requeue(
+                        now + limits.retry_backoff(n).to_time(),
+                        "retry after transient failure".into(),
+                    )
+                }
+                OutcomeKind::Rejected if exhausted => Next::Fail(format!(
+                    "reports rejected repeatedly ({})",
+                    out.error_code
+                )),
+                OutcomeKind::Rejected => Next::Requeue(
+                    now,
+                    format!(
+                        "report rejected ({}); re-queued with fresh context",
+                        out.error_code
+                    ),
+                ),
+                OutcomeKind::Failed => Next::Fail("permanent failure".into()),
+            };
+            match next {
+                Next::Succeed => w.set_job_state(j, JobState::Succeeded, "")?,
+                Next::Requeue(not_before, why) => {
+                    if dead {
+                        w.set_job_state(
+                            j,
+                            JobState::Cancelled,
+                            &format!("objective is {obj_state}"),
+                        )?;
+                    } else {
+                        j.state = JobState::Queued;
+                        j.not_before = not_before;
+                        w.tx.update_job(&j)?;
+                        w.note_job(&j.id);
+                        w.job_event(&j, accord_core::EventType::JobQueued, &why)?;
+                    }
+                }
+                Next::Fail(why) => {
+                    let (jid, kind) = (j.id.clone(), j.kind);
+                    w.set_job_state(j, JobState::Failed, &out.error)?;
+                    if !dead {
+                        let b = w.board()?;
+                        w.escalate(
+                            &b,
+                            Question {
+                                title: format!("Job {jid} ({kind}) failed"),
+                                context: format!(
+                                    "{why} after {used} attempt(s): {}",
+                                    out.error
+                                ),
+                                options: retry_options(),
+                                recommendation: "Check the attempt log in the work view; retry if the cause was transient.".into(),
+                                escalation: Some(Escalation::JobFailed),
+                                subject_id: jid,
+                                ..Default::default()
+                            },
+                        )?;
+                    }
+                }
+            }
+        }
+        w.settle()?;
+        drop(w);
+        let c = committed(tx, start, &obj)?;
+        Ok(((), c))
+    })
+}
+
+pub(crate) fn budget_exhausted(inner: &Inner, objective_id: &str, reason: &str) -> Result<()> {
+    inner.write(|tx| {
+        let start = tx.max_seq()?;
+        let r = tx.get_record(objective_id)?;
+        if r.kind != accord_core::Kind::Objective {
+            return Err(Error::not_found(format!(
+                "objective {objective_id} not found"
+            )));
+        }
+        if matches!(
+            r.state_as::<Objective>()?,
+            ObjectiveState::Cancelled | ObjectiveState::Failed | ObjectiveState::Completed
+        ) {
+            return Ok(((), None));
+        }
+        let mut w = Wtx::new(
+            inner,
+            tx,
+            format!("budget:{objective_id}:{start}"),
+            Actor::coordinator(),
+        );
+        w.obj_id = objective_id.to_owned();
+        let reason = if reason.is_empty() {
+            "budget exhausted".to_owned()
+        } else {
+            reason.to_owned()
+        };
+        let why = format!("objective failed: {reason}");
+        w.set_objective(Some(ObjectiveState::Failed), COORDINATOR, |o| {
+            o.status_reason = reason;
+        })?;
+        w.cancel_queued_jobs(&why)?;
+        drop(w);
+        let c = committed(tx, start, objective_id)?;
+        Ok(((), c))
+    })
+}

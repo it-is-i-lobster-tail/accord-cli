@@ -28,6 +28,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "accord-engine"
+version = "0.1.0"
+dependencies = [
+ "accord-board",
+ "accord-core",
+ "accord-store",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "time",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "accord-mcp"
 version = "0.1.0"
 dependencies = [
