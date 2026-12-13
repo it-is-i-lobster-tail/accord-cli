@@ -1,101 +1,126 @@
 # Accord
 
-A shared engineering workspace and coordinator for Claude and Codex.
+A local coordinator that has AI coding agents (Claude Code, Codex) take an
+objective in one of your Git repositories through research, an independently
+challenged design, a plan, implementation with cross-provider review,
+integration and verification against your acceptance criteria. You direct it
+from an MCP app (Claude Desktop, Claude Code) or the `accord` CLI.
 
-Accord turns an objective into researched decisions, an agreed design, bounded
-implementation tasks and a working prototype with recorded verification. You
-direct the work from the Claude or ChatGPT app; the installed CLIs (Claude Code
-in programmatic mode, Codex in non-interactive mode) run as background workers.
+Scope: one user, one Mac, existing Git repositories. No team features, GUI,
+distributed execution, public service, or automatic push/publish/deploy.
 
-Scope: one user, one Mac, existing Git repositories. No team features, custom
-GUI, distributed execution, public service, or automatic publish/deploy.
+- `accordd` — the service: MCP over loopback HTTP, scheduler, SQLite workspace.
+- `accord` — the terminal client (an MCP client of `accordd`) and the stdio
+  bridge `accord mcp`.
 
-- `accordd` — the persistent service (coordinator, scheduler, SQLite workspace)
-- `accord` — the small client; `accord mcp` exposes the same tool contract over MCP
-
-The design contract lives in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md);
-what is not yet proven is in [docs/GAPS.md](docs/GAPS.md).
+Design and behaviour: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md). What is
+unproven: [docs/GAPS.md](docs/GAPS.md).
 
 ## Build
 
 ```sh
-go build -o bin/ ./cmd/...
-go test ./...
+cargo build --release        # target/release/accordd, target/release/accord
 ```
 
-Requires Go 1.26+ and `git`. SQLite is compiled in (pure Go, no cgo).
+Rust edition 2024; built and tested with Rust 1.97.0 (no minimum version is
+declared; older toolchains are untested). Needs `git` at run time and a C
+compiler at build time (SQLite is compiled in via rusqlite's `bundled`
+feature). Workers need the `claude` and/or `codex` CLIs installed and logged in.
 
 ## Run
 
 ```sh
-accord service install        # macOS: user launchd agent, starts at login
-# or, anywhere:
-accordd                       # foreground
+accordd                      # foreground; data in $ACCORD_HOME or the platform default
+accord service install       # macOS: user LaunchAgent (com.accord.accordd), starts at login
+accord status
 ```
 
-Data lives in `~/Library/Application Support/Accord/` (override with
-`ACCORD_HOME`): `accord.sqlite3`, `artifacts/`, `config.json`, `worktrees/`,
-`logs/`, `backups/`.
+`accordd` listens on `127.0.0.1:7337` (or a free port if taken) and writes the
+actual URL to `<data>/endpoint.json`; the user bearer token is
+`<data>/user.token` (0600). Data directory: `~/Library/Application
+Support/Accord` on macOS, `~/.local/share/accord` elsewhere, or `$ACCORD_HOME`.
 
 ## Connect an app
 
-Claude Desktop / Claude Code (local stdio connector):
+`accord connect` prints the configuration for this machine:
 
-```json
-{ "mcpServers": { "accord": { "command": "/path/to/accord", "args": ["mcp"] } } }
-```
+- **Claude Desktop / Claude Code (stdio, preferred)** — runs `accord mcp`, a
+  stdio bridge that finds `accordd` via `endpoint.json`, works before the
+  service starts and follows it across restarts:
 
-Apps that need a URL (loopback Streamable HTTP, bearer token):
+  ```json
+  { "mcpServers": { "accord": { "command": "/path/to/accord", "args": ["mcp"] } } }
+  ```
 
-```sh
-ACCORD_MCP_TOKEN=... accord mcp --http 127.0.0.1:7337
-```
-
-ChatGPT and the mobile apps need a public HTTPS URL, so a tunnel you control
-must sit in front of that port (`--allow-host`, `--allow-origin`). See
-docs/GAPS.md — this route is not verified.
+  or `claude mcp add accord --scope user -- /path/to/accord mcp`.
+- **Hosts that take a URL** — `http://127.0.0.1:<port>/mcp` with header
+  `Authorization: Bearer <contents of user.token>` (`--show-token` includes
+  it). The URL changes if `accordd` had to pick another port.
+- **ChatGPT, mobile apps** — need a public HTTPS URL: run a tunnel you control
+  in front of the port and start `accordd --allow-host <tunnel host>
+  --allow-origin <app origin>`. Unverified; see docs/GAPS.md.
 
 ## Use
 
-From an app, ask it to start an objective; the tools are `accord_start_objective`,
-`accord_board`, `accord_questions`, `accord_answer_question`, `accord_decide`,
-`accord_accept_exception`, `accord_events`/`accord_ack` and friends. The same
-operations from a terminal:
+Ask the app to start an objective, then follow it on the board and answer the
+agents' questions. Main tools and the same operations in the terminal:
 
-```sh
-accord objective create --title "Add CSV export" --description "..." \
-  --repo ~/src/myapp --criterion "exports all rows" --criterion "optional: streams large files"
-accord board <objective> overview      # also: design decisions work findings acceptance
-accord questions
-accord answer <question-id> --option continue
-accord exception accept --objective <id> --criterion <id> --rationale "..."
-accord backup ~/accord-backup
-```
+| tool | CLI |
+|---|---|
+| `accord_start_objective` | `accord objective create --title T --description D --repo ~/src/app --criterion "exports all rows" --criterion "optional: streams large files"` |
+| `accord_list_objectives`, `accord_board` | `accord objective list`, `accord board <obj> [overview\|design\|decisions\|work\|findings\|acceptance]` |
+| `accord_questions`, `accord_answer_question` | `accord questions`, `accord answer <q> --option continue [--text ...]` |
+| `accord_decide` | `accord decide <id> --rev N --verdict approve\|challenge --rationale ...` |
+| `accord_accept_exception` | `accord exception accept --objective <obj> --criterion <crit> --rationale ...` |
+| `accord_report_finding` | `accord finding open --objective <obj> --title ... --route code` |
+| `accord_control` | `accord objective pause\|resume\|cancel <obj>`, `accord retry --objective <obj> <job>` |
+| `accord_activity`, `accord_events` | `accord activity <obj>`, `accord events --consumer me --wait 30` |
+| `accord_backup` | `accord backup [dir]` |
+
+Output is JSON (`--pretty` for tables). Mutating commands take `--request-id`
+(generated and printed when absent); reuse it only to retry the identical call.
 
 ## How work flows
 
-Researcher (sourced brief) → Architect + Challenger on different providers,
-both approving the same exact design baseline → Planner (tasks with criteria,
-dependencies, tests; architect checks) → Implementer in an isolated task
-worktree + Reviewer from the other provider → Integrator (runnable candidate)
-→ System tester in a fresh session. Findings return to the earliest affected
-stage: code → corrective task, interface → design, assumption → research,
-product ambiguity → you.
+Researcher (brief with sources) → architect proposes a design baseline →
+challenger on another provider approves or challenges it → planner splits it
+into tasks covering every required criterion → architect checks the plan →
+each task: implementer in its own worktree, reviewer on the other provider →
+integrator builds one candidate → tester in a fresh session records evidence
+per criterion. Findings go back to the earliest affected stage: code →
+corrective task, interface → design, assumption → research, product → you.
 
-An objective is **ready** only with an approved current design, reviewed
-implementation, a runnable integrated candidate, current passing evidence for
-every required criterion and no blocking findings. Approvals bind to exact
-revisions and commits; agreement never overrides a failing check; only you can
-change criteria or accept named exceptions.
-
-Accord never pushes, publishes or deploys. Work stays on local `accord/...`
-branches and worktrees under the data directory; your checkout is not touched.
+Workers are MCP clients of `accordd` with a per-attempt token; only their tool
+calls count, and each job ends with exactly one accepted terminal call.
+An objective is **ready** only with a current approved design and plan, every
+task approved at its exact commit, a current built candidate, current passing
+evidence for every required criterion, no blocking finding and no open
+question. Agreement never overrides a failing check; only you change criteria
+or accept named exceptions. Work stays on local `accord/...` branches and
+worktrees under the data directory; your checkout is not modified and nothing
+is pushed.
 
 ## Configure
 
-`config.json` in the data directory, merged over the defaults (`accord config show`):
-models by role (`roles`, `profiles`, selection `fixed|manual|random|weighted`),
-effort and concurrency limits (`limits`), artifact retention (`retention`) and
-verification environments (`verification_envs`). A provider of kind `script`
-runs any executable as a worker (invocation JSON on stdin), which is how the
-end-to-end tests drive the system deterministically.
+`config.json` in the data directory, merged over the defaults (`accord config
+show`, `accord config validate`): `providers` (`claude`, `codex`, `script`),
+`profiles` (provider + model + effort), `roles` per persona (selection
+`fixed|random|weighted|manual`), `limits` (rounds, attempts, concurrency,
+budgets, timeouts, backoff), `retention`, `verification_envs`,
+`allow_same_provider`. Objectives can override roles, limits and the
+verification environment. A `script` provider runs any executable as a worker;
+the test suites use it.
+
+## Test
+
+```sh
+cargo test --workspace
+```
+
+Unit, engine, scheduler and black-box suites (real `accordd`/`accord`
+processes, fake script workers). Opt-in, against real CLIs:
+
+- `ACCORD_TEST_CLAUDE_CLI=1 cargo test -p accord-mcp --test claude_cli` —
+  Claude Code connects and lists tools; no model call.
+- `ACCORD_LIVE_CLAUDE=1 cargo test -p accord-systest --test live_claude -- --nocapture`
+  — one real Claude Code (Haiku) research job. **Spends real model usage.**
