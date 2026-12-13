@@ -7,8 +7,8 @@ use std::collections::HashMap;
 use accord_core::config::Limits;
 use accord_core::record::{
     self as model, ApprovalState, BaselineState, BriefState, CandidateState, CriterionState,
-    DecisionState, EvidenceState, ExceptionState, FindingState, Kind, ObjectiveState, PlanState,
-    QuestionState, RecordData, SectionState, TaskState,
+    DecisionState, EvidenceState, ExceptionState, FindingState, Kind, ObjectiveState, OutputState,
+    PlanState, QuestionState, RecordData, SectionState, TaskState,
 };
 use accord_core::{Assignment, Attempt, Error, Job, Record, Result};
 use accord_plan::ResolvedPlan;
@@ -85,6 +85,8 @@ wrappers! {
     Exception(model::Exception, ExceptionState);
     /// A plan selection or override.
     Decision(model::Decision, DecisionState);
+    /// The document of a custom `document` phase.
+    Output(model::Output, OutputState);
 }
 
 /// The decoded, indexed snapshot of one objective. Construct it with
@@ -108,6 +110,7 @@ pub struct Board {
     pub(crate) candidates: Vec<Candidate>,
     pub(crate) exceptions: Vec<Exception>,
     pub(crate) decisions: Vec<Decision>,
+    pub(crate) outputs: Vec<Output>,
 
     /// Record ID → (kind, index within that kind's list). Excludes the
     /// objective.
@@ -213,6 +216,7 @@ impl Board {
             candidates: Vec::new(),
             exceptions: Vec::new(),
             decisions: Vec::new(),
+            outputs: Vec::new(),
             index: HashMap::new(),
             assignments: Vec::new(),
             assignment_idx: HashMap::new(),
@@ -266,6 +270,7 @@ impl Board {
                 Kind::Candidate => push!(b.candidates, Candidate, r),
                 Kind::Exception => push!(b.exceptions, Exception, r),
                 Kind::Decision => push!(b.decisions, Decision, r),
+                Kind::Output => push!(b.outputs, Output, r),
                 Kind::Objective => {
                     return Err(load_error(format!(
                         "record {id} has unknown kind {:?}",
@@ -365,6 +370,7 @@ impl Board {
             Kind::Candidate => &self.candidates[i].rec,
             Kind::Exception => &self.exceptions[i].rec,
             Kind::Decision => &self.decisions[i].rec,
+            Kind::Output => &self.outputs[i].rec,
         })
     }
 }
@@ -403,6 +409,7 @@ lists! {
     candidates, candidate_by_id, Candidate, Candidate;
     exceptions, exception_by_id, Exception, Exception;
     decisions, decision_by_id, Decision, Decision;
+    outputs, output_by_id, Output, Output;
 }
 
 /// The element with the highest round; ties go to the newest record.
@@ -504,12 +511,35 @@ impl Board {
             .collect()
     }
 
-    /// All non-cancelled tasks.
+    /// All non-cancelled tasks (work-plan, corrective and custom-phase
+    /// tasks).
     pub fn live_tasks(&self) -> Vec<&Task> {
         self.tasks
             .iter()
             .filter(|t| t.state != TaskState::Cancelled)
             .collect()
+    }
+
+    /// The live tasks of the implement phase: every live task that does not
+    /// belong to a custom `changes` phase.
+    pub fn work_tasks(&self) -> Vec<&Task> {
+        self.tasks
+            .iter()
+            .filter(|t| t.state != TaskState::Cancelled && t.data.phase.is_empty())
+            .collect()
+    }
+
+    /// The live tasks of the custom `changes` phase `phase_id`.
+    pub fn phase_tasks(&self, phase_id: &str) -> Vec<&Task> {
+        self.tasks
+            .iter()
+            .filter(|t| t.state != TaskState::Cancelled && t.data.phase == phase_id)
+            .collect()
+    }
+
+    /// The output record of the custom `document` phase `phase_id`.
+    pub fn output_for_phase(&self, phase_id: &str) -> Option<&Output> {
+        self.outputs.iter().find(|o| o.rec.key == phase_id)
     }
 
     /// Exceptions in state `accepted`.

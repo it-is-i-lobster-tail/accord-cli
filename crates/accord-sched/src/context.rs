@@ -5,9 +5,9 @@
 
 use std::collections::{HashMap, HashSet};
 
-use accord_board::{Baseline, Board, Candidate, Plan, Task};
+use accord_board::{Baseline, Board, Candidate, Output, Plan, Task};
 use accord_core::record::{
-    BaselineState, CandidateState, Objective, PlanState, RecordData, TaskState,
+    BaselineState, CandidateState, Objective, OutputState, PlanState, RecordData, TaskState,
 };
 use accord_core::{Assignment, Attempt, Config, Error, Job, JobKind, Persona, Record, Ref, Result};
 
@@ -31,6 +31,9 @@ pub(crate) struct JobContext<'a> {
     pub(crate) plan: Option<Plan>,
     /// verify.
     pub(crate) candidate: Option<Candidate>,
+    /// custom_check: the document judged; custom: the phase's previous
+    /// document, if any.
+    pub(crate) output: Option<Output>,
     /// How the previous attempt of this job ended.
     pub(crate) feedback: String,
     pub(crate) lookup: Lookup<'a>,
@@ -126,6 +129,7 @@ pub(crate) struct Subjects {
     pub(crate) baseline: Option<Baseline>,
     pub(crate) plan: Option<Plan>,
     pub(crate) candidate: Option<Candidate>,
+    pub(crate) output: Option<Output>,
 }
 
 /// Finds the records the job acts on and checks they are still actionable.
@@ -136,6 +140,7 @@ pub(crate) fn resolve_subjects(b: &Board, job: &Job, asg: &Assignment) -> Result
         baseline: b.approved_baseline().cloned(),
         plan: None,
         candidate: None,
+        output: None,
     };
     let ids = [job.subject_id.as_str(), asg.subject_id.as_str()];
     let missing = |kind: &str| {
@@ -247,6 +252,32 @@ pub(crate) fn resolve_subjects(b: &Board, job: &Job, asg: &Assignment) -> Result
                     "the objective is no longer waiting for the selector",
                 ));
             }
+        }
+        JobKind::Custom => {
+            let phase = accord_engine::plan::job_phase_id(job.input.as_ref())
+                .ok_or_else(|| missing("phase"))?;
+            if let Some(o) = b.output_for_phase(phase) {
+                if matches!(o.state, OutputState::Proposed | OutputState::Approved) {
+                    return Err(Error::gate(format!(
+                        "phase {phase}'s document {} is {}",
+                        o.rec.id, o.state
+                    )));
+                }
+                s.output = Some(o.clone());
+            }
+        }
+        JobKind::CustomCheck => {
+            let o = ids
+                .iter()
+                .find_map(|id| b.output_by_id(id))
+                .ok_or_else(|| missing("output"))?;
+            if o.state != OutputState::Proposed {
+                return Err(Error::gate(format!(
+                    "output {} is {}, not proposed",
+                    o.rec.id, o.state
+                )));
+            }
+            s.output = Some(o.clone());
         }
         JobKind::Research | JobKind::Design | JobKind::Integrate => {}
     }

@@ -9,8 +9,8 @@
 use std::collections::BTreeMap;
 
 use accord_core::ops::{
-    ApprovalSubmit, BaselinePropose, CandidateRecord, EvidenceRecord, FindingOpen, PlanPropose,
-    PlanSelect, PlanTask, QuestionAsk, Reason, SectionPut, SectionRemove, TaskSubmit,
+    ApprovalSubmit, BaselinePropose, CandidateRecord, EvidenceRecord, FindingOpen, OutputSubmit,
+    PlanPropose, PlanSelect, PlanTask, QuestionAsk, Reason, SectionPut, SectionRemove, TaskSubmit,
     VerifyComplete,
 };
 use accord_core::record::{
@@ -36,12 +36,15 @@ pub fn terminal_tools(kind: JobKind) -> &'static [&'static str] {
     match kind {
         JobKind::Research => &["accord_submit_brief"],
         JobKind::Design => &["accord_propose_design"],
-        JobKind::Challenge | JobKind::PlanCheck | JobKind::Review => &["accord_submit_verdict"],
+        JobKind::Challenge | JobKind::PlanCheck | JobKind::Review | JobKind::CustomCheck => {
+            &["accord_submit_verdict"]
+        }
         JobKind::Plan => &["accord_submit_plan"],
         JobKind::Implement => &["accord_submit_task", "accord_block_task"],
         JobKind::Integrate => &["accord_record_candidate"],
         JobKind::Verify => &["accord_complete_verification"],
         JobKind::Select => &["accord_select_plan"],
+        JobKind::Custom => &["accord_submit_output"],
     }
 }
 
@@ -211,6 +214,12 @@ pub(crate) fn specs() -> Vec<Spec> {
                         "task_id",
                         string("Task the finding concerns (default: your job's task, if any).")
                     ),
+                    (
+                        "phase",
+                        string(
+                            "The id of a custom phase of the plan whose result is wrong (a blocking finding reopens that phase); empty otherwise."
+                        )
+                    ),
                 ],
                 &["title", "detail", "route", "severity"],
             ),
@@ -259,6 +268,29 @@ pub(crate) fn specs() -> Vec<Spec> {
             ask_question
         ),
         // ------------------------------------------------------------ terminal tools
+        spec!(
+            "accord_submit_output",
+            "Submit your phase's document",
+            &[Op::OutputSubmit],
+            WRITE,
+            "Author of a custom document phase: submit the phase's document — title, a one-paragraph summary, the document itself (Markdown) and optionally data, a JSON object of structured results the later phases receive as JSON. The document goes to the phase's checker (if any). This finishes your job.",
+            || object(
+                vec![
+                    ("title", string("The document's title.")),
+                    ("summary", string("The document in one paragraph.")),
+                    ("body", string("The document (Markdown).")),
+                    (
+                        "data",
+                        serde_json::json!({
+                            "type": "object",
+                            "description": "Optional structured results (a JSON object) passed to later phases as JSON."
+                        })
+                    ),
+                ],
+                &["title", "body"],
+            ),
+            submit_output
+        ),
         spec!(
             "accord_submit_brief",
             "Submit the research brief",
@@ -596,6 +628,7 @@ fn checkin_kinds(kind: JobKind) -> &'static [Kind] {
             K::Baseline,
             K::Plan,
             K::Task,
+            K::Output,
             K::Approval,
             K::Finding,
             K::Question,
@@ -616,6 +649,17 @@ fn checkin_kinds(kind: JobKind) -> &'static [Kind] {
             K::Question,
         ],
         JobKind::Select => &[K::Objective, K::Criterion],
+        JobKind::Custom | JobKind::CustomCheck => &[
+            K::Objective,
+            K::Criterion,
+            K::Brief,
+            K::Section,
+            K::Baseline,
+            K::Output,
+            K::Approval,
+            K::Finding,
+            K::Question,
+        ],
     }
 }
 
@@ -647,6 +691,12 @@ fn instructions(kind: JobKind) -> &'static str {
         }
         JobKind::Verify => {
             "You are the tester. For every criterion in job.input.criteria, check it against the candidate (job.subject_id) in your fresh worktree and call accord_record_evidence (pass or fail, with the procedure). Then call accord_complete_verification."
+        }
+        JobKind::Custom => {
+            "You are the author of a custom document phase (job.input.phase). Write the document the phase's kind asks for and submit it with accord_submit_output (title, summary, body, optional data object). job.input carries the round and, after a challenge or finding, what to address."
+        }
+        JobKind::CustomCheck => {
+            "You are the checker of a custom document phase (job.input.phase). Judge the submitted document (job.subject_id) against the kind's check instructions; approve or challenge it with concrete conditions using accord_submit_verdict."
         }
         JobKind::Select => {
             "You are the selector. Read the objective, its criteria and the repository (read-only) and judge its difficulty by blast radius and uncertainty; job.input.options shows what each difficulty runs. Report with accord_select_plan."
@@ -866,6 +916,7 @@ fn report_finding(ctx: &Ctx<'_>, a: &Args) -> Result<Value, ToolError> {
         severity: parse(a, "severity")?,
         criteria: a.list("criteria"),
         task_id,
+        phase: a.trimmed("phase"),
     };
     let r = report(
         ctx,
@@ -1000,7 +1051,7 @@ fn submit_verdict(ctx: &Ctx<'_>, a: &Args) -> Result<Value, ToolError> {
     let j = job(ctx)?;
     if !matches!(
         j.kind,
-        JobKind::Challenge | JobKind::PlanCheck | JobKind::Review
+        JobKind::Challenge | JobKind::PlanCheck | JobKind::Review | JobKind::CustomCheck
     ) {
         return Err(ToolError::new(
             codes::UNKNOWN_TOOL,
@@ -1029,6 +1080,37 @@ fn submit_verdict(ctx: &Ctx<'_>, a: &Args) -> Result<Value, ToolError> {
     let mut expected = BTreeMap::new();
     expected.insert(target.id.clone(), target.rev);
     let r = report(ctx, a, vec![change(Op::ApprovalSubmit, "", &p)?], expected)?;
+    accepted(&r, true, STOP)
+}
+
+fn submit_output(ctx: &Ctx<'_>, a: &Args) -> Result<Value, ToolError> {
+    let j = job(ctx)?;
+    if j.kind != JobKind::Custom {
+        return Err(ToolError::new(
+            codes::UNKNOWN_TOOL,
+            format!("a {} job does not submit a document", j.kind),
+        ));
+    }
+    let data = match a.0.get("data") {
+        None | Some(Value::Null) => None,
+        Some(v @ Value::Object(_)) => Some(v.clone()),
+        Some(_) => return Err(bad_args("argument data must be a JSON object")),
+    };
+    let p = OutputSubmit {
+        phase: accord_engine::plan::job_phase_id(j.input.as_ref())
+            .unwrap_or_default()
+            .to_owned(),
+        title: a.trimmed("title"),
+        summary: a.s("summary"),
+        body: a.s("body"),
+        data,
+    };
+    let r = report(
+        ctx,
+        a,
+        vec![change(Op::OutputSubmit, "", &p)?],
+        BTreeMap::new(),
+    )?;
     accepted(&r, true, STOP)
 }
 

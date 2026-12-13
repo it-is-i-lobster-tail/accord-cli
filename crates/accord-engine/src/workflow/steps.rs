@@ -7,8 +7,9 @@
 use accord_board::{Board, OPT_ACCEPT, OPT_APPROVE, OPT_REJECT};
 use accord_core::record::{
     Approval, ApprovalState, BaselineState, BriefState, CandidateState, Escalation, Exception,
-    ExceptionState, Finding, FindingState, Kind, ObjectiveState, Plan, PlanState, Question,
-    QuestionOption, QuestionState, Ref, Route, Severity, Task, TaskCommit, TaskState, Verdict,
+    ExceptionState, Finding, FindingState, Kind, ObjectiveState, OutputState, Plan, PlanState,
+    Question, QuestionOption, QuestionState, Ref, Route, Severity, Task, TaskCommit, TaskState,
+    Verdict,
 };
 use accord_core::{IntegrationOutcome, IntegrationRequest, Persona, Record, Result};
 use accord_plan::{OnNoAccord, PhaseKind, ResolvedPhase};
@@ -64,6 +65,12 @@ pub(crate) enum NoAccord {
         rounds: usize,
         limit: i64,
     },
+    /// The check of a custom `document` phase.
+    Output {
+        phase: String,
+        done: i64,
+        limit: i64,
+    },
 }
 
 impl NoAccord {
@@ -73,6 +80,7 @@ impl NoAccord {
             NoAccord::Breakdown { .. } => Escalation::PlanRounds,
             NoAccord::Review { .. } => Escalation::ReviewCycles,
             NoAccord::Correction { .. } => Escalation::CorrectionRounds,
+            NoAccord::Output { .. } => Escalation::OutputRounds,
         }
     }
 
@@ -82,6 +90,7 @@ impl NoAccord {
             NoAccord::Breakdown { .. } => "plan rounds",
             NoAccord::Review { .. } => "review cycles",
             NoAccord::Correction { .. } => "correction rounds",
+            NoAccord::Output { .. } => "document rounds",
         }
     }
 
@@ -90,7 +99,8 @@ impl NoAccord {
             NoAccord::Design { limit, .. }
             | NoAccord::Breakdown { limit, .. }
             | NoAccord::Review { limit, .. }
-            | NoAccord::Correction { limit, .. } => *limit,
+            | NoAccord::Correction { limit, .. }
+            | NoAccord::Output { limit, .. } => *limit,
         }
     }
 }
@@ -217,7 +227,7 @@ impl Wtx<'_, '_> {
         if let Some(ap) = b.approved_plan() {
             let covered = crits
                 .iter()
-                .all(|c| b.live_tasks().iter().any(|t| t.data.criteria.contains(c)));
+                .all(|c| b.work_tasks().iter().any(|t| t.data.criteria.contains(c)));
             if covered {
                 return Ok(false);
             }
@@ -233,7 +243,7 @@ impl Wtx<'_, '_> {
             });
         // Earlier service tasks are replaced (approved work stays in git).
         let mut kept: Vec<Ref> = Vec::new();
-        for t in b.live_tasks() {
+        for t in b.work_tasks() {
             if !t.data.corrects_finding.is_empty() {
                 if redesigned {
                     self.set_state(&t.rec.id, TaskState::Cancelled.as_str(), COORDINATOR)?;
@@ -432,6 +442,7 @@ impl Wtx<'_, '_> {
                     severity: Severity::Blocking,
                     criteria: Vec::new(),
                     task_id: task_id.clone(),
+                    phase: String::new(),
                     candidate_id: cr.id.clone(),
                     source: COORDINATOR.to_owned(),
                     corrective_task_id: task_id.clone(),
@@ -543,6 +554,17 @@ impl Wtx<'_, '_> {
                 subject_id: task_id.clone(),
                 ..Default::default()
             },
+            NoAccord::Output { phase, done, .. } => Question {
+                title: format!("Phase {phase}: document rounds exhausted"),
+                context: format!(
+                    "The author and checker of phase {phase} have not converged after {done} rounds. The latest document and the checker's challenge are in the design and decisions views.{guidance}"
+                ),
+                options,
+                recommendation: "Read the checker's latest challenge; continue if the disagreement looks resolvable, otherwise accept the latest document or stop.".into(),
+                escalation: Some(Escalation::OutputRounds),
+                subject_id: crate::permission::output_subject(&self.obj_id, phase),
+                ..Default::default()
+            },
             NoAccord::Correction {
                 finding_id, rounds, ..
             } => Question {
@@ -628,6 +650,20 @@ impl Wtx<'_, '_> {
                 self.approve_as(&rec, &commit, per, &why)?;
                 self.set_state(task_id, TaskState::Approved.as_str(), COORDINATOR)?;
             }
+            NoAccord::Output { phase, .. } => {
+                let Some(o) = b.output_for_phase(phase) else {
+                    return Ok(());
+                };
+                if !matches!(o.state, OutputState::Proposed | OutputState::Challenged) {
+                    return Ok(());
+                }
+                self.objections_in(b, &o.rec.id, Route::Interface, "", phase)?;
+                let rec = o.rec.clone();
+                let mut d = o.data.clone();
+                d.accepted_round = d.round;
+                self.approve_as(&rec, "", per, &why)?;
+                self.update(&rec.id, OutputState::Approved.as_str(), &d, COORDINATOR)?;
+            }
             NoAccord::Correction { finding_id, .. } => {
                 if per == Persona::User {
                     let criteria: Vec<String> = b
@@ -688,6 +724,18 @@ impl Wtx<'_, '_> {
     /// Records the checker's latest objections to `target` as non-blocking
     /// findings.
     fn objections(&mut self, b: &Board, target: &str, route: Route, task_id: &str) -> Result<()> {
+        self.objections_in(b, target, route, task_id, "")
+    }
+
+    /// [`Self::objections`], about custom phase `phase` (if not empty).
+    fn objections_in(
+        &mut self,
+        b: &Board,
+        target: &str,
+        route: Route,
+        task_id: &str,
+        phase: &str,
+    ) -> Result<()> {
         let latest = b
             .approvals_for(target)
             .into_iter()
@@ -713,6 +761,7 @@ impl Wtx<'_, '_> {
             severity: Severity::NonBlocking,
             criteria: Vec::new(),
             task_id: task_id.to_owned(),
+            phase: phase.to_owned(),
             candidate_id: String::new(),
             source: COORDINATOR.to_owned(),
             corrective_task_id: String::new(),
@@ -871,15 +920,18 @@ impl Wtx<'_, '_> {
             .phases
             .iter()
             .rev()
-            .find(|p| p.kind <= PhaseKind::Implement)
+            .find(|p| {
+                p.kind.is_custom() || p.kind.builtin().is_some_and(|k| k <= PhaseKind::Implement)
+            })
             .cloned()
         else {
             return Ok(());
         };
-        let record = match phase.kind {
-            PhaseKind::Research => b.brief().map(|x| x.rec.id.clone()),
-            PhaseKind::Design => b.approved_baseline().map(|x| x.rec.id.clone()),
-            PhaseKind::Breakdown => b.approved_plan().map(|x| x.rec.id.clone()),
+        let record = match phase.kind.builtin() {
+            Some(PhaseKind::Research) => b.brief().map(|x| x.rec.id.clone()),
+            Some(PhaseKind::Design) => b.approved_baseline().map(|x| x.rec.id.clone()),
+            Some(PhaseKind::Breakdown) => b.approved_plan().map(|x| x.rec.id.clone()),
+            None if phase.is_document() => b.output_for_phase(&phase.id).map(|x| x.rec.id.clone()),
             _ => b.current_candidate().map(|x| x.rec.id.clone()),
         }
         .unwrap_or_default();
@@ -894,7 +946,10 @@ impl Wtx<'_, '_> {
     /// Reopens `phase` after the user rejected its result `record`; the
     /// answer reaches the author as guidance (job inputs carry answers).
     fn reopen(&mut self, b: &Board, phase: &ResolvedPhase, record: &str, why: &str) -> Result<()> {
-        match phase.kind {
+        let Some(kind) = phase.kind.builtin() else {
+            return self.reopen_custom(b, phase, record, why);
+        };
+        match kind {
             PhaseKind::Research => {
                 if let Some(br) = b.brief()
                     && br.state == BriefState::Current
@@ -925,6 +980,7 @@ impl Wtx<'_, '_> {
                         severity: Severity::Blocking,
                         criteria: Vec::new(),
                         task_id: String::new(),
+                        phase: String::new(),
                         candidate_id: record.to_owned(),
                         source: COORDINATOR.to_owned(),
                         corrective_task_id: String::new(),
@@ -957,6 +1013,7 @@ impl Wtx<'_, '_> {
                     severity: Severity::Blocking,
                     criteria: Vec::new(),
                     task_id: String::new(),
+                    phase: String::new(),
                     candidate_id: record.to_owned(),
                     source: COORDINATOR.to_owned(),
                     corrective_task_id: String::new(),
@@ -974,6 +1031,58 @@ impl Wtx<'_, '_> {
                 )?;
             }
         }
+        Ok(())
+    }
+
+    /// Reopens custom phase `phase` after the user rejected its result
+    /// `record`: a document goes back to its author (a new revision
+    /// follows); an approved task of a `changes` phase goes back to
+    /// implementation; the whole result (acceptance) becomes a blocking
+    /// finding about the phase, which opens a corrective task in it.
+    fn reopen_custom(
+        &mut self,
+        b: &Board,
+        phase: &ResolvedPhase,
+        record: &str,
+        why: &str,
+    ) -> Result<()> {
+        if phase.is_document() {
+            if let Some(o) = b.output_for_phase(&phase.id)
+                && o.state != OutputState::Reopened
+            {
+                self.set_state(&o.rec.id, OutputState::Reopened.as_str(), COORDINATOR)?;
+            }
+            return Ok(());
+        }
+        if let Some(t) = b.task_by_id(record) {
+            if t.state == TaskState::Approved {
+                self.set_state(record, TaskState::Implementing.as_str(), COORDINATOR)?;
+            }
+            return Ok(());
+        }
+        let f = Finding {
+            title: format!("The user rejected the result of phase {}", phase.id),
+            detail: why.to_owned(),
+            route: Route::Code,
+            severity: Severity::Blocking,
+            criteria: Vec::new(),
+            task_id: String::new(),
+            phase: phase.id.clone(),
+            candidate_id: record.to_owned(),
+            source: COORDINATOR.to_owned(),
+            corrective_task_id: String::new(),
+            question_id: String::new(),
+            resolution: String::new(),
+        };
+        let id = self.derived_id(Kind::Finding.id_prefix());
+        self.create(
+            &id,
+            Kind::Finding,
+            "",
+            FindingState::Open.as_str(),
+            &f,
+            COORDINATOR,
+        )?;
         Ok(())
     }
 
@@ -1001,6 +1110,15 @@ impl Wtx<'_, '_> {
             Some(Escalation::CorrectionRounds) => NoAccord::Correction {
                 finding_id: String::new(),
                 rounds: 0,
+                limit: 0,
+            },
+            Some(Escalation::OutputRounds) => NoAccord::Output {
+                phase: q
+                    .subject_id
+                    .split_once(':')
+                    .map_or("", |(_, p)| p)
+                    .to_owned(),
+                done: 0,
                 limit: 0,
             },
             _ => return Ok(()),

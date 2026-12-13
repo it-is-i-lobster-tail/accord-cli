@@ -105,6 +105,24 @@ accord project set site --repo ~/src/site --plan quick --notes "Static site"
 accord selector show                # selector.yaml (save with: accord selector save FILE)
 ```
 
+**Custom phase kinds.** A plan can define its own kinds under `kinds` for
+steps the six built-in kinds do not cover. A kind produces a `document`
+(written read-only, checked like a design, handed to later phases) or
+`changes` (a commit, reviewed like a task and merged into the candidate):
+
+```yaml
+kinds:
+  threat-model:
+    description: Threat model for the change.
+    produces: document
+    instructions: List assets, entry points and trust boundaries; rate each threat.
+    check_instructions: Reject if a trust boundary has no threat listed.
+phases:
+  - {id: design, kind: design, agent: architect}
+  - {id: threats, kind: threat-model, agent: security, check: {agent: architect}}
+  - {id: implement, kind: implement, agent: implementer, check: {agent: reviewer}}
+```
+
 **Web editor.** `accord ui` prints `http://127.0.0.1:<port>/ui/#token=…`;
 `accord ui --open` opens it. The link carries your user token in the URL
 fragment (not sent to the server): anyone with it can change your

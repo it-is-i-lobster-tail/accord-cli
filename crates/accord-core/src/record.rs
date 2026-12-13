@@ -50,6 +50,9 @@ string_enum! {
         Exception = "exception",
         /// A plan selection or override, with its source and rationale.
         Decision = "decision",
+        /// The document of a custom `document` phase (key = phase id, one
+        /// per phase; every submission is a new revision).
+        Output = "output",
     }
 }
 
@@ -72,6 +75,7 @@ impl Kind {
             Kind::Candidate => "cand",
             Kind::Exception => "exc",
             Kind::Decision => "dec",
+            Kind::Output => "out",
         }
     }
 
@@ -237,6 +241,8 @@ string_enum! {
         Integration = "integration",
         /// Tester records evidence.
         Verification = "verification",
+        /// A phase of a custom kind runs (`Objective::phase_id` names it).
+        Custom = "custom",
         /// Every phase is done; the plan's acceptance (the user) decides.
         Acceptance = "acceptance",
         /// Finished.
@@ -294,6 +300,9 @@ pub struct Objective {
     pub base_branch: String,
     /// Current phase.
     pub phase: Phase,
+    /// The plan phase id when `phase` is `custom`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub phase_id: String,
     /// Why the objective is in its state.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub status_reason: String,
@@ -721,6 +730,11 @@ pub struct Task {
     /// Set on corrective tasks: the finding being corrected.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub corrects_finding: String,
+    /// Set on the service-made tasks of a custom `changes` phase: the
+    /// phase id. Such a task is run by that phase's agents and is not part
+    /// of the work plan.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub phase: String,
 }
 
 impl RecordData for Task {
@@ -808,6 +822,9 @@ pub struct Finding {
     /// How it was resolved.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub resolution: String,
+    /// The custom phase it is about (reopened when it is blocking).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub phase: String,
 }
 
 impl RecordData for Finding {
@@ -934,6 +951,9 @@ string_enum! {
         /// Every phase is done and the user accepts the result
         /// (`acceptance: user`); subject = the result's signature.
         Acceptance = "acceptance",
+        /// The check rounds of a custom `document` phase are exhausted;
+        /// subject = the output record.
+        OutputRounds = "output_rounds",
     }
 }
 
@@ -1161,6 +1181,62 @@ impl RecordData for Decision {
     type State = DecisionState;
 }
 
+// ---------------------------------------------------------------- outputs
+
+string_enum! {
+    /// Output record states.
+    pub enum OutputState("output state") {
+        /// Submitted; the checker's verdict is pending.
+        Proposed = "proposed",
+        /// Accepted (by the checker, the user, or the service where the
+        /// phase has no check).
+        Approved = "approved",
+        /// The checker challenged it; the author revises.
+        Challenged = "challenged",
+        /// A finding or the user sent the phase back; the author revises.
+        Reopened = "reopened",
+    }
+}
+
+/// The document of a custom `document` phase. One record per (objective,
+/// phase), keyed by the phase id; each `output.submit` writes a new
+/// revision. Approvals bind to the revision written by the submission
+/// they judge (`submitted_rev`): state changes do not make them stale, a
+/// new submission does.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct Output {
+    /// The phase id.
+    #[serde(default)]
+    pub phase: String,
+    /// Title.
+    #[serde(default)]
+    pub title: String,
+    /// Summary.
+    #[serde(default)]
+    pub summary: String,
+    /// The document (Markdown).
+    #[serde(default)]
+    pub body: String,
+    /// Optional structured data (a JSON object).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data: Option<Value>,
+    /// Submissions so far (1 for the first).
+    #[serde(default)]
+    pub round: i64,
+    /// The record revision the latest submission wrote.
+    #[serde(default)]
+    pub submitted_rev: i64,
+    /// The round last accepted (0: none yet); check rounds are counted
+    /// from it.
+    #[serde(default)]
+    pub accepted_round: i64,
+}
+
+impl RecordData for Output {
+    const KIND: Kind = Kind::Output;
+    type State = OutputState;
+}
+
 /// The state strings valid for `kind`, in declaration order.
 pub fn states_of(kind: Kind) -> &'static [&'static str] {
     match kind {
@@ -1178,5 +1254,6 @@ pub fn states_of(kind: Kind) -> &'static [&'static str] {
         Kind::Candidate => CandidateState::STRS,
         Kind::Exception => ExceptionState::STRS,
         Kind::Decision => DecisionState::STRS,
+        Kind::Output => OutputState::STRS,
     }
 }

@@ -14,7 +14,8 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use sha2::{Digest, Sha256};
 
 use crate::enums::{
-    Acceptance, Difficulty, HandoffItem, OnAttemptsExhausted, OnNoAccord, PhaseKind, Questions,
+    Acceptance, Difficulty, Handoff, OnAttemptsExhausted, OnNoAccord, PhaseKindRef, Produces,
+    Questions,
 };
 use crate::error::{PlanError, Result};
 
@@ -40,10 +41,18 @@ pub struct PlanSpec {
     /// Settings applied to every phase unless the phase overrides them.
     #[serde(default)]
     pub defaults: PlanDefaults,
+    /// Phase kinds this plan defines in addition to the built-in ones;
+    /// phases refer to them by name.
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        deserialize_with = "null_default"
+    )]
+    pub kinds: BTreeMap<String, KindSpec>,
     /// Named agents; phases refer to them by name.
     #[serde(default, deserialize_with = "null_default")]
     pub agents: BTreeMap<String, AgentSpec>,
-    /// Phases, in kind order.
+    /// Phases, in order (built-in kinds in kind order).
     #[serde(default, deserialize_with = "null_default")]
     pub phases: Vec<PhaseSpec>,
 }
@@ -56,6 +65,27 @@ pub struct PlanDefaults {
     pub questions: Questions,
     /// What happens when a job's attempts run out (default `ask_human`).
     pub on_attempts_exhausted: OnAttemptsExhausted,
+}
+
+/// A custom phase kind (`kinds.<name>`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct KindSpec {
+    /// What the kind is for (shown to agents and in the editor).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub description: String,
+    /// What the author produces: a document or changes (a commit).
+    pub produces: Produces,
+    /// What the author must do (placed in the author's prompt).
+    #[serde(default)]
+    pub instructions: String,
+    /// What the checker must judge, when the phase has a check.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub check_instructions: String,
+    /// Network access for the phase's agents (in addition to the agent's
+    /// own setting).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub network: bool,
 }
 
 /// A named agent.
@@ -102,8 +132,8 @@ pub struct AgentSpec {
 pub struct PhaseSpec {
     /// Unique id; used to skip the phase.
     pub id: String,
-    /// What the phase produces.
-    pub kind: PhaseKind,
+    /// What the phase produces: a built-in kind or a kind of `kinds`.
+    pub kind: PhaseKindRef,
     /// The author agent.
     pub agent: String,
     /// The selector or the user may skip it.
@@ -111,7 +141,7 @@ pub struct PhaseSpec {
     pub optional: bool,
     /// What is placed in the author's prompt; `None` = the kind's default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub handoff: Option<Vec<HandoffItem>>,
+    pub handoff: Option<Vec<Handoff>>,
     /// Phase-level provider tools for the author.
     #[serde(
         default,
@@ -182,7 +212,7 @@ pub struct CheckSpec {
     pub tools_deny: Vec<String>,
     /// What is placed in the checker's prompt; `None` = the kind's default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub handoff: Option<Vec<HandoffItem>>,
+    pub handoff: Option<Vec<Handoff>>,
 }
 
 /// Human involvement in a phase.
@@ -408,6 +438,12 @@ impl PlanSpec {
     /// The phase with `id`.
     pub fn phase_by_id(&self, id: &str) -> Option<&PhaseSpec> {
         self.phases.iter().find(|p| p.id == id)
+    }
+
+    /// The definition of a phase's custom kind (`None` for built-in kinds
+    /// and undefined names).
+    pub fn kind_of(&self, phase: &PhaseSpec) -> Option<&KindSpec> {
+        phase.kind.custom().and_then(|n| self.kinds.get(n))
     }
 }
 

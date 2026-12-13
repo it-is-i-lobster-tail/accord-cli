@@ -10,7 +10,7 @@ use accord_plan::{Acceptance, PhaseKind};
 use serde::Serialize;
 
 use crate::board::{Board, Candidate, Criterion, Evidence, Finding, Question, Task};
-use crate::plan::phase_of;
+use crate::plan::phase_of_phase;
 use crate::text::{capitalize, colon, q, short, truncate};
 
 /// The acceptance status of one active criterion. Variants are declared (and
@@ -120,6 +120,8 @@ pub enum GapKind {
     /// Every phase is done; the user has not accepted the result
     /// (`acceptance: user`).
     Acceptance,
+    /// A custom `document` phase has no accepted document.
+    Output,
 }
 
 impl GapKind {
@@ -136,6 +138,7 @@ impl GapKind {
             GapKind::Brief => "brief",
             GapKind::Approval => "approval",
             GapKind::Acceptance => "acceptance",
+            GapKind::Output => "output",
         }
     }
 
@@ -499,7 +502,14 @@ impl Board {
     /// Whether verification is done: the plan has a `verify` phase and
     /// nothing but user gates stands between the objective and completion.
     pub fn verification_done(&self) -> bool {
-        self.has_phase(PhaseKind::Verify) && verdict(&self.base_gaps()) != Readiness::NotReady
+        // Custom documents do not hold verification up: those before verify
+        // are done when it runs, those after it wait for it.
+        let gaps: Vec<Gap> = self
+            .base_gaps()
+            .into_iter()
+            .filter(|g| g.kind != GapKind::Output)
+            .collect();
+        self.has_phase(PhaseKind::Verify) && verdict(&gaps) != Readiness::NotReady
     }
 
     /// Every gap except the user gates (approvals, acceptance).
@@ -537,8 +547,27 @@ impl Board {
             };
             gaps.push(Gap::new(GapKind::Design, None, msg));
         }
-        let code = has(PhaseKind::Implement);
-        if (code || has(PhaseKind::Breakdown)) && self.approved_plan().is_none() {
+        for p in plan.custom_phases().filter(|p| p.is_document()) {
+            if self.phase_result_done(p) {
+                continue;
+            }
+            let msg = match self.output_for_phase(&p.id) {
+                None => format!("Phase {} has no document yet.", p.id),
+                Some(o) => format!(
+                    "The document of phase {} ({} round {}) is {}, not accepted.",
+                    p.id, o.rec.id, o.data.round, o.state
+                ),
+            };
+            gaps.push(Gap::new(
+                GapKind::Output,
+                self.output_for_phase(&p.id).map(|o| o.rec.id.as_str()),
+                msg,
+            ));
+        }
+        let code = plan.produces_code();
+        if (has(PhaseKind::Implement) || has(PhaseKind::Breakdown))
+            && self.approved_plan().is_none()
+        {
             let msg = match self.latest_plan() {
                 None => "No approved current plan.".to_owned(),
                 Some(lp) => format!(
@@ -637,7 +666,7 @@ impl Board {
             return Phase::Selecting;
         };
         if let Some(p) = self.open_phase() {
-            return phase_of(p.kind);
+            return phase_of_phase(p);
         }
         let (ready, gaps) = self.readiness();
         if ready != Readiness::NotReady {
@@ -653,7 +682,7 @@ impl Board {
         {
             return Phase::Acceptance;
         }
-        plan.phases.last().map_or(Phase::Done, |p| phase_of(p.kind))
+        plan.phases.last().map_or(Phase::Done, phase_of_phase)
     }
 }
 

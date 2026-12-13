@@ -16,6 +16,8 @@ fn matrix_equals_go_table() {
         Reviewer,
         Integrator,
         Tester,
+        Author,
+        Checker,
     ];
     let mut all = vec![User];
     all.extend(agents);
@@ -36,7 +38,7 @@ fn matrix_equals_go_table() {
         ("plan.propose", vec![Planner]),
         (
             "approval.submit",
-            vec![Challenger, Architect, Reviewer, User],
+            vec![Challenger, Architect, Reviewer, Checker, User],
         ),
         ("task.submit", vec![Implementer]),
         ("task.block", vec![Implementer]),
@@ -55,6 +57,8 @@ fn matrix_equals_go_table() {
         // Plans (docs/PLANS.md).
         ("plan.select", vec![Selector]),
         ("objective.set_plan", vec![User]),
+        // Custom phase kinds (docs/PLANS.md).
+        ("output.submit", vec![Author]),
     ];
     assert_eq!(go.len(), Op::ALL.len());
     for (name, want) in go {

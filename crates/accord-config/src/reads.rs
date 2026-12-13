@@ -2,7 +2,7 @@
 
 use accord_core::{Error, Result};
 use accord_plan::{
-    PhaseKind, PlanEntry, PlanOrigin, PreviewEntry, Problem, ProjectSpec, ProjectsSpec,
+    PhaseKindRef, PlanEntry, PlanOrigin, PreviewEntry, Problem, ProjectSpec, ProjectsSpec,
     SelectorSpec, builtin, files,
 };
 use serde::Serialize;
@@ -30,7 +30,7 @@ pub struct PhaseSummary {
     /// Phase id.
     pub id: String,
     /// Phase kind.
-    pub kind: PhaseKind,
+    pub kind: PhaseKindRef,
     /// Whether the selector or user may skip it.
     pub optional: bool,
 }
@@ -192,7 +192,7 @@ fn summary(e: &PlanEntry) -> PlanSummary {
                     .iter()
                     .map(|p| PhaseSummary {
                         id: p.id.clone(),
-                        kind: p.kind,
+                        kind: p.kind.clone(),
                         optional: p.optional,
                     })
                     .collect()

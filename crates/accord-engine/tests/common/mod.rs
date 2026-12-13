@@ -828,6 +828,8 @@ pub fn default_kind(per: Persona) -> JobKind {
         Persona::Implementer => JobKind::Implement,
         Persona::Reviewer => JobKind::Review,
         Persona::Integrator => JobKind::Integrate,
+        Persona::Author => JobKind::Custom,
+        Persona::Checker => JobKind::CustomCheck,
         _ => JobKind::Verify,
     }
 }
@@ -943,6 +945,22 @@ pub fn default_behavior(h: &mut Harness, j: &Job) -> Vec<Change> {
             )]
         }
         JobKind::Verify => verify_changes(j, &[]),
+        JobKind::Custom => {
+            let input = job_input(j);
+            let phase = input["phase"].as_str().unwrap_or_default().to_owned();
+            let round = input["round"].as_i64().unwrap_or(0);
+            vec![ch(
+                Op::OutputSubmit,
+                &accord_core::ops::OutputSubmit {
+                    phase: String::new(),
+                    title: format!("{phase} document"),
+                    summary: format!("{phase} round {round}"),
+                    body: format!("The {phase} document, round {round}."),
+                    data: Some(serde_json::json!({"phase": phase, "round": round})),
+                },
+            )]
+        }
+        JobKind::CustomCheck => vec![approve_change(h, &j.subject_id, "")],
     }
 }
 

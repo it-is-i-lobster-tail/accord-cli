@@ -19,9 +19,9 @@ use accord_board::Board;
 use accord_core::ops::ObjectiveSetPlan;
 use accord_core::record::{
     Decision, DecisionState, Escalation, Kind, ObjectivePlan, PlanSelection, Question,
-    QuestionOption, QuestionState, SelectionStage,
+    QuestionOption, QuestionState, SelectionStage, TaskState,
 };
-use accord_core::{Assignment, AssignmentState, Error, JobKind, JobState, Result, ids};
+use accord_core::{Assignment, AssignmentState, Error, JobKind, JobState, Persona, Result, ids};
 use accord_plan::{
     Difficulty, ExplicitSelection, PlanDecision, ResolvedPlan, SelectionSource, SelectorReport,
     SelectorSpec, UserInput,
@@ -271,7 +271,7 @@ impl Wtx<'_, '_> {
             }
             return Ok(false);
         }
-        let Some(role) = self.role_for(b, JobKind::Select) else {
+        let Some(role) = self.role_for(b, JobKind::Select, None) else {
             return Ok(false);
         };
         let asg = match self.ensure_assignment(b, &role, &o, "")? {
@@ -564,7 +564,8 @@ impl Wtx<'_, '_> {
     }
 
     /// After a re-plan: cancels queued and running jobs whose role the new
-    /// plan no longer has (or now runs on another agent) and releases
+    /// plan no longer has (or now runs on another agent), cancels the open
+    /// tasks of custom `changes` phases the plan no longer has, and releases
     /// assignments that no longer fit.
     fn replan(&mut self, plan: &ResolvedPlan) -> Result<()> {
         for j in self.tx.list_jobs(&self.obj_id)? {
@@ -572,47 +573,61 @@ impl Wtx<'_, '_> {
             {
                 continue;
             }
-            let fits = crate::plan::job_agent(plan, j.kind).is_some_and(|agent| {
-                self.tx.get_assignment(&j.assignment_id).is_ok_and(|a| {
-                    assignment_fits(
-                        &a,
-                        &Role {
-                            per: j.kind.persona(),
-                            agent: agent.name.clone(),
-                            profile: agent.profile.clone(),
-                            phase: crate::plan::job_role(j.kind),
-                        },
-                    )
+            let phase = crate::plan::job_phase_id(j.input.as_ref());
+            let fits = crate::plan::job_phase(plan, j.kind, phase).is_some_and(|ph| {
+                let checker = crate::plan::is_checker(j.kind);
+                crate::plan::phase_agent(ph, checker).is_some_and(|agent| {
+                    self.tx.get_assignment(&j.assignment_id).is_ok_and(|a| {
+                        assignment_fits(
+                            &a,
+                            &Role {
+                                per: j.kind.persona(),
+                                agent: agent.name.clone(),
+                                profile: agent.profile.clone(),
+                                phase: Some((ph.id.clone(), checker)),
+                            },
+                        )
+                    })
                 })
             });
             if !fits {
                 self.set_job_state(j, JobState::Cancelled, "removed by a re-plan")?;
             }
         }
+        let b = self.board()?;
+        for t in b.live_tasks() {
+            if !t.data.phase.is_empty()
+                && !plan
+                    .phase_by_id(&t.data.phase)
+                    .is_some_and(accord_plan::ResolvedPhase::is_changes)
+                && t.state != TaskState::Approved
+            {
+                self.set_state(&t.rec.id, TaskState::Cancelled.as_str(), COORDINATOR)?;
+            }
+        }
         for mut a in self.tx.list_assignments(&self.obj_id)? {
             if a.state != AssignmentState::Active {
                 continue;
             }
-            let Some((kind, checker)) = crate::plan::role_of(a.persona) else {
+            if a.persona == Persona::Selector {
                 continue;
-            };
-            // The architect also checks the breakdown.
-            let fits = [(kind, checker), (accord_plan::PhaseKind::Breakdown, true)]
-                .iter()
-                .filter(|(k, c)| crate::plan::persona_of(*k, *c) == Some(a.persona))
-                .any(|(k, c)| {
-                    crate::plan::agent_of(plan, *k, *c).is_some_and(|agent| {
-                        assignment_fits(
-                            &a,
-                            &Role {
-                                per: a.persona,
-                                agent: agent.name.clone(),
-                                profile: agent.profile.clone(),
-                                phase: Some((*k, *c)),
-                            },
-                        )
-                    })
-                });
+            }
+            let fits = plan.phases.iter().any(|ph| {
+                [false, true].iter().any(|&checker| {
+                    crate::plan::phase_persona(ph, checker) == Some(a.persona)
+                        && crate::plan::phase_agent(ph, checker).is_some_and(|agent| {
+                            assignment_fits(
+                                &a,
+                                &Role {
+                                    per: a.persona,
+                                    agent: agent.name.clone(),
+                                    profile: agent.profile.clone(),
+                                    phase: Some((ph.id.clone(), checker)),
+                                },
+                            )
+                        })
+                })
+            });
             if !fits {
                 a.state = AssignmentState::Released;
                 self.tx.update_assignment(&a)?;

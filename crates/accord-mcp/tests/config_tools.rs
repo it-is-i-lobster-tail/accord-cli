@@ -448,3 +448,120 @@ async fn selector_projects_skills_history_rollback() {
     let h = ok(&u, "accord_config_history", json!({"limit": 1})).await;
     assert_eq!(h["commits"][0]["outside_edit"], true);
 }
+
+const KINDS_PLAN: &str = "version: 1
+name: secure
+description: Design, a checked threat model, implementation and user docs.
+acceptance: user
+kinds:
+  threat-model:
+    description: Threat model for the change.
+    produces: document
+    instructions: List assets, entry points and trust boundaries.
+    check_instructions: Reject if a trust boundary has no threat listed.
+    network: true
+  docs:
+    description: User docs.
+    produces: changes
+    instructions: Update README.
+agents:
+  architect:
+    profile: claude
+  security:
+    profile: codex
+  implementer:
+    profile: claude
+  writer:
+    profile: claude
+phases:
+  - id: design
+    kind: design
+    agent: architect
+  - id: threats
+    kind: threat-model
+    agent: security
+    check:
+      agent: architect
+    human:
+      approve: true
+  - id: implement
+    kind: implement
+    agent: implementer
+    handoff: [task, threats]
+  - id: docs
+    kind: docs
+    agent: writer
+";
+
+#[tokio::test(flavor = "multi_thread")]
+async fn custom_kinds_validate_preview_and_save() {
+    let env = Env::with_config().await;
+    let u = env.user().await;
+
+    let v = ok(&u, "accord_validate_plan", json!({"yaml": KINDS_PLAN})).await;
+    assert_eq!(v["valid"], true, "{v}");
+
+    // An undefined kind, a kind named like a built-in, a missing
+    // instruction and a changes phase after verify are located problems.
+    let bad = KINDS_PLAN.replace(
+        "kind: threat-model\n    agent",
+        "kind: threat-modle\n    agent",
+    );
+    let v = ok(&u, "accord_validate_plan", json!({"yaml": bad})).await;
+    assert_eq!(v["valid"], false);
+    assert_eq!(v["problems"][0]["path"], "phases[1].kind", "{v}");
+    assert!(v["problems"][0]["line"].as_u64().is_some(), "{v}");
+    let bad = KINDS_PLAN.replace("  docs:\n    description", "  verify:\n    description");
+    let v = ok(&u, "accord_validate_plan", json!({"yaml": bad})).await;
+    assert_eq!(v["valid"], false);
+    assert!(
+        v["problems"]
+            .as_array()
+            .expect("problems")
+            .iter()
+            .any(|p| p["path"]
+                .as_str()
+                .is_some_and(|s| s.starts_with("kinds.verify"))),
+        "{v}"
+    );
+    let bad = KINDS_PLAN.replace("    instructions: Update README.\n", "");
+    let v = ok(&u, "accord_validate_plan", json!({"yaml": bad})).await;
+    assert_eq!(v["valid"], false);
+    assert!(
+        v["problems"]
+            .as_array()
+            .expect("problems")
+            .iter()
+            .any(|p| p["path"] == "kinds.docs.instructions"),
+        "{v}"
+    );
+
+    // The preview shows the custom phases with their kind definitions.
+    let pv = ok(&u, "accord_preview_plan", json!({"yaml": KINDS_PLAN})).await;
+    assert_eq!(pv["plan"], "secure");
+    let phases = &pv["entries"][0]["resolved"]["phases"];
+    assert_eq!(phases[1]["id"], "threats", "{pv}");
+    assert_eq!(phases[1]["kind"], "threat-model");
+    assert_eq!(phases[1]["custom"]["produces"], "document");
+    assert_eq!(phases[1]["custom"]["network"], true);
+    assert_eq!(phases[1]["check"]["agent"]["name"], "architect", "{pv}");
+    assert_eq!(phases[1]["human_approve"], true);
+    assert_eq!(phases[2]["handoff"], json!(["task", "threats"]));
+    assert_eq!(phases[3]["custom"]["produces"], "changes");
+
+    // Saved like any plan; the stored YAML keeps the kinds.
+    let s = ok(
+        &u,
+        "accord_save_plan",
+        json!({"yaml": KINDS_PLAN, "message": "Secure plan with custom kinds"}),
+    )
+    .await;
+    assert_eq!(s["changed"], true);
+    let got = ok(&u, "accord_get_plan", json!({"name": "secure"})).await;
+    assert!(
+        got["yaml"]
+            .as_str()
+            .is_some_and(|y| y.contains("produces: document")),
+        "{got}"
+    );
+}

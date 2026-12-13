@@ -645,11 +645,89 @@ impl Worker {
             scenario::job::INTEGRATE => self.integrate().await,
             scenario::job::VERIFY => self.verify().await,
             scenario::job::SELECT => self.select().await,
+            scenario::job::CUSTOM => self.custom().await,
+            scenario::job::CUSTOM_CHECK => self.custom_check().await,
             other => Err(format!("unknown job {other:?}")),
         }
     }
 
     // ------------------------------------------------------------ jobs
+
+    /// The phase id of a custom job (or of a custom `changes` phase task).
+    fn phase(&self) -> String {
+        self.checkin["job"]["input"]["phase"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned()
+    }
+
+    /// Writes the document of a custom `document` phase. The body names the
+    /// phase and round; the result records which earlier documents the
+    /// prompt carried (by their `DOC-<phase>` markers).
+    async fn custom(&mut self) -> Res<()> {
+        let phase = self.phase();
+        let n = self.counter(&format!("custom:{phase}"));
+        self.trace.round = n + 1;
+        let earlier: Vec<String> = self
+            .inv
+            .prompt
+            .split_whitespace()
+            .filter_map(|w| w.strip_prefix("DOC-"))
+            .map(|w| w.trim_matches(|c: char| !c.is_alphanumeric() && c != '-'))
+            .filter(|w| !w.is_empty() && *w != phase)
+            .map(str::to_owned)
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        self.trace.result = format!(
+            "phase={phase};docs_in_prompt={};feedback={}",
+            earlier.join(","),
+            self.inv
+                .prompt
+                .contains("Challenges to your previous document")
+        );
+        self.terminal(
+            "accord_submit_output",
+            json!({
+                "title": format!("{phase} document"),
+                "summary": format!("The {phase} document, round {}.", n + 1),
+                "body": format!("DOC-{phase} round {}\n\nWritten by the fake author.", n + 1),
+                "data": {"phase": phase, "round": n + 1},
+            }),
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Checks the document of a custom `document` phase.
+    async fn custom_check(&mut self) -> Res<()> {
+        let phase = self.phase();
+        let n = self.counter(&format!("custom_check:{phase}"));
+        self.trace.round = n + 1;
+        let verdicts = self
+            .sc
+            .custom_verdicts
+            .get(&phase)
+            .cloned()
+            .unwrap_or_default();
+        let v = pick(&verdicts, n, "approve".to_owned());
+        self.trace.verdict = v.clone();
+        self.trace.result = format!(
+            "phase={phase};doc_in_prompt={}",
+            self.inv.prompt.contains(&format!("DOC-{phase}"))
+        );
+        let conditions: Vec<&str> = if v == "challenge" {
+            vec!["Cover the remaining risks"]
+        } else {
+            vec![]
+        };
+        self.terminal(
+            "accord_submit_verdict",
+            json!({"verdict": v, "rationale": format!("check of {phase}: {v}"), "conditions": conditions}),
+        )
+        .await?;
+        Ok(())
+    }
 
     async fn select(&mut self) -> Res<()> {
         let d = if self.sc.select_difficulty.is_empty() {

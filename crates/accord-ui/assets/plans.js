@@ -128,10 +128,11 @@ function previewTab() {
         meta.push(`${ph.check.max_rounds} round${ph.check.max_rounds === 1 ? '' : 's'}${ph.check.independent_provider ? ', other provider' : ''}`);
         meta.push(`no accord: ${ph.check.on_no_accord.replace('_', ' ')}`);
       }
+      if (ph.produces) meta.push(ph.produces === 'changes' ? 'produces a commit' : 'produces a document');
       if (ph.human_approve) meta.push('you approve');
       tbody.append(h('tr', { class: 'pv-author' },
         h('th', { scope: 'row', rowspan: ph.check ? 2 : 1 },
-          h('div', { class: 'pv-phase' }, h('span', { text: ph.id }), ph.kind !== ph.id ? h('span', { class: 'kind-chip', text: ph.kind }) : null),
+          h('div', { class: 'pv-phase' }, h('span', { text: ph.id }), ph.kind !== ph.id ? h('span', { class: ['kind-chip', ph.produces && 'kind-chip-custom'], text: ph.kind }) : null),
           h('div', { class: 'pv-agent', text: ph.agent.name }),
           meta.length ? h('ul', { class: 'pv-meta' }, meta.map((t) => h('li', { text: t }))) : null),
         byId.map((m, i) => {
@@ -167,28 +168,34 @@ function previewTab() {
 // ------------------------------------------------------------------- editor
 
 /**
- * The server's JSON sorts mapping keys; put `agents` back in the order the
- * YAML lists them, so form edits do not reorder the file. `order` is the
- * server's `agent_order` (authoritative); without it the block-style YAML is
- * scanned.
+ * The server's JSON sorts mapping keys; put `agents` and `kinds` back in the
+ * order the YAML lists them, so form edits do not reorder the file. `order`
+ * is the server's `agent_order` (authoritative); without it, and always for
+ * `kinds`, the block-style YAML is scanned.
  */
 export function keepAgentOrder(model, yaml, order) {
-  if (!model || !model.agents || typeof model.agents !== 'object' || Array.isArray(model.agents)) return model;
-  const names = Array.isArray(order) ? order.slice() : scanAgentOrder(yaml);
-  const ordered = {};
-  for (const n of names) if (n in model.agents) ordered[n] = model.agents[n];
-  for (const [k, v] of Object.entries(model.agents)) if (!(k in ordered)) ordered[k] = v;
-  model.agents = ordered;
+  if (!model || typeof model !== 'object') return model;
+  const reorder = (key, names) => {
+    const obj = model[key];
+    if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return;
+    const ordered = {};
+    for (const n of names) if (n in obj) ordered[n] = obj[n];
+    for (const [k, v] of Object.entries(obj)) if (!(k in ordered)) ordered[k] = v;
+    model[key] = ordered;
+  };
+  reorder('agents', Array.isArray(order) ? order.slice() : scanKeyOrder(yaml, 'agents'));
+  reorder('kinds', scanKeyOrder(yaml, 'kinds'));
   return model;
 }
 
-function scanAgentOrder(yaml) {
+function scanKeyOrder(yaml, top) {
   const names = [];
-  let inAgents = false;
+  let inside = false;
   let indent = -1;
+  const head = new RegExp(`^${top}\\s*:\\s*(#.*)?$`);
   for (const line of String(yaml).split('\n')) {
-    if (/^\S/.test(line)) { inAgents = /^agents\s*:\s*(#.*)?$/.test(line); indent = -1; continue; }
-    if (!inAgents || !line.trim() || line.trim().startsWith('#')) continue;
+    if (/^\S/.test(line)) { inside = head.test(line); indent = -1; continue; }
+    if (!inside || !line.trim() || line.trim().startsWith('#')) continue;
     const m = /^( +)("[^"]+"|'[^']+'|[^\s:#][^:]*?)\s*:/.exec(line);
     if (!m) continue;
     if (indent < 0) indent = m[1].length;

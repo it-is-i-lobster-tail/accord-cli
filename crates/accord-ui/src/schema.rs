@@ -15,6 +15,24 @@ fn on_no_accord() -> Value {
     json!({ "enum": ["ask_human", "fail", "accept"] })
 }
 
+fn builtin_kinds() -> Value {
+    json!(crate::validate::KINDS)
+}
+
+/// Built-in handoff items, or the id of an earlier phase of a custom
+/// `document` kind.
+fn handoff() -> Value {
+    json!({
+        "type": "array",
+        "items": {
+            "anyOf": [
+                { "enum": crate::validate::HANDOFF },
+                { "type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$" }
+            ]
+        }
+    })
+}
+
 /// The plan file.
 pub fn plan() -> Value {
     let profile = json!({
@@ -56,6 +74,23 @@ pub fn plan() -> Value {
                     "on_attempts_exhausted": { "enum": ["ask_human", "fail"] }
                 }
             },
+            "kinds": {
+                "type": "object",
+                "description": "Custom phase kinds: name -> definition. Phases use them like built-in kinds.",
+                "propertyNames": { "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$", "not": { "enum": builtin_kinds() } },
+                "additionalProperties": {
+                    "type": "object",
+                    "required": ["produces", "instructions"],
+                    "additionalProperties": false,
+                    "properties": {
+                        "description": { "type": "string" },
+                        "produces": { "enum": ["document", "changes"] },
+                        "instructions": { "type": "string", "minLength": 1 },
+                        "check_instructions": { "type": "string" },
+                        "network": { "type": "boolean" }
+                    }
+                }
+            },
             "agents": {
                 "type": "object",
                 "additionalProperties": {
@@ -82,13 +117,16 @@ pub fn plan() -> Value {
                     "additionalProperties": false,
                     "properties": {
                         "id": { "type": "string" },
-                        "kind": { "enum": ["research", "design", "breakdown", "implement", "integrate", "verify"] },
+                        "kind": {
+                            "description": "A built-in kind or a kind defined under `kinds`.",
+                            "anyOf": [
+                                { "enum": builtin_kinds() },
+                                { "type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$" }
+                            ]
+                        },
                         "agent": { "type": "string" },
                         "optional": { "type": "boolean" },
-                        "handoff": {
-                            "type": "array",
-                            "items": { "enum": ["objective", "criteria", "brief", "design", "decisions", "work_plan", "task", "diff", "findings", "evidence", "answers"] }
-                        },
+                        "handoff": handoff(),
                         "check": {
                             "type": "object",
                             "required": ["agent"],
@@ -98,7 +136,9 @@ pub fn plan() -> Value {
                                 "independent_provider": { "type": "boolean" },
                                 "max_rounds": { "type": "integer", "minimum": 1 },
                                 "on_no_accord": on_no_accord(),
-                                "tools": str_list()
+                                "tools": str_list(),
+                                "tools_deny": str_list(),
+                                "handoff": handoff()
                             }
                         },
                         "human": {

@@ -48,6 +48,23 @@ fn front_matter(text: &str) -> (String, String) {
     (name, desc)
 }
 
+/// Tools only attempt identities see (the scheduler's tool table).
+const WORKER_TOOLS: &[&str] = &[
+    "accord_ask_question",
+    "accord_block_task",
+    "accord_checkin",
+    "accord_complete_verification",
+    "accord_propose_design",
+    "accord_record_candidate",
+    "accord_record_evidence",
+    "accord_select_plan",
+    "accord_submit_brief",
+    "accord_submit_output",
+    "accord_submit_plan",
+    "accord_submit_task",
+    "accord_submit_verdict",
+];
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn show_install_and_export() {
     let sb = Sandbox::new();
@@ -215,10 +232,13 @@ async fn skill_and_guide_name_only_tools_that_exist() {
     let d = Daemon::start(&sb.home(), &["--no-scheduler"]).await;
     let mut app = App::Http(d.api().await);
     let tools = app.tools().await;
-    let exist: BTreeSet<String> = tools
+    let mut exist: BTreeSet<String> = tools
         .iter()
         .filter_map(|t| t["name"].as_str().map(str::to_owned))
         .collect();
+    // Worker tools are real but never listed for the user identity; the guide
+    // names some of them when it explains what a phase's agent submits.
+    exist.extend(WORKER_TOOLS.iter().map(|t| (*t).to_owned()));
 
     let skill = workspace_skill();
     let guide = app.call("accord_plan_guide", json!({})).await;

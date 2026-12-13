@@ -6,6 +6,7 @@ import {
 } from './docedit.js';
 
 export const KINDS = ['research', 'design', 'breakdown', 'implement', 'integrate', 'verify'];
+const PRODUCES_HINT = { document: 'A document.', changes: 'A commit.' };
 export const DIFFICULTIES = ['trivial', 'small', 'medium', 'large'];
 const HANDOFF = ['objective', 'criteria', 'brief', 'design', 'decisions', 'work_plan', 'task', 'diff', 'findings', 'evidence', 'answers'];
 const KIND_HINT = {
@@ -16,6 +17,26 @@ const KIND_HINT = {
   integrate: 'Produces the integration candidate.',
   verify: 'Evidence per criterion.',
 };
+
+/** The plan's custom kinds (`kinds:`) as an object, or {}. */
+function kindsOf(model) {
+  const k = model && model.kinds;
+  return k && typeof k === 'object' && !Array.isArray(k) ? k : {};
+}
+
+/** What a custom kind produces (`document` by default), or null for built-ins and unknown kinds. */
+function producesOf(model, kind) {
+  if (!kind || KINDS.includes(kind)) return null;
+  const def = kindsOf(model)[kind];
+  if (!def || typeof def !== 'object') return null;
+  return def.produces === 'changes' ? 'changes' : 'document';
+}
+
+/** The options of the phase kind menu: built-in kinds, then the plan's own. */
+function kindOptions(model, builtins) {
+  return builtins.map((k) => ({ value: k, label: k, group: 'Built-in' }))
+    .concat(Object.keys(kindsOf(model)).map((k) => ({ value: k, label: k, group: 'Custom' })));
+}
 
 export function profileOptions(profiles) {
   return profiles.map((p) => ({
@@ -148,6 +169,64 @@ function agentCard(name, agent, ctx, env) {
   return details;
 }
 
+function kindUsage(model, name) {
+  return (model.phases || []).filter((p) => p && p.kind === name).map((p) => p.id || p.kind);
+}
+
+function kindCard(name, def, ctx) {
+  const model = ctx.model;
+  const base = `kinds.${name}`;
+  const used = kindUsage(model, name);
+  const ui = ctx.ui;
+  ui.openKinds = ui.openKinds || new Set();
+  const mut = (fn, rerender) => ctx.update((m) => fn(m.kinds[name], m), { rerender });
+  const produces = def.produces === 'changes' ? 'changes' : 'document';
+
+  const body = h('div', { class: 'card-body' },
+    h('div', { class: 'grid grid-2' },
+      field('Name', textInput(name, () => {}, {
+        mono: true,
+        onChange: (v) => {
+          const next = v.trim();
+          if (!next || next === name) return;
+          ctx.update((m) => {
+            const renamed = {};
+            for (const [k, val] of Object.entries(m.kinds)) renamed[k === name ? next : k] = val;
+            m.kinds = renamed;
+            for (const p of m.phases || []) if (p && p.kind === name) p.kind = next;
+            ui.openKinds.delete(name);
+            ui.openKinds.add(next);
+          }, { rerender: true });
+        },
+      }), { path: base, hint: 'Renaming updates the phases that use it.' }),
+      field('Description', textInput(def.description, (v) => mut((k) => setKey(k, 'description', v))), { path: `${base}.description` })),
+    field('Produces', segmented('produces', produces, [
+      { value: 'document', label: 'A document', title: 'Read-only: the agent submits a document that later phases receive' },
+      { value: 'changes', label: 'A commit', title: 'The agent commits in a task worktree; reviewed like a task and merged into the candidate' },
+    ], (v) => mut((k) => { k.produces = v; }, true), { label: 'What the kind produces' }), {
+      path: `${base}.produces`,
+      hint: produces === 'document'
+        ? 'The agent reads the repository and submits a title, summary, body and optional data.'
+        : 'The agent works in a task worktree like an implementer; must come before integrate and verify.',
+    }),
+    field('Instructions', textArea(def.instructions, (v) => mut((k) => setKey(k, 'instructions', v)), { rows: 3, placeholder: 'What the author of a phase of this kind must do.' }), { path: `${base}.instructions` }),
+    field('Check instructions', textArea(def.check_instructions, (v) => mut((k) => setKey(k, 'check_instructions', v)), { rows: 2, placeholder: 'What the checker judges, when a phase of this kind is checked.' }), { path: `${base}.check_instructions` }),
+    toggle('Network access', def.network === true, (v) => mut((k) => setKey(k, 'network', v ? true : undefined)), { path: `${base}.network`, hint: 'For every agent of a phase of this kind.' }),
+    h('div', { class: 'card-foot' },
+      button('Remove kind', () => ctx.update((m) => { delete m.kinds[name]; pruneEmpty(m, 'kinds'); }, { rerender: true }), { variant: 'ghost', icon: 'trash', small: true, class: 'btn-danger-text' })));
+
+  const details = h('details', { class: 'card agent-card kind-card', dataset: { path: base }, open: ui.openKinds.has(name) },
+    h('summary', { class: 'card-summary' },
+      h('span', { class: 'agent-name mono', text: name }),
+      h('span', { class: 'agent-profile' }, h('span', { class: 'kind-chip kind-chip-custom', text: produces === 'document' ? 'document' : 'commit' }),
+        def.description ? h('span', { class: 'kind-desc', text: def.description }) : null),
+      h('span', { class: 'agent-used', text: used.length ? used.join(', ') : 'unused' })),
+    h('div', { class: 'field-errors' }),
+    body);
+  details.addEventListener('toggle', () => { if (details.open) ui.openKinds.add(name); else ui.openKinds.delete(name); });
+  return details;
+}
+
 function phaseCard(phase, i, ctx, env) {
   const model = ctx.model;
   const base = `phases[${i}]`;
@@ -182,13 +261,22 @@ function phaseCard(phase, i, ctx, env) {
     h('div', { class: 'field-errors' })) : null;
 
   const showCorrections = phase.kind === 'verify' || phase.max_correction_rounds !== undefined || phase.on_no_accord !== undefined;
+  const produces = producesOf(model, phase.kind);
+  const kindDef = produces ? kindsOf(model)[phase.kind] : null;
+  // Handoff: the built-in items, then the earlier phases that produce a document.
+  const earlierDocs = model.phases.slice(0, i)
+    .filter((p) => p && p.id && producesOf(model, p.kind) === 'document')
+    .map((p) => ({ value: p.id, label: p.id, title: `The document of phase ${p.id}` }));
+  const kindHint = produces
+    ? `${PRODUCES_HINT[produces]}${kindDef && kindDef.description ? ` ${kindDef.description}` : ''}`
+    : KIND_HINT[phase.kind];
 
   return h('li', { class: 'card phase-card', dataset: { path: base } },
     h('div', { class: 'phase-head' },
       h('span', { class: 'phase-num', text: String(i + 1), 'aria-hidden': 'true' }),
       h('div', { class: 'phase-title' },
         h('span', { class: 'phase-id mono', text: label }),
-        phase.kind ? h('span', { class: 'kind-chip', text: phase.kind }) : null,
+        phase.kind ? h('span', { class: ['kind-chip', produces && 'kind-chip-custom'], text: phase.kind, title: produces ? `Custom kind: produces ${produces === 'document' ? 'a document' : 'a commit'}` : undefined }) : null,
         phase.optional ? h('span', { class: 'tag', text: 'optional' }) : null,
         phase.human && phase.human.approve ? h('span', { class: 'tag tag-accent', text: 'you approve' }) : null),
       h('div', { class: 'phase-actions' },
@@ -198,10 +286,12 @@ function phaseCard(phase, i, ctx, env) {
     h('div', { class: 'field-errors' }),
     h('div', { class: 'grid grid-3' },
       field('Id', textInput(phase.id, (v) => mut((p) => setKey(p, 'id', v)), { mono: true }), { path: `${base}.id` }),
-      field('Kind', select(phase.kind, KINDS.map((k) => ({ value: k, label: k })), (v) => mut((p) => setKey(p, 'kind', v), true), { placeholder: 'Choose kind…' }), { path: `${base}.kind`, hint: KIND_HINT[phase.kind] }),
+      field('Kind', select(phase.kind, kindOptions(model, KINDS), (v) => mut((p) => setKey(p, 'kind', v), true), { placeholder: 'Choose kind…' }), { path: `${base}.kind`, hint: kindHint }),
       field('Agent', select(phase.agent, agents, (v) => mut((p) => setKey(p, 'agent', v)), { placeholder: agents.length ? 'Choose agent…' : 'Define an agent first' }), { path: `${base}.agent` })),
-    field('Handoff', chipToggles(phase.handoff, HANDOFF, (v) => mut((p) => setKey(p, 'handoff', v)), { label: 'Handoff' }),
-      { path: `${base}.handoff`, hint: 'What goes into the agent’s prompt. None selected: the default set for the kind.' }),
+    field('Handoff', chipToggles(phase.handoff, HANDOFF.concat(earlierDocs), (v) => mut((p) => setKey(p, 'handoff', v)), { label: 'Handoff' }),
+      { path: `${base}.handoff`, hint: earlierDocs.length
+        ? 'What goes into the agent’s prompt, including documents of earlier phases. None selected: the default set for the kind (with every earlier document).'
+        : 'What goes into the agent’s prompt. None selected: the default set for the kind.' }),
     h('div', { class: 'grid grid-2' },
       field('Extra tools', chipList(phase.tools, (v) => mut((p) => setKey(p, 'tools', v)), { label: 'Extra tools', mono: true, placeholder: 'Add tool, press Enter' }), { path: `${base}.tools` }),
       field('Extra skills', chipList(phase.skills, (v) => mut((p) => setKey(p, 'skills', v)), { label: 'Extra skills', suggestions: env.skills, placeholder: 'Add skill…' }), { path: `${base}.skills` })),
@@ -249,21 +339,33 @@ export function planForm(env) {
 
     const used = new Set(m.phases.map((p) => p && p.kind));
     const free = KINDS.filter((k) => !used.has(k));
-    let addKind = free[0];
-    const adder = free.length ? h('div', { class: 'adder' },
-      select(addKind, free.map((k) => ({ value: k, label: k })), (v) => { addKind = v; }, { label: 'Kind of the new phase' }),
+    const addOptions = kindOptions(m, free);
+    let addKind = addOptions[0] && addOptions[0].value;
+    const adder = addOptions.length ? h('div', { class: 'adder' },
+      select(addKind, addOptions, (v) => { addKind = v; }, { label: 'Kind of the new phase' }),
       button('Add phase', async () => {
         await ctx.update((x) => {
           x.phases = x.phases || [];
           const agentNames = Object.keys(x.agents || {});
-          const p = { id: addKind, kind: addKind };
+          const ids = new Set(x.phases.map((q) => q && q.id));
+          let id = addKind;
+          for (let n = 2; ids.has(id); n += 1) id = `${addKind}-${n}`;
+          const p = { id, kind: addKind };
           if (agentNames.length) p.agent = agentNames[0];
-          const at = x.phases.findIndex((q) => KINDS.indexOf(q.kind) > KINDS.indexOf(addKind));
+          let at;
+          if (KINDS.includes(addKind)) {
+            at = x.phases.findIndex((q) => KINDS.indexOf(q.kind) > KINDS.indexOf(addKind));
+          } else if (producesOf(x, addKind) === 'changes') {
+            // A commit must be merged before integrate and verify.
+            at = x.phases.findIndex((q) => q.kind === 'integrate' || q.kind === 'verify');
+          } else {
+            at = -1;
+          }
           if (at < 0) x.phases.push(p); else x.phases.splice(at, 0, p);
         }, { rerender: true });
-      }, { icon: 'plus' })) : h('p', { class: 'hint', text: 'Every kind is used; each kind may appear once.' });
+      }, { icon: 'plus' })) : h('p', { class: 'hint', text: 'Every built-in kind is used; each may appear once. Define a kind of your own below to add more phases.' });
 
-    const phases = section('Phases', 'In order. Kinds run research → design → breakdown → implement → integrate → verify, each at most once.',
+    const phases = section('Phases', 'In order. Built-in kinds run research → design → breakdown → implement → integrate → verify, each at most once; phases of your own kinds go anywhere between them.',
       h('div', { dataset: { path: 'phases' } }, h('div', { class: 'field-errors' })),
       m.phases.length
         ? h('ol', { class: 'phase-list' }, m.phases.map((p, i) => phaseCard(p && typeof p === 'object' ? p : {}, i, ctx, env)))
@@ -288,7 +390,26 @@ export function planForm(env) {
         }, { rerender: true });
       }, { icon: 'plus' })));
 
-    return h('div', { class: 'form' }, general, phases, agents);
+    const kindsObj = kindsOf(m);
+    const kindNames = Object.keys(kindsObj);
+    const kinds = section('Kinds', 'Phase kinds of your own, for steps the built-in kinds do not cover. Phases use them like built-in kinds.',
+      h('div', { dataset: { path: 'kinds' } }, h('div', { class: 'field-errors' })),
+      kindNames.length
+        ? h('div', { class: 'agent-list kind-list' }, kindNames.map((n) => kindCard(n, kindsObj[n] && typeof kindsObj[n] === 'object' ? kindsObj[n] : {}, ctx)))
+        : h('div', { class: 'empty empty-inline' }, h('p', { text: 'No custom kinds. A kind produces a document (like a threat model) or a commit (like user docs).' })),
+      h('div', { class: 'adder' }, button('Add kind', async () => {
+        let n = 1;
+        while (kindsOf(ctx.model)[`kind-${n}`] || KINDS.includes(`kind-${n}`)) n += 1;
+        const name = `kind-${n}`;
+        ctx.ui.openKinds = ctx.ui.openKinds || new Set();
+        ctx.ui.openKinds.add(name);
+        await ctx.update((x) => {
+          x.kinds = kindsOf(x);
+          x.kinds[name] = { produces: 'document' };
+        }, { rerender: true });
+      }, { icon: 'plus' })));
+
+    return h('div', { class: 'form' }, general, phases, agents, kinds);
   };
 }
 

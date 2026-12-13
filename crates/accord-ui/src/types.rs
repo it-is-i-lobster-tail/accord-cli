@@ -182,6 +182,10 @@ pub struct ResolvedPlan {
 pub struct ResolvedPhase {
     pub id: String,
     pub kind: String,
+    /// For a phase of a custom kind: what it produces (`document` or
+    /// `changes`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub produces: Option<String>,
     pub agent: ResolvedAgent,
     pub check: Option<ResolvedCheck>,
     pub human_approve: bool,

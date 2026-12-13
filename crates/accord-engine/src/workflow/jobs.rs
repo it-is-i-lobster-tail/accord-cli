@@ -22,8 +22,8 @@
 
 use accord_board::{Board, Task};
 use accord_core::record::{
-    BaselineState, CandidateState, Escalation, FindingState, PlanState, Question, QuestionState,
-    Ref, Route, TaskCommit, TaskState, Verdict,
+    BaselineState, CandidateState, Escalation, FindingState, OutputState, PlanState, Question,
+    QuestionState, Ref, Route, Task as TaskData, TaskCommit, TaskState, Verdict,
 };
 use accord_core::{AssignmentState, EventType, Job, JobKind, JobState, Persona, Result, ids};
 use accord_plan::{PhaseKind, ResolvedPhase, ResolvedPlan};
@@ -47,6 +47,8 @@ pub(crate) struct Want {
     /// Tester: a new assignment for every new verify job.
     fresh: bool,
     input: Value,
+    /// The custom phase the job belongs to (also in `input`).
+    phase: Option<String>,
 }
 
 /// The number of `continue` answers given to escalation `esc` for `subject`.
@@ -100,6 +102,7 @@ fn objective_answers(b: &Board) -> Vec<Value> {
                     Some(
                         Escalation::DesignRounds
                         | Escalation::PlanRounds
+                        | Escalation::OutputRounds
                         | Escalation::CorrectionRounds
                         | Escalation::PhaseApproval
                         | Escalation::Acceptance,
@@ -139,6 +142,24 @@ fn findings_of(b: &Board, route: Route) -> Vec<Value> {
         .iter()
         .filter(|f| {
             f.data.route == route && matches!(f.state, FindingState::Open | FindingState::Routed)
+        })
+        .map(|f| {
+            json!({
+                "finding_id": f.rec.id,
+                "title": f.data.title,
+                "detail": f.data.detail,
+                "source": f.data.source,
+            })
+        })
+        .collect()
+}
+
+/// Open or routed findings about custom phase `phase_id`.
+fn phase_findings(b: &Board, phase_id: &str) -> Vec<Value> {
+    b.findings()
+        .iter()
+        .filter(|f| {
+            f.data.phase == phase_id && matches!(f.state, FindingState::Open | FindingState::Routed)
         })
         .map(|f| {
             json!({
@@ -259,9 +280,12 @@ impl Wtx<'_, '_> {
             return self.selection_step(b);
         };
         let mut wants: Vec<Want> = Vec::new();
+        let last_code = plan.last_code_phase().map(|p| p.id.clone());
         for phase in &plan.phases {
             if b.phase_done(phase) {
-                if phase.kind == PhaseKind::Implement && !plan.has(PhaseKind::Integrate) {
+                if last_code.as_deref() == Some(phase.id.as_str())
+                    && !plan.has(PhaseKind::Integrate)
+                {
                     match self.mechanical_integration(b)? {
                         Step::Next => {}
                         step => return self.finish_step(b, step, wants),
@@ -269,13 +293,15 @@ impl Wtx<'_, '_> {
                 }
                 continue;
             }
-            let step = match phase.kind {
-                PhaseKind::Research => self.research_step(b, phase, &mut wants)?,
-                PhaseKind::Design => self.design_step(b, phase, &mut wants)?,
-                PhaseKind::Breakdown => self.breakdown_step(b, phase, &mut wants)?,
-                PhaseKind::Implement => self.implement_step(b, &plan, phase, &mut wants)?,
-                PhaseKind::Integrate => self.integrate_step(b, phase, &mut wants)?,
-                PhaseKind::Verify => self.verify_step(b, phase, &mut wants)?,
+            let step = match phase.kind.builtin() {
+                Some(PhaseKind::Research) => self.research_step(b, phase, &mut wants)?,
+                Some(PhaseKind::Design) => self.design_step(b, phase, &mut wants)?,
+                Some(PhaseKind::Breakdown) => self.breakdown_step(b, phase, &mut wants)?,
+                Some(PhaseKind::Implement) => self.implement_step(b, &plan, phase, &mut wants)?,
+                Some(PhaseKind::Integrate) => self.integrate_step(b, phase, &mut wants)?,
+                Some(PhaseKind::Verify) => self.verify_step(b, phase, &mut wants)?,
+                None if phase.is_changes() => self.changes_step(b, &plan, phase, &mut wants)?,
+                None => self.document_step(b, phase, &mut wants)?,
             };
             return self.finish_step(b, step, wants);
         }
@@ -310,6 +336,7 @@ impl Wtx<'_, '_> {
             key: format!("research:{o}:{round}"),
             asg_subject: o.clone(),
             fresh: false,
+            phase: None,
             input: obj(vec![
                 ("round", json!(round)),
                 (
@@ -347,6 +374,7 @@ impl Wtx<'_, '_> {
                 key: format!("challenge:{}", lb.rec.id),
                 asg_subject: o.clone(),
                 fresh: false,
+                phase: None,
                 input: obj(vec![
                     ("baseline", to_value(&ref_of(&lb.rec))?),
                     ("round", json!(lb.data.round)),
@@ -382,6 +410,7 @@ impl Wtx<'_, '_> {
             key: format!("design:{o}:{round}"),
             asg_subject: o.clone(),
             fresh: false,
+            phase: None,
             input: obj(input),
         });
         Ok(Step::Wait)
@@ -423,6 +452,7 @@ impl Wtx<'_, '_> {
                 key: format!("plan_check:{}", lp.rec.id),
                 asg_subject: o.clone(),
                 fresh: false,
+                phase: None,
                 input: obj(input),
             });
             return Ok(Step::Wait);
@@ -455,6 +485,7 @@ impl Wtx<'_, '_> {
             key: format!("plan:{o}:{round}:{pin}"),
             asg_subject: o.clone(),
             fresh: false,
+            phase: None,
             input: obj(input),
         });
         Ok(Step::Wait)
@@ -473,7 +504,28 @@ impl Wtx<'_, '_> {
         if b.approved_plan().is_none() {
             return Ok(Step::Stop);
         }
-        for t in &b.live_tasks() {
+        let tasks = b.work_tasks();
+        if let Some(step) = self.task_jobs(b, phase, &tasks, wants)? {
+            return Ok(step);
+        }
+        Ok(Step::Wait)
+    }
+
+    /// The jobs of `phase`'s tasks (implement, or a custom `changes`
+    /// phase): pending tasks start once their dependencies are approved,
+    /// implementing tasks want an implement job, tasks in review a review
+    /// job (or the coordinator's approval without a check), approved tasks
+    /// the user's approval under `human.approve`. `Some` when records
+    /// changed.
+    fn task_jobs(
+        &mut self,
+        b: &Board,
+        phase: &ResolvedPhase,
+        tasks: &[&Task],
+        wants: &mut Vec<Want>,
+    ) -> Result<Option<Step>> {
+        let custom = phase.kind.is_custom().then(|| phase.id.clone());
+        for t in tasks {
             if b.task_blocked_by_question(&t.rec.id) {
                 continue;
             }
@@ -489,7 +541,7 @@ impl Wtx<'_, '_> {
                         continue;
                     }
                     if self.start_task(b, t)? {
-                        return Ok(Step::Changed);
+                        return Ok(Some(Step::Changed));
                     }
                 }
                 TaskState::Implementing => {
@@ -499,6 +551,9 @@ impl Wtx<'_, '_> {
                         ("answers", json!(answers_for(b, &t.rec.id))),
                         ("review_challenges", json!(challenges_of(b, &t.rec.id))),
                     ];
+                    if let Some(id) = &custom {
+                        input.push((crate::plan::PHASE_INPUT, json!(id)));
+                    }
                     if !t.data.corrects_finding.is_empty()
                         && let Some(f) = b.finding_by_id(&t.data.corrects_finding)
                     {
@@ -526,6 +581,7 @@ impl Wtx<'_, '_> {
                         ),
                         asg_subject: t.rec.id.clone(),
                         fresh: false,
+                        phase: custom.clone(),
                         input: obj(input),
                     });
                 }
@@ -534,7 +590,16 @@ impl Wtx<'_, '_> {
                         let commit = t.data.candidate_commit.clone();
                         self.approve_as(&t.rec, &commit, Persona::Coordinator, NO_CHECK)?;
                         self.set_state(&t.rec.id, TaskState::Approved.as_str(), COORDINATOR)?;
-                        return Ok(Step::Changed);
+                        return Ok(Some(Step::Changed));
+                    }
+                    let mut input = vec![
+                        ("task", tref),
+                        ("commit", json!(t.data.candidate_commit)),
+                        ("round", json!(t.data.review_cycles)),
+                        ("answers", json!(answers_for(b, &t.rec.id))),
+                    ];
+                    if let Some(id) = &custom {
+                        input.push((crate::plan::PHASE_INPUT, json!(id)));
                     }
                     wants.push(Want {
                         kind: JobKind::Review,
@@ -549,23 +614,196 @@ impl Wtx<'_, '_> {
                         ),
                         asg_subject: t.rec.id.clone(),
                         fresh: false,
-                        input: obj(vec![
-                            ("task", tref),
-                            ("commit", json!(t.data.candidate_commit)),
-                            ("round", json!(t.data.review_cycles)),
-                            ("answers", json!(answers_for(b, &t.rec.id))),
-                        ]),
+                        phase: custom.clone(),
+                        input: obj(input),
                     });
                 }
                 TaskState::Approved if phase.human_approve && b.task_approved(t) => {
                     let subject = format!("{}:{}@{}", phase.id, t.rec.id, t.data.candidate_commit);
                     if self.ask_phase_approval(b, phase, &subject, vec![t.rec.id.clone()])? {
-                        return Ok(Step::Changed);
+                        return Ok(Some(Step::Changed));
                     }
                 }
                 _ => {}
             }
         }
+        Ok(None)
+    }
+
+    /// A custom `changes` phase: the service opens the phase's task (once),
+    /// which the phase's agent implements in its own worktree on top of
+    /// every approved task so far and its checker reviews like an
+    /// implement task; corrective tasks of the phase (findings) run the
+    /// same way. The phase is done when all its tasks are approved.
+    fn changes_step(
+        &mut self,
+        b: &Board,
+        plan: &ResolvedPlan,
+        phase: &ResolvedPhase,
+        wants: &mut Vec<Want>,
+    ) -> Result<Step> {
+        if b.phase_result_done(phase) {
+            return self.gate(b, phase);
+        }
+        let tasks = b.phase_tasks(&phase.id);
+        if tasks.is_empty() {
+            return self.open_phase_task(b, plan, phase);
+        }
+        if let Some(step) = self.task_jobs(b, phase, &tasks, wants)? {
+            return Ok(step);
+        }
+        Ok(Step::Wait)
+    }
+
+    /// Creates the task of a custom `changes` phase: pending, depending on
+    /// every approved task so far (its worktree starts from their commits);
+    /// it serves every active criterion when the plan has no implement
+    /// phase.
+    fn open_phase_task(
+        &mut self,
+        b: &Board,
+        plan: &ResolvedPlan,
+        phase: &ResolvedPhase,
+    ) -> Result<Step> {
+        let Some(kind) = phase.custom.as_ref() else {
+            return Ok(Step::Stop);
+        };
+        let od = b.objective_data();
+        let criteria = if plan.has(PhaseKind::Implement) {
+            Vec::new()
+        } else {
+            b.active_criteria()
+                .iter()
+                .map(|c| c.rec.id.clone())
+                .collect()
+        };
+        let deps: Vec<String> = b
+            .live_tasks()
+            .iter()
+            .filter(|t| b.task_approved(t))
+            .map(|t| t.rec.id.clone())
+            .collect();
+        let mut description = String::new();
+        if !kind.description.is_empty() {
+            description.push_str(&kind.description);
+            description.push_str("\n\n");
+        }
+        description.push_str(&format!(
+            "Phase {} ({} kind) of objective {:?}.\n\n{}",
+            phase.id, kind.name, od.title, od.description
+        ));
+        let task = TaskData {
+            title: format!("{}: {}", phase.id, od.title),
+            description,
+            criteria,
+            deps,
+            phase: phase.id.clone(),
+            ..Default::default()
+        };
+        let mut key = format!("phase-{}", phase.id);
+        let mut n = 2;
+        while self
+            .tx
+            .get_record_by_key(&self.obj_id, accord_core::Kind::Task, &key)
+            .is_ok()
+        {
+            key = format!("phase-{}-{n}", phase.id);
+            n += 1;
+        }
+        let id = self.derived_id(accord_core::Kind::Task.id_prefix());
+        self.create(
+            &id,
+            accord_core::Kind::Task,
+            &key,
+            TaskState::Pending.as_str(),
+            &task,
+            COORDINATOR,
+        )?;
+        Ok(Step::Changed)
+    }
+
+    /// A custom `document` phase: the author writes the phase's document
+    /// (`output.submit`); its checker judges each submission (or the
+    /// coordinator approves it without a check). Rounds are counted from
+    /// the last accepted round; at the limit the check's `on_no_accord`
+    /// decides.
+    fn document_step(
+        &mut self,
+        b: &Board,
+        phase: &ResolvedPhase,
+        wants: &mut Vec<Want>,
+    ) -> Result<Step> {
+        if b.phase_result_done(phase) {
+            return self.gate(b, phase);
+        }
+        let o = self.obj_id.clone();
+        let subject = crate::permission::output_subject(&o, &phase.id);
+        let out = b.output_for_phase(&phase.id);
+        if let Some(out) = out.filter(|x| x.state == OutputState::Proposed) {
+            if phase.check.is_none() {
+                self.approve_as(&out.rec, "", Persona::Coordinator, NO_CHECK)?;
+                let mut d = out.data.clone();
+                d.accepted_round = d.round;
+                self.update(&out.rec.id, OutputState::Approved.as_str(), &d, COORDINATOR)?;
+                return Ok(Step::Changed);
+            }
+            wants.push(Want {
+                kind: JobKind::CustomCheck,
+                subject: out.rec.id.clone(),
+                subject_rev: out.rec.rev,
+                round: out.data.round,
+                key: format!("custom_check:{}:{}", out.rec.id, out.data.submitted_rev),
+                asg_subject: subject,
+                fresh: false,
+                phase: Some(phase.id.clone()),
+                input: obj(vec![
+                    (crate::plan::PHASE_INPUT, json!(phase.id)),
+                    ("output", to_value(&ref_of(&out.rec))?),
+                    ("round", json!(out.data.round)),
+                ]),
+            });
+            return Ok(Step::Wait);
+        }
+        let mut input = vec![
+            (crate::plan::PHASE_INPUT, json!(phase.id)),
+            ("answers", json!(objective_answers(b))),
+            ("findings", json!(phase_findings(b, &phase.id))),
+        ];
+        let mut round = 1;
+        let mut accepted = 0;
+        if let Some(out) = out {
+            round = out.data.round + 1;
+            accepted = out.data.accepted_round;
+            input.push(("previous_output", to_value(&ref_of(&out.rec))?));
+            input.push(("challenges", json!(challenges_of(b, &out.rec.id))));
+        }
+        input.push(("round", json!(round)));
+        let done = round - 1 - accepted;
+        let limit = b.phase_round_limit(phase);
+        if phase.check.is_some()
+            && done >= limit * (1 + grants(b, Escalation::OutputRounds, &subject))
+        {
+            return self.no_accord(
+                b,
+                phase,
+                NoAccord::Output {
+                    phase: phase.id.clone(),
+                    done,
+                    limit,
+                },
+            );
+        }
+        wants.push(Want {
+            kind: JobKind::Custom,
+            subject: o.clone(),
+            subject_rev: b.objective().rev,
+            round,
+            key: format!("custom:{o}:{}:{round}", phase.id),
+            asg_subject: subject,
+            fresh: false,
+            phase: Some(phase.id.clone()),
+            input: obj(input),
+        });
         Ok(Step::Wait)
     }
 
@@ -603,6 +841,7 @@ impl Wtx<'_, '_> {
             ),
             asg_subject: o.clone(),
             fresh: false,
+            phase: None,
             input: obj(vec![("tasks", to_value(&tcs)?)]),
         });
         Ok(Step::Wait)
@@ -662,6 +901,7 @@ impl Wtx<'_, '_> {
             key,
             asg_subject: cc.rec.id.clone(),
             fresh: true,
+            phase: None,
             input: obj(vec![
                 ("candidate", to_value(&ref_of(&cc.rec))?),
                 ("commit", json!(cc.data.commit)),
@@ -675,16 +915,17 @@ impl Wtx<'_, '_> {
     /// Starts a pending task: its implementer (and reviewer, when the
     /// implement phase has a check) must be assignable.
     fn start_task(&mut self, b: &Board, t: &Task) -> Result<bool> {
-        let Some(imp_role) = self.role_for(b, JobKind::Implement) else {
+        let phase = (!t.data.phase.is_empty()).then_some(t.data.phase.as_str());
+        let Some(imp_role) = self.role_for(b, JobKind::Implement, phase) else {
             return Ok(false);
         };
         let imp = match self.ensure_assignment(b, &imp_role, &t.rec.id, "")? {
             AsgStatus::Ready(a) => a,
             st => return Ok(st == AsgStatus::Asked),
         };
-        if let Some(rev_role) = self.role_for(b, JobKind::Review) {
+        if let Some(rev_role) = self.role_for(b, JobKind::Review, phase) {
             let independent = b
-                .plan_phase(PhaseKind::Implement)
+                .task_phase(t)
                 .and_then(|p| p.check.as_ref())
                 .is_some_and(|c| c.independent_provider);
             let ex = if independent {
@@ -730,7 +971,8 @@ impl Wtx<'_, '_> {
                     JobState::Cancelled => {
                         // A re-plan may have changed who runs it.
                         let mut j = j;
-                        if let Some(role) = self.role_for(b, j.kind) {
+                        let phase = crate::plan::job_phase_id(j.input.as_ref()).map(str::to_owned);
+                        if let Some(role) = self.role_for(b, j.kind, phase.as_deref()) {
                             let fits = self.tx.get_assignment(&j.assignment_id).is_ok_and(|a| {
                                 crate::workflow::planning::assignment_fits(&a, &role)
                             });
@@ -788,7 +1030,7 @@ impl Wtx<'_, '_> {
             if busy {
                 continue;
             }
-            let Some(role) = self.role_for(b, wt.kind) else {
+            let Some(role) = self.role_for(b, wt.kind, wt.phase.as_deref()) else {
                 continue;
             };
             let st = if wt.fresh {

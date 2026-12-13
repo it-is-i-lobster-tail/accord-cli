@@ -31,6 +31,7 @@ Everything else in [ARCHITECTURE.md](ARCHITECTURE.md) is exercised by
 | Cross-process locking | `ConfigRepo` serialises with a process mutex plus a file lock in `.git`; two processes on one repository (e.g. `accordd` and a test opening the same home) are untested. Hand edits racing a save are committed by whichever operation syncs next. |
 | Comments | Saving a plan, selector or the skills keeps the YAML as written. Per-project saves (`accord_save_project`, `accord project set`, the per-project form) rewrite `projects.yaml` from its parsed form, dropping comments in that file. |
 | Web editor | Tested in headless Chromium (Playwright) against `accord-ui-dev` and against a real `accordd`; not in Safari or Firefox, and never on a Mac. `accord ui --open` (`open` / `xdg-open`) is not tested. |
+| Custom phase kinds | Exercised with fake workers only (engine, scheduler, e2e and both browser tests). **No real model has written or checked a custom document or changes phase.** The output `data` field is stored and passed on as JSON without any schema; there are no `outputs`/`inputs` schemas yet. The web editor keeps the YAML order of `kinds` by scanning block-style YAML in the browser (the server returns `agent_order` only for agents), so flow-style `kinds: {…}` may be reordered alphabetically by a form edit. The editor has no field for `check.handoff` (YAML only). |
 | Project form | Covers `name`, `repo`, `plan`, `notes` and selector overrides; `projects.yaml` has no per-project difficulty or skip fields, so neither does the form. |
 
 ## Workers

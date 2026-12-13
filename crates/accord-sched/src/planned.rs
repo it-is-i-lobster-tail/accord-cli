@@ -6,8 +6,8 @@
 use std::path::Path;
 
 use accord_board::Board;
-use accord_core::JobKind;
-use accord_plan::{HandoffItem, Questions};
+use accord_core::{Job, JobKind};
+use accord_plan::{Handoff, Questions, ResolvedKind};
 
 use crate::tools;
 
@@ -21,7 +21,14 @@ pub(crate) struct PlanExtras {
     /// `(name, SKILL.md content)` per skill.
     pub(crate) skills: Vec<(String, String)>,
     /// What goes into the prompt; `None`: the kind's default.
-    pub(crate) handoff: Option<Vec<HandoffItem>>,
+    pub(crate) handoff: Option<Vec<Handoff>>,
+    /// The custom phase the job belongs to (empty: a built-in phase).
+    pub(crate) phase_id: String,
+    /// The custom kind of that phase.
+    pub(crate) kind: Option<ResolvedKind>,
+    /// The ids of the phases before the job's phase, in plan order (the
+    /// earlier custom documents are handed off from these).
+    pub(crate) earlier: Vec<String>,
     /// The agent may not ask the user.
     pub(crate) questions_forbidden: bool,
     /// Provider tools added.
@@ -32,18 +39,24 @@ pub(crate) struct PlanExtras {
     pub(crate) network: bool,
 }
 
+/// Whether jobs of `kind` check an author's result.
+pub(crate) fn is_checker(kind: JobKind) -> bool {
+    accord_engine::plan::is_checker(kind)
+}
+
 /// The MCP name of an Accord tool as providers see it.
 pub(crate) fn mcp_tool(name: &str) -> String {
     format!("mcp__{}__{name}", tools::SERVER_NAME)
 }
 
-/// Computes the plan's contribution for a job of `kind`; an error (a
-/// missing skill) fails the job.
+/// Computes the plan's contribution for `job`; an error (a missing skill)
+/// fails the job.
 pub(crate) fn plan_extras(
     b: &Board,
-    kind: JobKind,
+    job: &Job,
     config_dir: Option<&Path>,
 ) -> Result<PlanExtras, String> {
+    let kind = job.kind;
     let mut out = PlanExtras::default();
     if kind == JobKind::Select {
         out.agent = "selector".into();
@@ -55,16 +68,30 @@ pub(crate) fn plan_extras(
     let Some(plan) = b.plan() else {
         return Ok(out);
     };
-    let Some(agent) = accord_engine::plan::job_agent(plan, kind) else {
+    let phase_id = accord_engine::plan::job_phase_id(job.input.as_ref());
+    let Some(agent) = accord_engine::plan::job_agent(plan, kind, phase_id) else {
         return Ok(out);
     };
-    let phase = accord_engine::plan::job_phase(plan, kind);
-    let checker = accord_engine::plan::job_role(kind).is_some_and(|(_, c)| c);
+    let phase = accord_engine::plan::job_phase(plan, kind, phase_id);
+    let checker = accord_engine::plan::is_checker(kind);
+    if let Some(p) = phase {
+        if p.kind.is_custom() {
+            out.phase_id.clone_from(&p.id);
+            out.kind.clone_from(&p.custom);
+        }
+        out.earlier = plan
+            .phases_before(&p.id)
+            .iter()
+            .map(|x| x.id.clone())
+            .collect();
+    }
     out.agent.clone_from(&agent.name);
     out.instructions.clone_from(&agent.instructions);
     out.tools.clone_from(&agent.tools);
     out.tools_deny.clone_from(&agent.tools_deny);
-    out.network = agent.network;
+    // A custom kind's `network: true` opens the network for every agent of
+    // its phases (author and checker).
+    out.network = agent.network || out.kind.as_ref().is_some_and(|k| k.network);
     out.handoff = phase.and_then(|p| {
         if checker {
             p.check.as_ref().and_then(|c| c.handoff.clone())

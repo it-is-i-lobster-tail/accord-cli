@@ -45,8 +45,9 @@ Ask only what you cannot infer; propose defaults:
 
 ## 3. Choose the shape
 
-Phases come in this order, each kind at most once:
+Built-in phases come in this order, each kind at most once:
 `research` → `design` → `breakdown` → `implement` → `integrate` → `verify`.
+Custom phases (below) can go between them.
 
 | need | choose |
 |---|---|
@@ -57,16 +58,65 @@ Phases come in this order, each kind at most once:
 | several tasks to merge | `integrate` (without it the service merges itself) |
 | proof per criterion | `verify` and `acceptance: evidence` |
 | user must sign off | `human: {approve: true}` on that phase, or `acceptance: user` |
+| a step none of these covers | a custom kind under `kinds` (below) |
 
 Hard rules (the validator enforces them): `breakdown`, `integrate` and
 `verify` need `implement`; `acceptance: evidence` needs `verify`; `check` only
-on design, breakdown and implement; `max_rounds` and `max_correction_rounds`
+on design, breakdown, implement and custom phases; `max_rounds` and `max_correction_rounds`
 are >= 1; every phase and check names an agent under `agents`; `name` matches
 `[a-z0-9][a-z0-9_-]*`; unknown fields are errors.
 
 `check.on_no_accord` when the rounds run out: `ask_human` (default choice for
 anything that matters), `fail`, or `accept` (latest result, objections kept
 as findings). Agents can never remove a criterion or accept an exception.
+
+### Custom phase kinds
+
+When the work needs a step the built-ins do not cover (a threat model, a
+migration plan, release notes, user docs), define a kind under `kinds` and
+use it in a phase like a built-in kind. A kind `produces` either a
+`document` (its agent reads the repository read-only and submits a title,
+summary, Markdown body and optional `data` JSON object with
+`accord_submit_output`; later phases receive it) or `changes` (its agent
+commits in a task worktree like an implementer; the commit is reviewed like
+a task and merged into the candidate). `instructions` are required;
+`check_instructions` tell the phase's checker what to judge; `network: true`
+opens the network for the phase's agents. Kind names may not be built-in
+kind names. A `changes` kind must come before `integrate` and `verify`.
+
+A document, checked by the architect, between design and implementation:
+
+```yaml
+kinds:
+  threat-model:
+    description: Threat model for the change.
+    produces: document
+    instructions: List assets, entry points and trust boundaries; rate each threat.
+    check_instructions: Reject if a trust boundary has no threat listed.
+phases:
+  - {id: design, kind: design, agent: architect}
+  - {id: threats, kind: threat-model, agent: security, check: {agent: architect}}
+  - {id: implement, kind: implement, agent: implementer, handoff: [task, threats]}
+```
+
+Changes, reviewed like a task, after implementation:
+
+```yaml
+kinds:
+  docs:
+    description: User-facing documentation for the change.
+    produces: changes
+    instructions: Update README and guides to match the implemented behaviour.
+phases:
+  - {id: implement, kind: implement, agent: implementer, check: {agent: reviewer}}
+  - {id: docs, kind: docs, agent: writer, check: {agent: reviewer}}
+  - {id: verify, kind: verify, agent: tester}
+```
+
+Custom phases take `check`, `human.approve`, `optional`, `handoff`, `tools`
+and `skills` like built-in ones. Their agents can never record evidence,
+approve, change criteria or accept exceptions. Ask the user what the step
+must produce and who judges it before inventing a kind.
 
 ## 4. Map agent levels to difficulty
 

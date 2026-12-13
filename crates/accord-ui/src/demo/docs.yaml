@@ -5,6 +5,14 @@ use_when: README, guides and doc comments; no behaviour changes.
 
 acceptance: user
 
+kinds:
+  release-notes:
+    description: Notes for the changelog.
+    produces: document
+    instructions: |
+      Summarise what changed for readers of the changelog, one bullet per change.
+    check_instructions: Reject notes that describe behaviour the change does not have.
+
 agents:
   writer:
     description: Writes in the house style.
@@ -28,3 +36,8 @@ phases:
       on_no_accord: ask_human
     human:
       approve: true
+  - id: notes
+    kind: release-notes
+    agent: writer
+    check:
+      agent: fact-checker

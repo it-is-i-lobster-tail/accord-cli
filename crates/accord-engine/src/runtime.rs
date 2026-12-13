@@ -207,12 +207,13 @@ pub(crate) fn finish_attempt(inner: &Inner, out: AttemptOutcome) -> Result<()> {
                 }
                 Next::Fail(why) => {
                     let (jid, kind) = (j.id.clone(), j.kind);
+                    let phase = crate::plan::job_phase_id(j.input.as_ref()).map(str::to_owned);
                     let started = j.attempts - j.attempt_base;
                     w.set_job_state(j, JobState::Failed, &out.error)?;
                     let b = w.board()?;
                     let fail = b
                         .plan()
-                        .and_then(|p| crate::plan::job_phase(p, kind))
+                        .and_then(|p| crate::plan::job_phase(p, kind, phase.as_deref()))
                         .is_some_and(|ph| {
                             ph.on_attempts_exhausted == accord_plan::OnAttemptsExhausted::Fail
                         });

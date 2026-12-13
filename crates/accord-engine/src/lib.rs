@@ -323,11 +323,17 @@ impl Engine {
                             Err(e) if e.is_not_found() => None,
                             Err(e) => return Err(e.into()),
                         };
-                        Ok((j.kind, plan))
+                        let phase = plan::job_phase_id(j.input.as_ref()).map(str::to_owned);
+                        Ok((j.kind, plan, phase))
                     })
                     .ok();
                 match found {
-                    Some((k, plan)) => permission::allowed_ops_in_plan(plan.as_ref(), *persona, k),
+                    Some((k, plan, phase)) => permission::allowed_ops_in_plan(
+                        plan.as_ref(),
+                        *persona,
+                        k,
+                        phase.as_deref(),
+                    ),
                     None => Vec::new(),
                 }
             }

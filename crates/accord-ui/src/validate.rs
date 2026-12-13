@@ -35,6 +35,9 @@ pub const HANDOFF: [&str; 11] = [
     "answers",
 ];
 
+/// What a custom kind can produce.
+pub const PRODUCES: [&str; 2] = ["document", "changes"];
+
 /// What validation needs to know about the rest of the configuration.
 #[derive(Debug, Default, Clone)]
 pub struct Context {
@@ -408,6 +411,7 @@ impl Checker {
                 "use_when",
                 "acceptance",
                 "defaults",
+                "kinds",
                 "agents",
                 "phases",
             ],
@@ -434,6 +438,61 @@ impl Checker {
                 "on_attempts_exhausted",
                 &["ask_human", "fail"],
             );
+        }
+        // Custom kinds: name → what it produces (`document` or `changes`).
+        let mut custom: BTreeMap<String, &str> = BTreeMap::new();
+        if let Some(k) = m.get("kinds")
+            && let Some(k) = self.map(k, "kinds")
+        {
+            for (name, kind) in k {
+                let p = join("kinds", name);
+                if !crate::server::valid_name(name) {
+                    self.err(p.clone(), "use lowercase letters, digits, '-' and '_'");
+                }
+                if KINDS.contains(&name.as_str()) {
+                    self.err(
+                        p.clone(),
+                        format!("`{name}` is a built-in kind; choose another name"),
+                    );
+                }
+                let Some(km) = self.map(kind, &p) else {
+                    continue;
+                };
+                self.known(
+                    km,
+                    &p,
+                    &[
+                        "description",
+                        "produces",
+                        "instructions",
+                        "check_instructions",
+                        "network",
+                    ],
+                );
+                self.string(km, &p, "description");
+                let produces = if km.contains_key("produces") {
+                    self.enumeration(km, &p, "produces", &PRODUCES)
+                } else {
+                    self.err(
+                        join(&p, "produces"),
+                        "`produces` is required (document or changes)",
+                    );
+                    None
+                };
+                match self.string(km, &p, "instructions") {
+                    Some(s) if !s.trim().is_empty() => {}
+                    _ if km
+                        .get("instructions")
+                        .is_some_and(|v| !v.is_string() && !v.is_null()) => {}
+                    _ => self.err(
+                        join(&p, "instructions"),
+                        "a custom kind needs instructions: what its author must do",
+                    ),
+                }
+                self.string(km, &p, "check_instructions");
+                self.boolean(km, &p, "network");
+                custom.insert(name.clone(), produces.unwrap_or("document"));
+            }
         }
         let mut agents = BTreeSet::new();
         if let Some(a) = m.get("agents")
@@ -487,6 +546,15 @@ impl Checker {
         }
         let mut ids = BTreeSet::new();
         let mut kinds: Vec<(usize, &str)> = Vec::new();
+        // Earlier phases: id → what a custom phase produces ("" for built-ins).
+        let mut earlier: BTreeMap<String, &str> = BTreeMap::new();
+        let mut later_ids = BTreeSet::new();
+        for phase in phases {
+            if let Some(id) = phase.get("id").and_then(Value::as_str) {
+                later_ids.insert(id.to_owned());
+            }
+        }
+        let mut changes = false;
         for (i, phase) in phases.iter().enumerate() {
             let p = format!("phases[{i}]");
             let Some(pm) = self.map(phase, &p) else {
@@ -520,9 +588,29 @@ impl Checker {
                     self.err(join(&p, "kind"), "`kind` is required");
                 }
                 None => {}
+                Some(kind) if custom.contains_key(kind) => {
+                    let produces = custom.get(kind).copied().unwrap_or("document");
+                    if produces == "changes" {
+                        changes = true;
+                        if let Some((_, after)) = kinds
+                            .iter()
+                            .find(|(_, k)| matches!(*k, "integrate" | "verify"))
+                        {
+                            self.err(
+                                join(&p, "kind"),
+                                format!(
+                                    "kind `{kind}` produces changes, so its phase must come before {after}"
+                                ),
+                            );
+                        }
+                    }
+                }
                 Some(kind) if !KINDS.contains(&kind) => self.err(
                     join(&p, "kind"),
-                    format!("unknown kind `{kind}`; use one of {}", KINDS.join(", ")),
+                    format!(
+                        "unknown kind `{kind}`; use one of {} or a kind defined under kinds",
+                        KINDS.join(", ")
+                    ),
                 ),
                 Some(kind) => {
                     if kinds.iter().any(|(_, k)| *k == kind) {
@@ -541,15 +629,7 @@ impl Checker {
                 );
             }
             self.boolean(pm, &p, "optional");
-            let handoff = self.strings(pm, &p, "handoff");
-            for (j, h) in handoff.iter().enumerate() {
-                if !HANDOFF.contains(&h.as_str()) {
-                    self.err(
-                        format!("{p}.handoff[{j}]"),
-                        format!("unknown handoff item `{h}`"),
-                    );
-                }
-            }
+            self.handoff(pm, &p, &earlier, &later_ids);
             self.strings(pm, &p, "tools");
             self.strings(pm, &p, "tools_deny");
             self.skills(pm, &p, ctx);
@@ -565,6 +645,8 @@ impl Checker {
                             "max_rounds",
                             "on_no_accord",
                             "tools",
+                            "tools_deny",
+                            "handoff",
                         ],
                     );
                     if let Some(agent) = self.required_string(cm, &cp, "agent")
@@ -579,6 +661,8 @@ impl Checker {
                     self.rounds(cm, &cp, "max_rounds");
                     self.enumeration(cm, &cp, "on_no_accord", &["ask_human", "fail", "accept"]);
                     self.strings(cm, &cp, "tools");
+                    self.strings(cm, &cp, "tools_deny");
+                    self.handoff(cm, &cp, &earlier, &later_ids);
                 }
             }
             if let Some(hv) = pm.get("human") {
@@ -590,6 +674,14 @@ impl Checker {
             }
             self.rounds(pm, &p, "max_correction_rounds");
             self.enumeration(pm, &p, "on_no_accord", &["ask_human", "fail", "accept"]);
+            if let Some(id) = pm.get("id").and_then(Value::as_str) {
+                let produces = pm
+                    .get("kind")
+                    .and_then(Value::as_str)
+                    .and_then(|k| custom.get(k).copied())
+                    .unwrap_or("");
+                earlier.insert(id.to_owned(), produces);
+            }
         }
         let rank = |k: &str| KINDS.iter().position(|x| *x == k).unwrap_or(0);
         for w in kinds.windows(2) {
@@ -608,10 +700,17 @@ impl Checker {
         let has = |k: &str| kinds.iter().any(|(_, x)| *x == k);
         if !has("implement") {
             for (i, k) in &kinds {
-                if matches!(*k, "integrate" | "verify" | "breakdown") {
+                if *k == "breakdown" {
                     self.err(
                         format!("phases[{i}].kind"),
                         format!("`{k}` needs an `implement` phase"),
+                    );
+                } else if matches!(*k, "integrate" | "verify") && !changes {
+                    self.err(
+                        format!("phases[{i}].kind"),
+                        format!(
+                            "`{k}` needs an `implement` phase (or a custom kind that produces changes)"
+                        ),
                     );
                 }
             }
@@ -621,6 +720,32 @@ impl Checker {
                 "acceptance",
                 "`acceptance: evidence` needs a `verify` phase",
             );
+        }
+    }
+
+    /// `handoff` items: built-in items or earlier phases of a custom
+    /// `document` kind (`earlier`: id → what it produces, "" for built-ins).
+    fn handoff(
+        &mut self,
+        m: &Map<String, Value>,
+        path: &str,
+        earlier: &BTreeMap<String, &str>,
+        later: &BTreeSet<String>,
+    ) {
+        let items = self.strings(m, path, "handoff");
+        for (j, h) in items.iter().enumerate() {
+            if HANDOFF.contains(&h.as_str()) {
+                continue;
+            }
+            let msg = match earlier.get(h) {
+                Some(&"document") => continue,
+                Some(_) => format!("phase `{h}` does not produce a document"),
+                None if later.contains(h) => {
+                    format!("phase `{h}` comes later; only earlier phases can be handed off")
+                }
+                None => format!("unknown handoff item `{h}`"),
+            };
+            self.err(format!("{path}.handoff[{j}]"), msg);
         }
     }
 
@@ -905,8 +1030,15 @@ pub fn resolve(plan: &Value, d: Difficulty, skips: &[String]) -> ResolvedPlan {
             Some(h) => str_list(Some(h)),
             None => vec!["(default for the kind)".to_owned()],
         };
+        let produces = plan
+            .get("kinds")
+            .and_then(|k| k.get(&kind))
+            .and_then(|k| k.get("produces"))
+            .and_then(Value::as_str)
+            .map(str::to_owned);
         phases.push(ResolvedPhase {
             id,
+            produces,
             kind,
             agent,
             check,
@@ -1116,5 +1248,63 @@ mod tests {
         let v = validate_plan("a: [1,\n", &ctx());
         assert!(v.parsed.is_none());
         assert!(v.problems[0].line.is_some());
+    }
+
+    const KINDS_PLAN: &str = "version: 1\nname: x\nacceptance: user\nkinds:\n  threats:\n    produces: document\n    instructions: list threats\n  docs:\n    produces: changes\n    instructions: write docs\nagents:\n  a:\n    profile: p\nphases:\n  - id: t\n    kind: threats\n    agent: a\n  - id: implement\n    kind: implement\n    agent: a\n    handoff: [task, t]\n  - id: d\n    kind: docs\n    agent: a\n  - id: verify\n    kind: verify\n    agent: a\n";
+
+    fn paths(yaml: &str) -> Vec<String> {
+        validate_plan(yaml, &ctx())
+            .problems
+            .into_iter()
+            .map(|p| p.path)
+            .collect()
+    }
+
+    #[test]
+    fn custom_kinds() {
+        assert!(paths(KINDS_PLAN).is_empty(), "{:?}", paths(KINDS_PLAN));
+        // Undefined kind; built-in name; missing produces and instructions.
+        // (The handoff then names a phase that produces no document.)
+        let p = paths(&KINDS_PLAN.replace("kind: threats", "kind: threat"));
+        assert_eq!(p, ["phases[0].kind", "phases[1].handoff[1]"]);
+        let p = paths(
+            &KINDS_PLAN
+                .replace("  docs:\n", "  verify:\n")
+                .replace("kind: docs", "kind: verify"),
+        );
+        assert!(p.contains(&"kinds.verify".to_owned()), "{p:?}");
+        let p = paths(&KINDS_PLAN.replace("    instructions: write docs\n", ""));
+        assert_eq!(p, ["kinds.docs.instructions"]);
+        let p = paths(&KINDS_PLAN.replace("    produces: changes\n", ""));
+        assert_eq!(p, ["kinds.docs.produces"]);
+        // A commit must come before verify.
+        let late = KINDS_PLAN.replace(
+            "  - id: d\n    kind: docs\n    agent: a\n  - id: verify\n    kind: verify\n    agent: a\n",
+            "  - id: verify\n    kind: verify\n    agent: a\n  - id: d\n    kind: docs\n    agent: a\n",
+        );
+        assert_eq!(paths(&late), ["phases[3].kind"]);
+        // Handoff: earlier documents only.
+        let p = paths(&KINDS_PLAN.replace("handoff: [task, t]", "handoff: [task, d]"));
+        assert_eq!(p, ["phases[1].handoff[1]"]);
+        let v = validate_plan(
+            &KINDS_PLAN.replace("handoff: [task, t]", "handoff: [task, d]"),
+            &ctx(),
+        );
+        assert!(
+            v.problems[0].message.contains("comes later"),
+            "{:?}",
+            v.problems
+        );
+        // A changes kind alone builds what verify checks.
+        let alone = KINDS_PLAN.replace(
+            "  - id: implement\n    kind: implement\n    agent: a\n    handoff: [task, t]\n",
+            "",
+        );
+        assert!(paths(&alone).is_empty(), "{:?}", paths(&alone));
+        // Custom kinds may repeat; the preview says what each produces.
+        let plan = parse(KINDS_PLAN).unwrap();
+        let r = resolve(&plan, Difficulty::Medium, &[]);
+        let produces: Vec<_> = r.phases.iter().map(|p| p.produces.as_deref()).collect();
+        assert_eq!(produces, [Some("document"), None, Some("changes"), None]);
     }
 }

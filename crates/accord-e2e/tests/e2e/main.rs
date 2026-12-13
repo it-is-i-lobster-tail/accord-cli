@@ -4,6 +4,7 @@
 //! Run with `cargo test -p accord-e2e` (the tests are I/O bound; more threads
 //! than cores help: `-- --test-threads=12`).
 
+mod custom_kinds;
 mod defect;
 mod design;
 mod exception;

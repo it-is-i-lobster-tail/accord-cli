@@ -138,6 +138,7 @@ fn kinds_prefixes_and_states() {
         (Kind::Candidate, "candidate", "cand"),
         (Kind::Exception, "exception", "exc"),
         (Kind::Decision, "decision", "dec"),
+        (Kind::Output, "output", "out"),
     ];
     assert_eq!(Kind::ALL.len(), want.len());
     for (k, s, p) in want {
@@ -213,10 +214,16 @@ fn kinds_prefixes_and_states() {
             "implementation",
             "integration",
             "verification",
+            "custom",
             "acceptance",
             "done"
         ]
     );
+    assert_eq!(
+        OutputState::STRS,
+        ["proposed", "approved", "challenged", "reopened"]
+    );
+    assert_eq!(states_of(Kind::Output), OutputState::STRS);
     assert_eq!(
         Readiness::STRS,
         ["not_ready", "ready", "ready_with_accepted_exceptions"]
@@ -241,7 +248,8 @@ fn kinds_prefixes_and_states() {
             "task_blocked",
             "plan_selection",
             "phase_approval",
-            "acceptance"
+            "acceptance",
+            "output_rounds"
         ]
     );
 }
@@ -254,6 +262,7 @@ fn objective_payload() {
         repo_path: "/r".into(),
         base_branch: "main".into(),
         phase: Phase::Research,
+        phase_id: String::new(),
         status_reason: String::new(),
         readiness: Readiness::NotReady,
         overrides: None,
@@ -305,6 +314,7 @@ fn objective_payload() {
             repo_path: String::new(),
             base_branch: String::new(),
             phase: Phase::Design,
+            phase_id: String::new(),
             status_reason: String::new(),
             readiness: Readiness::Ready,
             overrides: Some(ConfigOverrides {
@@ -467,6 +477,7 @@ fn task_payload() {
         review_cycles: 1,
         blocker: "need input".into(),
         corrects_finding: "find_1".into(),
+        phase: String::new(),
     };
     wire(
         &t,
@@ -500,6 +511,7 @@ fn finding_payload() {
         severity: Severity::NonBlocking,
         criteria: vec!["crit_1".into()],
         task_id: "task_1".into(),
+        phase: String::new(),
         candidate_id: "cand_1".into(),
         source: "tester:asg_9".into(),
         corrective_task_id: "task_2".into(),
@@ -520,6 +532,7 @@ fn finding_payload() {
         severity: Severity::Blocking,
         criteria: vec![],
         task_id: String::new(),
+        phase: String::new(),
         candidate_id: String::new(),
         source: "user".into(),
         corrective_task_id: String::new(),
@@ -691,7 +704,9 @@ fn personas_actor_identity() {
             "reviewer",
             "integrator",
             "tester",
-            "selector"
+            "selector",
+            "author",
+            "checker"
         ]
     );
     assert_eq!(
@@ -751,6 +766,8 @@ fn job_kinds() {
         (JobKind::Integrate, "integrate", Persona::Integrator),
         (JobKind::Verify, "verify", Persona::Tester),
         (JobKind::Select, "select", Persona::Selector),
+        (JobKind::Custom, "custom", Persona::Author),
+        (JobKind::CustomCheck, "custom_check", Persona::Checker),
     ];
     assert_eq!(JobKind::ALL.len(), want.len());
     for (k, s, p) in want {
@@ -1180,6 +1197,7 @@ fn op_cases() -> Vec<(Op, Value, ChangeData)> {
                 severity: Severity::Blocking,
                 criteria: vec!["crit_1".into()],
                 task_id: "task_1".into(),
+                phase: String::new(),
             }),
         ),
         (
@@ -1270,6 +1288,18 @@ fn op_cases() -> Vec<(Op, Value, ChangeData)> {
                 ..Default::default()
             }),
         ),
+        (
+            Op::OutputSubmit,
+            json!({"phase": "threat-model", "title": "T", "summary": "S", "body": "B",
+                   "data": {"risks": 2}}),
+            ChangeData::OutputSubmit(OutputSubmit {
+                phase: "threat-model".into(),
+                title: "T".into(),
+                summary: "S".into(),
+                body: "B".into(),
+                data: Some(json!({"risks": 2})),
+            }),
+        ),
     ]
 }
 
@@ -1305,6 +1335,7 @@ fn op_names() {
         "verify.complete",
         "plan.select",
         "objective.set_plan",
+        "output.submit",
     ];
     assert_eq!(Op::STRS, want);
     for (op, s) in Op::ALL.iter().zip(want) {

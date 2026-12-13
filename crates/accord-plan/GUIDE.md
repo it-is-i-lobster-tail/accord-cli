@@ -28,12 +28,12 @@ agents:
     network: false          # Codex sandbox network
 phases:
   - id: design              # unique; used to skip the phase
-    kind: design            # research | design | breakdown | implement | integrate | verify
+    kind: design            # research | design | breakdown | implement | integrate | verify | a kind under kinds
     agent: architect
     optional: false         # true: the selector or the user may skip it
     handoff: [objective, criteria, brief, decisions, findings]   # omit for the kind's default
     tools: []               # phase-level additions for the author
-    check:                  # design, breakdown and implement only
+    check:                  # design, breakdown, implement and custom kinds
       agent: challenger
       independent_provider: true   # checker on another provider than the author
       max_rounds: 3                # rejections allowed (>= 1)
@@ -49,10 +49,12 @@ phases:
 
 Rules:
 
-- Phases appear in kind order (research, design, breakdown, implement,
-  integrate, verify), each kind at most once, at least one phase.
-- breakdown, integrate and verify need an implement phase;
-  `acceptance: evidence` needs verify.
+- Built-in kinds appear in kind order (research, design, breakdown,
+  implement, integrate, verify), each at most once; at least one phase.
+  Custom kinds (below) may sit anywhere, and be used by several phases.
+- breakdown needs an implement phase; integrate and verify need implement
+  or a custom kind that `produces: changes`; `acceptance: evidence` needs
+  verify.
 - `acceptance: user`: once every phase is done the objective waits in
   waiting_input until the user accepts; the app answers the "Accept the
   result" question with accord_answer_question, option_key `accept`
@@ -62,11 +64,79 @@ Rules:
 - A missing check means the author's result is accepted as submitted. A
   missing round limit uses the service default.
 - Handoff items: objective, criteria, brief, design, decisions, work_plan,
-  task, diff, findings, evidence, answers.
+  task, diff, findings, evidence, answers, and the id of an earlier phase of
+  a custom `document` kind (its accepted document). Without `handoff`, every
+  later phase receives every earlier custom document.
 - A profile list is a deterministic pick per objective and subject,
   filtered by provider independence. `ask` asks the user. A map by
   difficulty uses `default` for missing levels, and for every level when
   the selector's `agent_levels` is false.
+
+## Custom phase kinds
+
+The six built-in kinds cover the engineering loop. A plan can define more
+under `kinds` and use them in `phases` like any other kind. A kind either
+`produces: document` (its author works in a read-only checkout and submits
+one document — title, summary, body and optional `data` — with
+`accord_submit_output`) or `produces: changes` (its author works in a
+writable task worktree like an implementer and submits with
+`accord_submit_task`; the commit is merged into the integration candidate
+with the task commits).
+
+Example of a `document` kind — a threat model between design and
+implementation, checked by the architect and approved by the user:
+
+```yaml
+kinds:
+  threat-model:
+    description: Threat model for the change.
+    produces: document
+    instructions: |
+      List assets, entry points and trust boundaries. Rate each threat.
+    check_instructions: Reject if a trust boundary in the design has no threat listed.
+    network: false
+phases:
+  - {id: design, kind: design, agent: architect, check: {agent: challenger}}
+  - id: threats
+    kind: threat-model
+    agent: security
+    check: {agent: architect, max_rounds: 2, on_no_accord: ask_human}
+    human: {approve: true}
+  - {id: implement, kind: implement, agent: implementer, handoff: [task, threats]}
+```
+
+Example of a `changes` kind — user documentation after implementation,
+reviewed like a task:
+
+```yaml
+kinds:
+  docs:
+    description: User-facing documentation for the change.
+    produces: changes
+    instructions: Update README and guides to match the implemented behaviour.
+phases:
+  - {id: implement, kind: implement, agent: implementer, check: {agent: reviewer}}
+  - {id: docs, kind: docs, agent: writer, check: {agent: reviewer}}
+  - {id: verify, kind: verify, agent: tester}
+```
+
+- `instructions` (required) tell the author what to do;
+  `check_instructions` tell the checker what to judge; `network: true`
+  gives the phase's agents network access.
+- Kind names follow the name rule and may not be a built-in kind's name.
+  Kinds are per plan: a kind wanted in several plans is repeated in each.
+- A custom phase starts when every earlier phase is done; the next phase
+  waits for it. A `changes` kind must come before integrate and verify; it
+  can stand alone (without implement): the candidate is then built from its
+  commits.
+- Everything else works as for built-in phases: `check` with rounds and
+  `on_no_accord`, `human.approve`, `tools`, `skills`, `handoff`,
+  `optional`, skipping, and findings (a finding naming the phase reopens it;
+  later unfinished phases receive the new document, finished ones are not
+  redone).
+- Agents of a custom phase get check-in, findings, questions and the one
+  submit tool for what the kind produces. A custom kind can never record
+  evidence, approve, change criteria or accept exceptions.
 
 ## Selector
 
