@@ -1,0 +1,13 @@
+[package]
+name = "accord-worktree"
+description = "Git worktrees isolating Accord's work from the user's checkout"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+thiserror = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
