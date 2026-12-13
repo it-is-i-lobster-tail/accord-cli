@@ -1,0 +1,239 @@
+//! Streamable HTTP transport on loopback with bearer authentication.
+
+use std::{io, net::SocketAddr, sync::Arc, time::Duration};
+
+use axum::{
+    Router,
+    extract::{Request, State},
+    http::{HeaderValue, StatusCode, header},
+    middleware::{self, Next},
+    response::{IntoResponse, Response},
+};
+use rmcp::transport::streamable_http_server::{
+    StreamableHttpServerConfig, StreamableHttpService, session::never::NeverSessionManager,
+};
+use serde_json::json;
+use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
+
+use crate::{
+    backend::{AuthError, ToolBackend, codes},
+    server::{Authenticated, ToolServer},
+};
+
+/// Options for [`serve_http`].
+#[derive(Debug, Clone)]
+pub struct HttpOptions {
+    /// Listen address. Must be loopback unless `allow_non_loopback`.
+    /// Port 0 picks a free port (see [`BoundServer::local_addr`]).
+    pub bind: SocketAddr,
+    /// Endpoint path, default `/mcp`.
+    pub path: String,
+    /// Extra accepted `Host` values (`name` or `name:port`) besides
+    /// `localhost`, `127.0.0.1` and `::1` — e.g. a tunnel hostname.
+    pub allowed_hosts: Vec<String>,
+    /// Extra accepted `Origin` values (with scheme; `:*` = any port) besides
+    /// loopback `http://` origins. Requests without `Origin` (CLI clients)
+    /// are always accepted; any other `Origin` is refused with 403.
+    pub allowed_origins: Vec<String>,
+    /// Permit a non-loopback `bind` (not recommended; put a tunnel in front).
+    pub allow_non_loopback: bool,
+    /// After `shutdown` is cancelled, in-flight requests get this long to
+    /// finish before their responses are cut off (default 10s).
+    pub shutdown_grace: Duration,
+}
+
+impl Default for HttpOptions {
+    fn default() -> Self {
+        Self {
+            bind: SocketAddr::from(([127, 0, 0, 1], 0)),
+            path: "/mcp".into(),
+            allowed_hosts: Vec::new(),
+            allowed_origins: Vec::new(),
+            allow_non_loopback: false,
+            shutdown_grace: Duration::from_secs(10),
+        }
+    }
+}
+
+/// A running HTTP server.
+#[derive(Debug)]
+pub struct BoundServer {
+    /// The actual bound address (resolves port 0).
+    pub local_addr: SocketAddr,
+    /// `http://<local_addr><path>`, the URL to give clients.
+    pub url: String,
+    /// Completes after `shutdown` is cancelled and in-flight requests have
+    /// finished.
+    pub join: JoinHandle<io::Result<()>>,
+}
+
+/// Errors from [`serve_http`].
+#[derive(Debug, thiserror::Error)]
+pub enum ServeError {
+    #[error(
+        "refusing to listen on non-loopback address {0}; bind 127.0.0.1 and put an HTTPS tunnel in front for remote access"
+    )]
+    NonLoopback(SocketAddr),
+    #[error("invalid endpoint path {0:?}: must start with '/'")]
+    BadPath(String),
+    #[error("bind {addr}: {source}")]
+    Bind {
+        addr: SocketAddr,
+        #[source]
+        source: io::Error,
+    },
+}
+
+const LOOPBACK_HOSTS: [&str; 3] = ["localhost", "127.0.0.1", "::1"];
+const LOOPBACK_ORIGINS: [&str; 3] = ["http://localhost:*", "http://127.0.0.1:*", "http://[::1]:*"];
+
+/// Build the rmcp transport config: stateless, JSON responses, DNS-rebinding
+/// protection on.
+pub(crate) fn rmcp_config(
+    opts: &HttpOptions,
+    shutdown: &CancellationToken,
+) -> StreamableHttpServerConfig {
+    let hosts = LOOPBACK_HOSTS
+        .iter()
+        .map(|s| (*s).to_owned())
+        .chain(opts.allowed_hosts.iter().cloned());
+    let origins = LOOPBACK_ORIGINS
+        .iter()
+        .map(|s| (*s).to_owned())
+        .chain(opts.allowed_origins.iter().cloned());
+    StreamableHttpServerConfig::default()
+        .with_legacy_session_mode(false)
+        .with_json_response(true)
+        .with_sse_keep_alive(None)
+        .with_allowed_hosts(hosts)
+        .with_allowed_origins(origins)
+        .enforce_origin_validation()
+        .with_cancellation_token(shutdown.child_token())
+}
+
+/// The axum router serving `backend` at `opts.path`, with the bearer auth
+/// layer. Exposed for embedding into a larger router; [`serve_http`] is the
+/// usual entry point. Cancelling `shutdown` ends in-flight MCP responses
+/// immediately (rmcp semantics); `serve_http` cancels it only after draining.
+pub fn router<B: ToolBackend>(
+    backend: Arc<B>,
+    opts: &HttpOptions,
+    shutdown: &CancellationToken,
+) -> Router {
+    let factory_backend = backend.clone();
+    let service = StreamableHttpService::new(
+        move || Ok(ToolServer::new(factory_backend.clone())),
+        Arc::new(NeverSessionManager::default()),
+        rmcp_config(opts, shutdown),
+    );
+    Router::new()
+        .route_service(&opts.path, service)
+        .layer(middleware::from_fn_with_state(backend, auth_layer::<B>))
+}
+
+/// Serve `backend` over Streamable HTTP until `shutdown` is cancelled.
+pub async fn serve_http<B: ToolBackend>(
+    backend: Arc<B>,
+    opts: HttpOptions,
+    shutdown: CancellationToken,
+) -> Result<BoundServer, ServeError> {
+    if !opts.allow_non_loopback && !opts.bind.ip().is_loopback() {
+        return Err(ServeError::NonLoopback(opts.bind));
+    }
+    if !opts.path.starts_with('/') {
+        return Err(ServeError::BadPath(opts.path));
+    }
+    let listener = tokio::net::TcpListener::bind(opts.bind)
+        .await
+        .map_err(|source| ServeError::Bind {
+            addr: opts.bind,
+            source,
+        })?;
+    let local_addr = listener.local_addr().map_err(|source| ServeError::Bind {
+        addr: opts.bind,
+        source,
+    })?;
+    // rmcp's own token aborts in-flight responses when cancelled, so it is
+    // cancelled only after axum has drained (or the grace period expired).
+    let rmcp_ct = CancellationToken::new();
+    let app = router(backend, &opts, &rmcp_ct);
+    let url = format!("http://{local_addr}{}", opts.path);
+    let grace = opts.shutdown_grace;
+    let join = tokio::spawn(async move {
+        let deadline = {
+            let shutdown = shutdown.clone();
+            let rmcp_ct = rmcp_ct.clone();
+            tokio::spawn(async move {
+                shutdown.cancelled().await;
+                tokio::time::sleep(grace).await;
+                rmcp_ct.cancel();
+            })
+        };
+        let result = axum::serve(listener, app)
+            .with_graceful_shutdown(shutdown.cancelled_owned())
+            .await;
+        rmcp_ct.cancel();
+        deadline.abort();
+        result
+    });
+    Ok(BoundServer {
+        local_addr,
+        url,
+        join,
+    })
+}
+
+/// Extract the bearer token. `Ok(None)` = no Authorization header;
+/// `Err` = a header that is not `Bearer <token>`.
+fn bearer_token(req: &Request) -> Result<Option<String>, AuthError> {
+    let Some(value) = req.headers().get(header::AUTHORIZATION) else {
+        return Ok(None);
+    };
+    let value = value
+        .to_str()
+        .map_err(|_| AuthError::new("malformed Authorization header"))?;
+    let (scheme, token) = value
+        .trim()
+        .split_once(' ')
+        .ok_or_else(|| AuthError::new("Authorization header must be 'Bearer <token>'"))?;
+    if !scheme.eq_ignore_ascii_case("bearer") || token.trim().is_empty() {
+        return Err(AuthError::new(
+            "Authorization header must be 'Bearer <token>'",
+        ));
+    }
+    Ok(Some(token.trim().to_owned()))
+}
+
+async fn auth_layer<B: ToolBackend>(
+    State(backend): State<Arc<B>>,
+    mut req: Request,
+    next: Next,
+) -> Response {
+    let who = match bearer_token(&req) {
+        Ok(tok) => backend.authenticate(tok.as_deref()).await,
+        Err(e) => Err(e),
+    };
+    match who {
+        Ok(who) => {
+            req.extensions_mut().insert(Authenticated(who));
+            next.run(req).await
+        }
+        Err(e) => unauthorized(&e),
+    }
+}
+
+fn unauthorized(e: &AuthError) -> Response {
+    let body = json!({ "code": codes::UNAUTHORIZED, "message": e.message }).to_string();
+    let mut resp = (StatusCode::UNAUTHORIZED, body).into_response();
+    let headers = resp.headers_mut();
+    headers.insert(
+        header::WWW_AUTHENTICATE,
+        HeaderValue::from_static("Bearer realm=\"accord\""),
+    );
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    resp
+}
