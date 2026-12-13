@@ -144,7 +144,10 @@ type Source struct {
 	Note  string `json:"note,omitempty"`
 }
 
-const BriefCurrent = "current"
+const (
+	BriefCurrent     = "current"
+	BriefInvalidated = "invalidated" // an assumption-routed finding sent the objective back to research
+)
 
 type Brief struct {
 	Summary string   `json:"summary"`
