@@ -14,10 +14,17 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use sha2::{Digest, Sha256};
 
 use crate::enums::{
-    Acceptance, Difficulty, Handoff, OnAttemptsExhausted, OnNoAccord, PhaseKindRef, Produces,
-    Questions,
+    Acceptance, Difficulty, Handoff, OnAttemptsExhausted, PhaseKindRef, Produces, Questions,
 };
 use crate::error::{PlanError, Result};
+use crate::fields::FieldSpec;
+use crate::human::HumanSpec;
+use crate::manager::ManagerSpec;
+use crate::talk::{NoAccordChain, TalkToSpec};
+
+/// Interface requests per phase and objective when neither the phase nor
+/// the plan's `defaults` say.
+pub const DEFAULT_MAX_INTERFACE_REQUESTS: u32 = 3;
 
 /// The plan file format version this crate understands.
 pub const PLAN_VERSION: u32 = 1;
@@ -55,6 +62,9 @@ pub struct PlanSpec {
     /// Phases, in order (built-in kinds in kind order).
     #[serde(default, deserialize_with = "null_default")]
     pub phases: Vec<PhaseSpec>,
+    /// The objective's manager; `None` = the thin default manager.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manager: Option<ManagerSpec>,
 }
 
 /// Plan-wide phase defaults.
@@ -65,6 +75,10 @@ pub struct PlanDefaults {
     pub questions: Questions,
     /// What happens when a job's attempts run out (default `ask_human`).
     pub on_attempts_exhausted: OnAttemptsExhausted,
+    /// Interface requests per phase and objective (default
+    /// [`DEFAULT_MAX_INTERFACE_REQUESTS`]; 0 turns the tool off).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_interface_requests: Option<u32>,
 }
 
 /// A custom phase kind (`kinds.<name>`).
@@ -139,9 +153,23 @@ pub struct PhaseSpec {
     /// The selector or the user may skip it.
     #[serde(default, skip_serializing_if = "is_false")]
     pub optional: bool,
-    /// What is placed in the author's prompt; `None` = the kind's default.
+    /// What the author receives (the older name of `inputs`, still read;
+    /// giving both is an error). `None` = the kind's default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub handoff: Option<Vec<Handoff>>,
+    /// What the author receives: built-in items, earlier phase ids and
+    /// `<phase id>.<field>`. `None` = the kind's default set plus everything
+    /// earlier custom phases published plus the declared outputs of earlier
+    /// built-in phases.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inputs: Option<Vec<Handoff>>,
+    /// Typed fields the author must submit besides what the kind produces.
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        deserialize_with = "null_default"
+    )]
+    pub outputs: BTreeMap<String, FieldSpec>,
     /// Phase-level provider tools for the author.
     #[serde(
         default,
@@ -162,6 +190,14 @@ pub struct PhaseSpec {
     /// Human involvement.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub human: Option<HumanSpec>,
+    /// Which other phases (and whether the user) its agents may consult.
+    /// Empty = the user if `questions` allows it, nobody else.
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "null_default"
+    )]
+    pub talk_to: Vec<TalkToSpec>,
     /// Overrides `defaults.questions`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub questions: Option<Questions>,
@@ -175,7 +211,11 @@ pub struct PhaseSpec {
     /// Verify only: what happens when corrections run out (default
     /// `ask_human`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub on_no_accord: Option<OnNoAccord>,
+    pub on_no_accord: Option<NoAccordChain>,
+    /// Interface requests per objective; overrides
+    /// `defaults.max_interface_requests` (0 turns the tool off).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_interface_requests: Option<u32>,
 }
 
 /// A phase's check.
@@ -192,10 +232,10 @@ pub struct CheckSpec {
     /// default for the kind.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_rounds: Option<u32>,
-    /// What happens when round `max_rounds` is rejected (default
-    /// `ask_human`).
+    /// What happens when round `max_rounds` is rejected: a step or an
+    /// ordered list of steps (default `ask_human`).
     #[serde(default)]
-    pub on_no_accord: OnNoAccord,
+    pub on_no_accord: NoAccordChain,
     /// Check-level provider tools for the checker.
     #[serde(
         default,
@@ -210,17 +250,13 @@ pub struct CheckSpec {
         deserialize_with = "null_default"
     )]
     pub tools_deny: Vec<String>,
-    /// What is placed in the checker's prompt; `None` = the kind's default.
+    /// What the checker receives (older name of `inputs`); `None` = the
+    /// kind's default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub handoff: Option<Vec<Handoff>>,
-}
-
-/// Human involvement in a phase.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(deny_unknown_fields, default)]
-pub struct HumanSpec {
-    /// The user must approve the accepted result before the next phase.
-    pub approve: bool,
+    /// What the checker receives; `None` = the kind's default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inputs: Option<Vec<Handoff>>,
 }
 
 /// A profile choice that does not depend on difficulty.
@@ -444,6 +480,39 @@ impl PlanSpec {
     /// and undefined names).
     pub fn kind_of(&self, phase: &PhaseSpec) -> Option<&KindSpec> {
         phase.kind.custom().and_then(|n| self.kinds.get(n))
+    }
+
+    /// The position of the phase with `id`.
+    pub fn index_of(&self, id: &str) -> Option<usize> {
+        self.phases.iter().position(|p| p.id == id)
+    }
+
+    /// The manager block in effect (the thin default when absent).
+    pub fn manager_or_default(&self) -> ManagerSpec {
+        self.manager.clone().unwrap_or_default()
+    }
+
+    /// The interface-request bound of `phase`: its own, else the plan
+    /// default, else [`DEFAULT_MAX_INTERFACE_REQUESTS`].
+    pub fn max_interface_requests(&self, phase: &PhaseSpec) -> u32 {
+        phase
+            .max_interface_requests
+            .or(self.defaults.max_interface_requests)
+            .unwrap_or(DEFAULT_MAX_INTERFACE_REQUESTS)
+    }
+}
+
+impl PhaseSpec {
+    /// What the author receives as written: `inputs`, else `handoff`.
+    pub fn input_list(&self) -> Option<&[Handoff]> {
+        self.inputs.as_deref().or(self.handoff.as_deref())
+    }
+}
+
+impl CheckSpec {
+    /// What the checker receives as written: `inputs`, else `handoff`.
+    pub fn input_list(&self) -> Option<&[Handoff]> {
+        self.inputs.as_deref().or(self.handoff.as_deref())
     }
 }
 

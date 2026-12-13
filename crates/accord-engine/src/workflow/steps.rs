@@ -12,7 +12,7 @@ use accord_core::record::{
     Verdict,
 };
 use accord_core::{IntegrationOutcome, IntegrationRequest, Persona, Record, Result};
-use accord_plan::{OnNoAccord, PhaseKind, ResolvedPhase};
+use accord_plan::{NoAccordChain, OnNoAccord, PhaseKind, ResolvedPhase};
 
 use super::{OPT_CONTINUE, OPT_STOP, answer_text};
 use crate::wtx::{COORDINATOR, Wtx};
@@ -480,11 +480,14 @@ impl Wtx<'_, '_> {
         what: NoAccord,
     ) -> Result<Step> {
         let on = match what {
-            NoAccord::Correction { .. } => phase.on_no_accord.unwrap_or(OnNoAccord::AskHuman),
+            NoAccord::Correction { .. } => phase
+                .on_no_accord
+                .as_ref()
+                .map_or(OnNoAccord::AskHuman, NoAccordChain::terminal),
             _ => phase
                 .check
                 .as_ref()
-                .map_or(OnNoAccord::AskHuman, |c| c.on_no_accord),
+                .map_or(OnNoAccord::AskHuman, |c| c.on_no_accord.terminal()),
         };
         match on {
             OnNoAccord::AskHuman => {

@@ -1,0 +1,54 @@
+{
+  "plan": "levels",
+  "hash": "f0b24e34a9057b6a548d81c11c9dcf8c09e5571c084aacb462f4fa0e1d29d198",
+  "difficulty": "large",
+  "source": "user",
+  "acceptance": "none",
+  "phases": [
+    {
+      "id": "impl",
+      "kind": "implement",
+      "optional": false,
+      "author": {
+        "name": "a",
+        "profile": {
+          "fixed": "claude-max"
+        },
+        "tools": [
+          "A",
+          "B",
+          "C"
+        ],
+        "tools_deny": [
+          "X",
+          "Y"
+        ],
+        "skills": [
+          "house-style"
+        ],
+        "network": true
+      },
+      "check": {
+        "agent": {
+          "name": "b",
+          "instructions": "be strict",
+          "profile": "ask",
+          "tools": [
+            "R"
+          ],
+          "network": false
+        },
+        "independent_provider": false,
+        "max_rounds": 2,
+        "on_no_accord": "accept"
+      },
+      "human_approve": true,
+      "handoff": [
+        "task",
+        "diff"
+      ],
+      "questions": "forbidden",
+      "on_attempts_exhausted": "ask_human"
+    }
+  ]
+}

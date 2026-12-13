@@ -10,11 +10,13 @@ publish.workspace = true
 accord-core = { path = "../accord-core" }
 serde.workspace = true
 serde_json.workspace = true
-serde-saphyr.workspace = true
+serde-saphyr = { workspace = true, features = ["serialize"] }
 serde_path_to_error = "0.1"
 thiserror.workspace = true
 sha2.workspace = true
 hex.workspace = true
+regex = { version = "1", default-features = false, features = ["std", "unicode"] }
+url = "2"
 
 [dev-dependencies]
 tempfile.workspace = true

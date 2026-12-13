@@ -124,6 +124,7 @@ dependencies = [
  "accord-core",
  "hex",
  "jsonschema",
+ "regex",
  "serde",
  "serde-saphyr",
  "serde_json",
@@ -131,6 +132,7 @@ dependencies = [
  "sha2 0.10.9",
  "tempfile",
  "thiserror",
+ "url",
 ]
 
 [[package]]

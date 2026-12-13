@@ -5,6 +5,12 @@
 # the limits in config.json apply (defaults: design 4, breakdown 3,
 # implement 4, verify corrections 3), as they did before plans. Profiles name entries of `profiles` in
 # config.json (the defaults are `claude` and `codex`).
+#
+# When the implementer and its reviewer, or the implementer and the tester,
+# cannot agree, the architect (the design phase's author) rules first; only
+# if the next round still ends without accord is the user asked. The
+# implementer may also consult the architect while it works. No `manager:`
+# block: the objective gets the thin default manager.
 version: 1
 name: full
 description: Research, dual design approval, cross-provider review, integration and system testing.
@@ -50,6 +56,8 @@ phases:
   - id: design
     kind: design
     agent: architect
+    talk_to:
+      - {phase: research, when: anytime, max: 2}   # passed over when research is skipped
     check:
       agent: challenger
       independent_provider: true
@@ -63,14 +71,16 @@ phases:
   - id: implement
     kind: implement
     agent: implementer
+    talk_to:
+      - {phase: design, when: anytime, max: 3}
     check:
       agent: reviewer
       independent_provider: true
-      on_no_accord: ask_human
+      on_no_accord: [{consult: design}, ask_human]
   - id: integrate
     kind: integrate
     agent: integrator
   - id: verify
     kind: verify
     agent: tester
-    on_no_accord: ask_human
+    on_no_accord: [{consult: design}, ask_human]   # implementer and tester cannot agree

@@ -351,23 +351,31 @@ plan_enum! {
     }
 }
 
-/// An entry of a `handoff` list: a built-in item, or the id of an earlier
-/// phase of a custom `document` kind (its accepted document). On the wire
-/// it is the item's name or the phase id; built-in item names win.
+/// An entry of an `inputs` (or `handoff`) list: a built-in item, the id of
+/// an earlier phase (everything it published), or `<phase id>.<field>`
+/// (one published field). On the wire it is the item's name, the phase id
+/// or `phase.field`; built-in item names win over phase ids.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Handoff {
     /// A built-in item.
     Item(HandoffItem),
-    /// The accepted document of the custom phase with this id.
+    /// Everything the phase with this id published.
     Phase(String),
+    /// One field a phase published: `(phase id, field name)`.
+    Field(String, String),
 }
+
+/// What a phase receives: an entry of `inputs` (the same type as the
+/// `handoff` entries it replaces).
+pub type InputRef = Handoff;
 
 impl Handoff {
     /// The wire string.
-    pub fn as_str(&self) -> &str {
+    pub fn as_str(&self) -> std::borrow::Cow<'_, str> {
         match self {
-            Handoff::Item(i) => i.as_str(),
-            Handoff::Phase(p) => p,
+            Handoff::Item(i) => i.as_str().into(),
+            Handoff::Phase(p) => p.as_str().into(),
+            Handoff::Field(p, f) => format!("{p}.{f}").into(),
         }
     }
 
@@ -375,15 +383,31 @@ impl Handoff {
     pub fn item(&self) -> Option<HandoffItem> {
         match self {
             Handoff::Item(i) => Some(*i),
-            Handoff::Phase(_) => None,
+            _ => None,
         }
     }
 
-    /// The phase id, if this names a phase.
+    /// The phase id, if this names a whole phase.
     pub fn phase(&self) -> Option<&str> {
         match self {
-            Handoff::Item(_) => None,
             Handoff::Phase(p) => Some(p),
+            _ => None,
+        }
+    }
+
+    /// `(phase id, field)`, if this names one field.
+    pub fn field(&self) -> Option<(&str, &str)> {
+        match self {
+            Handoff::Field(p, f) => Some((p, f)),
+            _ => None,
+        }
+    }
+
+    /// The phase this entry draws on (whole phase or one of its fields).
+    pub fn source_phase(&self) -> Option<&str> {
+        match self {
+            Handoff::Item(_) => None,
+            Handoff::Phase(p) | Handoff::Field(p, _) => Some(p),
         }
     }
 }
@@ -396,6 +420,9 @@ impl From<HandoffItem> for Handoff {
 
 impl From<&str> for Handoff {
     fn from(s: &str) -> Self {
+        if let Some((p, f)) = s.split_once('.') {
+            return Handoff::Field(p.to_owned(), f.to_owned());
+        }
         s.parse::<HandoffItem>()
             .map_or_else(|_| Handoff::Phase(s.to_owned()), Handoff::Item)
     }
@@ -409,13 +436,13 @@ impl PartialEq<HandoffItem> for Handoff {
 
 impl ::std::fmt::Display for Handoff {
     fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
-        f.write_str(self.as_str())
+        f.write_str(&self.as_str())
     }
 }
 
 impl ::serde::Serialize for Handoff {
     fn serialize<S: ::serde::Serializer>(&self, s: S) -> ::std::result::Result<S::Ok, S::Error> {
-        s.serialize_str(self.as_str())
+        s.serialize_str(&self.as_str())
     }
 }
 
@@ -536,6 +563,10 @@ mod tests {
         assert_eq!(h, HandoffItem::Brief);
         let h: Handoff = serde_json::from_str("\"threats\"").unwrap();
         assert_eq!(h.phase(), Some("threats"));
+        let h: Handoff = serde_json::from_str("\"threats.risk_level\"").unwrap();
+        assert_eq!(h.field(), Some(("threats", "risk_level")));
+        assert_eq!(h.source_phase(), Some("threats"));
+        assert_eq!(serde_json::to_string(&h).unwrap(), "\"threats.risk_level\"");
     }
 
     #[test]

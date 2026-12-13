@@ -6,20 +6,27 @@
 //! defaults owned by the scheduler (round limits a plan leaves out, the
 //! handoff set of a kind, the tools of a role); those are `None` here.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
 use crate::enums::{
-    Acceptance, Difficulty, Handoff, OnAttemptsExhausted, OnNoAccord, PhaseKind, PhaseKindRef,
-    Produces, Questions, SelectionSource, SelectorMode,
+    Acceptance, Difficulty, Handoff, OnAttemptsExhausted, PhaseKind, PhaseKindRef, Produces,
+    Questions, SelectionSource, SelectorMode,
 };
 use crate::error::{PlanError, Problem, Result};
+use crate::fields::{
+    BuiltinOutputs, FieldSpec, OutputScope, builtin_outputs, custom_builtin_outputs, declared_scope,
+};
+use crate::human::{Approve, ResolvedHuman};
 use crate::library::PlanLibrary;
+use crate::manager::{DEFAULT_MANAGER_AGENT, ResolvedManager, default_manager_agent};
 use crate::projects::ProjectsSpec;
 use crate::selector::SelectorSpec;
+use crate::spec::DEFAULT_MAX_INTERFACE_REQUESTS;
 use crate::spec::{AgentSpec, KindSpec, PlanSpec, ProfilePick};
+use crate::talk::{NoAccordChain, ResolvedTalkTo, TalkTarget, TalkWhen};
 use crate::validate::check_composition;
 
 /// What to resolve. `None` fields come from the selector (its rules and
@@ -115,11 +122,41 @@ pub struct ResolvedCheck {
     /// Rejections allowed; `None` = the scheduler's default for the kind.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_rounds: Option<u32>,
-    /// What happens when the last round is rejected.
-    pub on_no_accord: OnNoAccord,
-    /// The checker's handoff; `None` = the kind's default.
+    /// What happens when the last round is rejected: the chain as written
+    /// with the implicit final `ask_human` (plans stored before chains read
+    /// their single value as a one-step chain). Steps naming skipped phases
+    /// are kept here; [`ResolvedPlan::effective_no_accord`] passes over them.
+    pub on_no_accord: NoAccordChain,
+    /// What the checker receives (`inputs`, or `handoff`, normalised); `None`
+    /// = the kind's default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub handoff: Option<Vec<Handoff>>,
+}
+
+/// Who fills a published field in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FieldSource {
+    /// The author agent submits it (a declared `outputs` field).
+    Agent,
+    /// The service fills it in (a built-in field of the kind).
+    Service,
+}
+
+/// The typed fields a resolved phase publishes.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ResolvedOutputs {
+    /// What one set of declared values belongs to (per task for implement
+    /// and `changes` kinds, else per phase).
+    #[serde(default)]
+    pub scope: OutputScope,
+    /// The declared fields: what the author must submit as `data`
+    /// (validate with [`crate::validate_outputs`]).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub declared: BTreeMap<String, FieldSpec>,
+    /// The fields the service fills in itself.
+    #[serde(default)]
+    pub builtin: BuiltinOutputs,
 }
 
 /// The definition of a custom phase kind, carried by every phase of that
@@ -176,14 +213,36 @@ pub struct ResolvedPhase {
     /// The check; `None` = the author's result is accepted as submitted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub check: Option<ResolvedCheck>,
-    /// The user approves the accepted result before the next phase.
+    /// `human.approve: always` (or `true`): the user approves the accepted
+    /// result before the next phase. Kept beside [`ResolvedPhase::human`]
+    /// so plans stored before `human.when` read as before; use
+    /// [`crate::human_required`] to decide.
     #[serde(default)]
     pub human_approve: bool,
-    /// The author's handoff; `None` = the kind's default.
+    /// The full human rule (`approve: never | always | when` and the
+    /// conditions).
+    #[serde(default)]
+    pub human: ResolvedHuman,
+    /// What the author receives (`inputs`, or `handoff`, normalised: entries
+    /// naming skipped phases dropped, a field dropped when its whole phase
+    /// is listed, repeats dropped); `None` = the kind's default set plus
+    /// everything earlier custom phases published plus the declared outputs
+    /// of earlier built-in phases.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub handoff: Option<Vec<Handoff>>,
-    /// Whether agents may ask the user.
+    /// The typed fields the phase publishes.
+    #[serde(default)]
+    pub outputs: ResolvedOutputs,
+    /// Whether agents may ask the user *while they work* (derived from
+    /// `talk_to` when it has a human entry, else the plan's `questions`).
     pub questions: Questions,
+    /// The plan's `talk_to` entries for present phases (a human entry only
+    /// when written; see [`ResolvedPhase::human_access`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub talk_to: Vec<ResolvedTalkTo>,
+    /// Interface requests per objective (0 = the tool is off).
+    #[serde(default = "default_interface_requests")]
+    pub max_interface_requests: u32,
     /// What happens when a job's attempts run out.
     pub on_attempts_exhausted: OnAttemptsExhausted,
     /// Correction loops (phases with a correction loop only; `None` = the
@@ -191,12 +250,73 @@ pub struct ResolvedPhase {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_correction_rounds: Option<u32>,
     /// What happens when corrections run out (phases with a correction
-    /// loop only; there it defaults to `ask_human`).
+    /// loop only; there it defaults to `ask_human`), normalised like
+    /// [`ResolvedCheck::on_no_accord`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub on_no_accord: Option<OnNoAccord>,
+    pub on_no_accord: Option<NoAccordChain>,
+}
+
+fn default_interface_requests() -> u32 {
+    DEFAULT_MAX_INTERFACE_REQUESTS
 }
 
 impl ResolvedPhase {
+    /// The fields the service fills in: as stored, or (plans stored before
+    /// typed outputs) the kind's.
+    pub fn builtin_outputs(&self) -> BuiltinOutputs {
+        if !self.outputs.builtin.fields.is_empty() {
+            return self.outputs.builtin.clone();
+        }
+        match (self.kind.builtin(), &self.custom) {
+            (Some(k), _) => builtin_outputs(k),
+            (None, Some(c)) => custom_builtin_outputs(c.produces),
+            (None, None) => BuiltinOutputs::default(),
+        }
+    }
+
+    /// A field this phase publishes, with who fills it in.
+    pub fn published_field(&self, name: &str) -> Option<(FieldSpec, FieldSource)> {
+        if let Some(f) = self.outputs.declared.get(name) {
+            return Some((f.clone(), FieldSource::Agent));
+        }
+        self.builtin_outputs()
+            .fields
+            .remove(name)
+            .map(|f| (f, FieldSource::Service))
+    }
+
+    /// How the phase's agents may reach the user: the `talk_to` human
+    /// entry when there is one, else `anytime` without bound when
+    /// `questions` allows it, else not at all.
+    pub fn human_access(&self) -> Option<ResolvedTalkTo> {
+        self.talk_to
+            .iter()
+            .find(|t| t.target == TalkTarget::Human)
+            .cloned()
+            .or_else(|| {
+                (self.questions == Questions::Allowed).then_some(ResolvedTalkTo {
+                    target: TalkTarget::Human,
+                    when: TalkWhen::Anytime,
+                    max: None,
+                })
+            })
+    }
+
+    /// The `talk_to` entry for phase `id`, if the phase may consult it.
+    pub fn talk_to_phase(&self, id: &str) -> Option<&ResolvedTalkTo> {
+        self.talk_to
+            .iter()
+            .find(|t| matches!(&t.target, TalkTarget::Phase(p) if p == id))
+    }
+
+    /// The phases its agents may consult while they work (`when: anytime`),
+    /// i.e. the targets `accord_consult` is offered for.
+    pub fn consult_targets(&self) -> impl Iterator<Item = &ResolvedTalkTo> {
+        self.talk_to
+            .iter()
+            .filter(|t| t.when == TalkWhen::Anytime && matches!(t.target, TalkTarget::Phase(_)))
+    }
+
     /// Whether this phase is of a custom kind producing `what`.
     pub fn produces(&self, what: Produces) -> bool {
         self.custom.as_ref().is_some_and(|k| k.produces == what)
@@ -241,9 +361,36 @@ pub struct ResolvedPlan {
     pub skipped: Vec<String>,
     /// The phases that run, in order.
     pub phases: Vec<ResolvedPhase>,
+    /// The objective's manager (plans stored before managers get the thin
+    /// default).
+    #[serde(default)]
+    pub manager: ResolvedManager,
+    /// Interface amendments agreed for this objective, in order (see
+    /// [`crate::propose_interface`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub amendments: Vec<crate::amend::InterfaceChange>,
 }
 
 impl ResolvedPlan {
+    /// The `on_no_accord` chain phase `id` actually runs — of its check, or
+    /// with `correction` of its correction loop — passing over consult
+    /// steps that name phases absent from this plan and `{consult:
+    /// manager}` when the manager cannot rule (disabled or without
+    /// `rule_disputes`); always ends in a terminal step. `None` when the
+    /// phase or that setting does not exist.
+    pub fn effective_no_accord(&self, id: &str, correction: bool) -> Option<NoAccordChain> {
+        let phase = self.phase_by_id(id)?;
+        let chain = if correction {
+            phase.on_no_accord.as_ref()?
+        } else {
+            &phase.check.as_ref()?.on_no_accord
+        };
+        Some(chain.effective(
+            |p| p != id && self.phase_by_id(p).is_some(),
+            self.manager.can("rule_disputes"),
+        ))
+    }
+
     /// The phase of built-in `kind`, if present.
     pub fn phase(&self, kind: PhaseKind) -> Option<&ResolvedPhase> {
         self.phases.iter().find(|p| p.kind == kind)
@@ -490,6 +637,7 @@ pub fn resolve(
         let mut author =
             resolve_agent(&p.agent, agent, difficulty, levels, &p.tools, &p.tools_deny);
         author.network |= kind_network;
+        let present = |id: &str| !all_skips.iter().any(|s| s == id);
         let check = match &p.check {
             None => None,
             Some(c) => {
@@ -501,12 +649,45 @@ pub fn resolve(
                     agent: checker,
                     independent_provider: c.independent_provider,
                     max_rounds: c.max_rounds,
-                    on_no_accord: c.on_no_accord,
-                    handoff: c.handoff.clone(),
+                    on_no_accord: c.on_no_accord.normalized(),
+                    handoff: c.input_list().map(|l| normalize_inputs(l, &present)),
                 })
             }
         };
         let loop_ = p.kind.has_correction_loop();
+        let human = p
+            .human
+            .as_ref()
+            .map_or_else(ResolvedHuman::default, |h| ResolvedHuman {
+                approve: h.approve.0,
+                when: h.when.clone(),
+            });
+        let talk_to: Vec<ResolvedTalkTo> = p
+            .talk_to
+            .iter()
+            .filter_map(|t| {
+                let target = t.target()?;
+                match &target {
+                    TalkTarget::Phase(id) if !present(id) => None,
+                    _ => Some(ResolvedTalkTo {
+                        target,
+                        when: t.when,
+                        max: t.max,
+                    }),
+                }
+            })
+            .collect();
+        let questions = match talk_to.iter().find(|t| t.target == TalkTarget::Human) {
+            Some(t) if t.when == TalkWhen::Anytime => Questions::Allowed,
+            Some(_) => Questions::Forbidden,
+            None => p.questions.unwrap_or(spec.defaults.questions),
+        };
+        let produces = custom.as_ref().map(|k| k.produces);
+        let outputs = ResolvedOutputs {
+            scope: declared_scope(p.kind.builtin(), produces),
+            declared: p.outputs.clone(),
+            builtin: spec.builtin_outputs_of(p),
+        };
         phases.push(ResolvedPhase {
             id: p.id.clone(),
             kind: p.kind.clone(),
@@ -514,15 +695,19 @@ pub fn resolve(
             optional: p.optional,
             author,
             check,
-            human_approve: p.human.is_some_and(|h| h.approve),
-            handoff: p.handoff.clone(),
-            questions: p.questions.unwrap_or(spec.defaults.questions),
+            human_approve: human.approve == Approve::Always,
+            human,
+            handoff: p.input_list().map(|l| normalize_inputs(l, &present)),
+            outputs,
+            questions,
+            talk_to,
+            max_interface_requests: spec.max_interface_requests(p),
             on_attempts_exhausted: p
                 .on_attempts_exhausted
                 .unwrap_or(spec.defaults.on_attempts_exhausted),
             max_correction_rounds: if loop_ { p.max_correction_rounds } else { None },
             on_no_accord: if loop_ {
-                Some(p.on_no_accord.unwrap_or_default())
+                Some(p.on_no_accord.clone().unwrap_or_default().normalized())
             } else {
                 None
             },
@@ -537,6 +722,67 @@ pub fn resolve(
         acceptance: spec.acceptance,
         skipped,
         phases,
+        manager: resolve_manager(spec, difficulty, levels)?,
+        amendments: Vec::new(),
+    })
+}
+
+/// Normalises an `inputs` list: entries naming phases that are not
+/// `present` are dropped, `<phase>.<field>` is dropped when the whole phase
+/// is listed, repeats are dropped; order is kept.
+pub fn normalize_inputs(list: &[Handoff], present: &dyn Fn(&str) -> bool) -> Vec<Handoff> {
+    let whole: BTreeSet<&str> = list.iter().filter_map(Handoff::phase).collect();
+    let mut seen = BTreeSet::new();
+    list.iter()
+        .filter(|h| h.source_phase().is_none_or(present))
+        .filter(|h| h.field().is_none_or(|(p, _)| !whole.contains(p)))
+        .filter(|h| seen.insert((*h).clone()))
+        .cloned()
+        .collect()
+}
+
+/// The manager of a (validated) plan at `difficulty`.
+fn resolve_manager(
+    spec: &PlanSpec,
+    difficulty: Difficulty,
+    levels: bool,
+) -> Result<ResolvedManager> {
+    let m = spec.manager_or_default();
+    if !m.enabled {
+        return Ok(ResolvedManager::disabled());
+    }
+    let (agent, default_agent) = match &m.agent {
+        Some(name) => (
+            resolve_agent(
+                name,
+                defined_agent(spec, name)?,
+                difficulty,
+                levels,
+                &[],
+                &[],
+            ),
+            false,
+        ),
+        None => (
+            resolve_agent(
+                DEFAULT_MANAGER_AGENT,
+                &default_manager_agent(),
+                difficulty,
+                levels,
+                &[],
+                &[],
+            ),
+            true,
+        ),
+    };
+    Ok(ResolvedManager {
+        enabled: true,
+        agent: Some(agent),
+        default_agent,
+        can: m.can.clone(),
+        max_turns: m
+            .max_turns
+            .unwrap_or(crate::manager::DEFAULT_MANAGER_MAX_TURNS),
     })
 }
 

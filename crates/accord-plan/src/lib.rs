@@ -25,41 +25,68 @@
 #[macro_use]
 mod enums;
 
+mod amend;
 pub mod builtin;
 mod error;
+pub mod fields;
 pub mod files;
+mod human;
 mod library;
+mod manager;
 mod projects;
 mod resolve;
 mod selector;
 mod spec;
+mod talk;
 mod validate;
+mod validate_flow;
 mod yaml;
+mod yaml_edit;
 
+pub use amend::{
+    AmendOutcome, Amendment, FileAmendment, InterfaceChange, InterfaceRequest, propose_interface,
+};
 pub use enums::{
-    Acceptance, Confirm, Difficulty, Handoff, HandoffItem, OnAttemptsExhausted, OnNoAccord,
-    PhaseKind, PhaseKindRef, Produces, Questions, SelectionSource, SelectorMode,
+    Acceptance, Confirm, Difficulty, Handoff, HandoffItem, InputRef, OnAttemptsExhausted,
+    OnNoAccord, PhaseKind, PhaseKindRef, Produces, Questions, SelectionSource, SelectorMode,
 };
 pub use error::{PlanError, Problem, Result};
+pub use fields::{
+    BuiltinOutputs, DeferredCheck, FieldSpec, FieldType, OutputScope, builtin_outputs,
+    custom_builtin_outputs, deferred_checks, deferred_output_checks, validate_outputs,
+    validate_value,
+};
+pub use human::{
+    Approve, ApproveSetting, HumanCondition, HumanFacts, HumanSpec, ResolvedHuman, human_required,
+};
 pub use library::{
     InitAction, InitFile, PlanEntry, PlanLibrary, PlanOrigin, Validated, validate_plan_yaml,
     write_builtins,
 };
+pub use manager::{
+    Ability, DEFAULT_MANAGER_AGENT, DEFAULT_MANAGER_MAX_TURNS, DEFAULT_MANAGER_PROFILE,
+    ManagerSpec, ResolvedManager, default_manager_agent,
+};
 pub use projects::{PROJECTS_VERSION, ProjectSpec, ProjectsSpec, normalize_repo_path};
 pub use resolve::{
-    ExplicitSelection, PlanDecision, PreviewEntry, ResolvedAgent, ResolvedCheck, ResolvedKind,
-    ResolvedPhase, ResolvedPlan, ResolvedProfile, Selection, SelectorReport, UserInput, decide,
-    preview, resolve,
+    ExplicitSelection, FieldSource, PlanDecision, PreviewEntry, ResolvedAgent, ResolvedCheck,
+    ResolvedKind, ResolvedOutputs, ResolvedPhase, ResolvedPlan, ResolvedProfile, Selection,
+    SelectorReport, UserInput, decide, normalize_inputs, preview, resolve,
 };
 pub use selector::{
     DEFAULT_PLAN, DEFAULT_SELECTOR_PROFILE, SELECTOR_VERSION, SelectorAgent, SelectorAgentOverride,
     SelectorOverride, SelectorRule, SelectorSpec,
 };
 pub use spec::{
-    AgentSpec, CheckSpec, HumanSpec, KindSpec, PLAN_VERSION, PROFILE_ASK, PhaseSpec, PlanDefaults,
-    PlanSpec, ProfileByDifficulty, ProfileChoice, ProfilePick,
+    AgentSpec, CheckSpec, DEFAULT_MAX_INTERFACE_REQUESTS, KindSpec, PLAN_VERSION, PROFILE_ASK,
+    PhaseSpec, PlanDefaults, PlanSpec, ProfileByDifficulty, ProfileChoice, ProfilePick,
+};
+pub use talk::{
+    ConsultTarget, MANAGER, MAX_CONSULT_DEPTH, NoAccordChain, NoAccordStep, ResolvedTalkTo,
+    TalkTarget, TalkToSpec, TalkWhen,
 };
 pub use validate::{ConfigContext, FnContext, ValidationContext};
+pub use yaml_edit::unified_diff;
 
 /// The plan-authoring guide (fields, semantics, built-ins), Markdown.
 pub const GUIDE: &str = include_str!("../GUIDE.md");

@@ -25,7 +25,7 @@ name: max
 description: d
 use_when: u
 acceptance: evidence
-defaults: {questions: forbidden, on_attempts_exhausted: fail}
+defaults: {questions: forbidden, on_attempts_exhausted: fail, max_interface_requests: 2}
 kinds:
   threat-model:
     description: d
@@ -44,6 +44,7 @@ agents:
     skills: [house-style]
     network: true
   b: {profile: [codex, claude]}
+  boss: {profile: claude}
 phases:
   - id: research
     kind: research
@@ -58,18 +59,47 @@ phases:
   - id: implement
     kind: implement
     agent: a
+    inputs: [objective, research, research.brief]
+    outputs:
+      migration_needed: {type: bool, description: d}
+      pr: {type: pr, required: false}
+      level: {type: int, min: 0, max: 5}
+      ratio: {type: float, min: 0.5}
+      title: {type: str, max_len: 80, pattern: '[A-Z].*'}
+      notes: {type: text, max_len: 1000, required: false}
+      risk: {type: enum, values: [low, high]}
+      link: {type: url}
+      entry: {type: file-path, exists: true}
+      repo: {type: repo-name}
+      br: {type: branch-name}
+      wt: {type: worktree-name}
+      sha: {type: commit}
+      changed: {type: list, of: file-path, min_items: 1, max_items: 50}
+      tags: {type: list, of: {type: enum, values: [a, b]}}
+      meta: {type: object, fields: {k: {type: str}, n: {type: int, required: false}}}
+    talk_to:
+      - {phase: research, when: anytime, max: 2}
+      - {human: true, when: no_accord}
+    max_interface_requests: 0
+    human:
+      approve: when
+      when:
+        - difficulty: [large]
+        - output: {risk: [high], migration_needed: true}
+        - rounds_over: 2
+        - consulted: true
     check:
       agent: b
       independent_provider: true
       max_rounds: 2
-      on_no_accord: accept
+      on_no_accord: [{consult: research}, {consult: manager}, accept]
       tools: [t]
       tools_deny: [u]
       handoff: [diff]
   - id: docs
     kind: docs
     agent: a
-    check: {agent: b}
+    check: {agent: b, inputs: [objective, implement.migration_needed]}
   - id: threats
     kind: threat-model
     agent: a
@@ -78,7 +108,12 @@ phases:
     kind: verify
     agent: b
     max_correction_rounds: 1
-    on_no_accord: fail
+    on_no_accord: [{consult: implement}, fail]
+manager:
+  enabled: true
+  agent: boss
+  can: [add_context, answer_from_record, digest, guide, rule_disputes, approve_interfaces, {approve_phases: [research]}]
+  max_turns: 50
 ";
 
 #[test]
@@ -92,6 +127,20 @@ fn plan_schema_accepts_builtins_and_every_field() {
     }
     let spec = PlanSpec::from_yaml(MAXIMAL).unwrap();
     assert_eq!(spec.validate(&crate::validate::tests::ctx()), vec![]);
+    // The parser rejects the same documents the schema rejects (or the
+    // validator does).
+    for bad in [
+        "{type: repo-name}|{type: repo}",
+        "{consult: manager}, accept]|maybe]",
+        "approve: when|approve: sometimes",
+        "guide, rule_disputes|guide, accept_objective",
+    ] {
+        let (a, b) = bad.split_once('|').unwrap();
+        assert!(
+            PlanSpec::from_yaml(&MAXIMAL.replace(a, b)).is_err(),
+            "{bad}"
+        );
+    }
     assert_valid(&s, &yaml_value(MAXIMAL), "maximal yaml");
     assert_valid(&s, &serde_json::to_value(&spec).unwrap(), "maximal json");
 }
@@ -112,6 +161,32 @@ fn plan_schema_rejects_what_the_parser_rejects() {
         MAXIMAL.replace("version: 1", "version: 2"),
         MAXIMAL.replace("name: max", "name: Max"),
         MAXIMAL.replace("profile: [codex, claude]", "profile: {large: codex}"),
+        MAXIMAL.replace("{type: repo-name}", "{type: repo}"),
+        MAXIMAL.replace(
+            "{type: list, of: file-path, min_items: 1",
+            "{type: list, min_items: 1",
+        ),
+        MAXIMAL.replace(
+            "risk: {type: enum, values: [low, high]}",
+            "risk: {type: enum}",
+        ),
+        MAXIMAL.replace("{type: bool, description: d}", "{type: bool, colour: d}"),
+        MAXIMAL.replace("{consult: manager}, accept]", "maybe]"),
+        MAXIMAL.replace("{consult: research}", "{ask: research}"),
+        MAXIMAL.replace(
+            "{human: true, when: no_accord}",
+            "{human: true, phase: design}",
+        ),
+        MAXIMAL.replace("when: no_accord}", "when: later}"),
+        MAXIMAL.replace("approve: when", "approve: sometimes"),
+        MAXIMAL.replace("- consulted: true", "- consulted: false"),
+        MAXIMAL.replace("guide, rule_disputes", "guide, accept_objective"),
+        MAXIMAL.replace("max_turns: 50", "max_turns: 0"),
+        MAXIMAL.replace("  - id: docs\n", "  - id: manager\n"),
+        MAXIMAL.replace(
+            "    inputs: [objective, research, research.brief]",
+            "    inputs: [objective]\n    handoff: [task]",
+        ),
     ] {
         assert!(!s.is_valid(&yaml_value(&bad)), "{bad}");
     }
@@ -182,6 +257,19 @@ fn guide_mentions_every_field_and_builtin() {
         "produces: changes",
         "check_instructions",
         "accord_submit_output",
+        "outputs:",
+        "inputs:",
+        "talk_to:",
+        "{consult: design}",
+        "max_interface_requests",
+        "approve: when",
+        "rounds_over",
+        "manager:",
+        "rule_disputes",
+        "approve_phases",
+        "request an interface",
+        "file-path",
+        "branch-name",
     ] {
         assert!(g.contains(word), "{word}");
     }

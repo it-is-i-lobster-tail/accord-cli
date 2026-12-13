@@ -258,22 +258,45 @@ phases:
 | `list` | array `of` one type | `min_items`, `max_items` |
 | `object` | `fields` of the types above | each field |
 
-- Every field is required unless `required: false`.
+- Every field is required unless `required: false`. A constraint on a type
+  it does not apply to is invalid; `enum` needs `values`, `list` needs `of`
+  (a type name or a declaration), `object` needs `fields`; declarations nest
+  at most 8 deep.
+- Exact rules: `str` has no line breaks; `int` accepts integral numbers
+  (`3.0`); `pattern` uses Rust `regex` syntax, must match the whole value,
+  and is at most 512 bytes and size-limited when compiled; `url` has a host
+  and no user or password; `file-path` is non-empty, not absolute (no
+  leading `/` or `\`, no drive letter), has no `..` component and no NUL;
+  `repo-name` is `owner/name` (owner `[A-Za-z0-9-]`, at most 39, not
+  starting with `-`; name `[A-Za-z0-9._-]`, at most 100, not `.`/`..`);
+  `branch-name` follows `git check-ref-format --branch` and is not `HEAD`;
+  `commit` is 7–64 hex digits in either case; in `pr`, `number` ≥ 1 and
+  `head`/`base` are branch names. `exists: true` and commit existence are
+  checked by the engine against the repository.
 - **Built-in fields.** Each built-in kind already publishes typed fields that
   the service fills in itself and agents cannot forge: `implement` gives per
   task `branch` (branch-name), `worktree` (worktree-name), `base` and `head`
   (commit) and `files` (list of file-path); `integrate` gives `branch`,
   `head` and `merged` (list of commit); `verify` gives per criterion `result`
   (enum pass/fail), `command` (str) and `exit_code` (int); `research`,
-  `design` and `breakdown` give their brief, baseline and task records.
-  `outputs` adds fields to these; it cannot redefine them.
+  `design` and `breakdown` give their brief, baseline and task records
+  (`brief` {summary, body}, `baseline` {round, sections}, `tasks` list of
+  {id, title, criteria, deps}). A custom `document` kind gives `title`,
+  `summary` and `body` (its declared outputs are the document's `data`); a
+  `changes` kind gives the implement fields. `outputs` adds fields to these;
+  it cannot redefine them. Declared outputs are submitted once per author
+  submission: per task for implement and `changes` kinds, else per phase.
 - **`inputs`** lists what a phase receives: a built-in item (`objective`,
   `criteria`, `decisions`, `findings`, `answers`, `evidence`), a phase id
   (everything that phase published) or `<phase id>.<field>`. It replaces
-  `handoff`, which is still read as a synonym. Missing: the default set for
-  the kind plus everything earlier custom phases published. A plan that
-  names a phase or field that does not exist, or one from a later phase, is
-  invalid.
+  `handoff`, which is still read as a synonym (giving both is invalid).
+  Missing: the default set for the kind plus everything earlier custom
+  phases published plus every typed field earlier phases published
+  (declared and built in). A plan that names a phase or field that does not
+  exist, or one from a later phase, is invalid; any earlier phase may be
+  named, whatever its kind. In the resolved plan the list is normalised:
+  entries naming skipped phases, a field whose whole phase is listed, and
+  repeats are dropped.
 - Agents receive inputs as a JSON object with the declared types beside the
   rendered text, and fetch them with `accord_checkin`. They submit outputs
   as the `data` argument of their submit tool.
@@ -316,6 +339,14 @@ phases:
   escalation step); `max` bounds consultations of that target per objective.
   No `talk_to`: the phase may ask the user if `questions` allows it and
   nobody else. `questions: forbidden` equals having no `human` entry.
+  Precedence: a `human` entry decides on its own (it overrides
+  `defaults.questions`; with `when: no_accord` the agents may not ask while
+  they work); without one, `questions` decides. A `human` entry together
+  with the phase's own `questions: forbidden` is invalid. `talk_to` and
+  `{consult: …}` may only name earlier phases (only they have a session and
+  a result to answer from), never the phase itself; each target at most
+  once; `max` ≥ 1, omitted = no bound from the plan. The phase id `manager`
+  is reserved.
 - **Asking.** The agent calls `accord_consult {phase, question, context}`;
   the tool is offered only for the targets its phase allows. The asker's job
   waits. The consulted agent gets a `consult` job in a read-only checkout
@@ -331,7 +362,10 @@ phases:
   *side with the checker*, or *guidance for both*; the ruling is recorded as
   a decision, handed to both sides, and one more round runs. If that round
   still ends without accord, the next step applies. A list that runs out
-  ends in `ask_human`.
+  ends in `ask_human`. Nothing may follow `ask_human`, `accept` or `fail`;
+  a phase is consulted at most once per chain; `{consult: manager}` needs
+  an enabled manager with `rule_disputes`. A single terminal value is still
+  written (and stored) as a plain string.
 - A consultation never approves anything. Approvals still come only from
   the checker the plan names, from the user, or from the service when the
   plan has no check; a ruling cannot override a failing check.
@@ -372,8 +406,21 @@ agree.
 - The asking job waits for the outcome and then continues with the data, or
   with the user's answer, or with the refusal.
 - Requests per phase are bounded (`max_interface_requests`, default 3 per
-  objective; 0 turns the tool off for that phase). Repeating a declined
-  request is refused.
+  objective, settable in `defaults`; 0 turns the tool off for that phase).
+  Repeating a declined request is refused.
+- A field request adds the `outputs` field on the supplier unless it
+  already publishes that name with the same type (constraints and
+  descriptions aside), and an `inputs` entry on the asker only when the
+  asker lists its inputs explicitly (the default set already carries every
+  earlier typed field). A `talk_to` request for a target the asker can
+  already reach with `when: anytime` or the same `when` changes nothing;
+  one with a different `when` is refused. A request that changes nothing
+  is answered "already available" without asking the user.
+- "Save to the plan" edits the file in place (comments and layout kept)
+  when its layout allows, else rewrites it from the amended plan, which
+  loses comments; the user sees which. If the file has changed so that the
+  change no longer applies or validates, only *Add for this objective* and
+  the other answers are offered.
 - Agents never edit plans. Every request, the diff shown, the answer and any
   commit it produced are on the board and in the configuration history.
 
@@ -392,7 +439,14 @@ human:
     - consulted: true           # the phase needed a consultation or a ruling
 ```
 
-`human.approve: true|false` is read as `always|never`. Together with
+`human.approve: true|false` is read as `always|never`. `approve: when`
+needs at least one condition, and conditions are invalid with any other
+value. Within one `output` condition every listed field must match (any of
+a list of values); `output` may only test declared scalar outputs of the
+same phase (not `text`, `pr`, `list`, `object`), with values checked
+against the field; with per-task outputs a condition matches when any task
+matches. `rounds_over` needs a check or a correction loop; `consulted` only
+takes `true`. Together with
 `ask_human` steps in `on_no_accord`, `on_attempts_exhausted` and `human`
 entries in `talk_to`, this is the whole of when a person is pulled in; the
 selector's `confirm` and plan `acceptance: user` cover the start and the end.
@@ -468,7 +522,12 @@ the checker, or the service. A plan that asks for more is invalid.
   the user still reach the user unedited, and `accord_ask_manager` says so
   and returns the board status instead. Nothing waits on the manager.
 - `manager: {enabled: false}` turns it off: requests go straight to the
-  user and there is nobody to ask for a report.
+  user and there is nobody to ask for a report. A disabled manager takes no
+  other settings.
+- The built-in default manager agent runs on profile `claude` (not checked
+  against `config.json`: a manager that cannot run blocks nothing);
+  `max_turns` defaults to 200. `approve_phases` must name phases of the
+  plan; an ability may be listed once.
 - Everything the manager says, forwards, merges, answers or approves is
   recorded with the ability it used.
 
@@ -606,6 +665,12 @@ and limits. Workers and the board read only this.
 | `full` | research, design, breakdown, implement, integrate, verify | design (independent), breakdown, implement (independent) | evidence |
 | `standard` | design, implement, verify | design, implement (independent) | evidence |
 | `quick` | implement | none | user |
+
+In `full` and `standard`, implement may consult design (`talk_to`, max 3)
+and disputes at implement (check) and verify (corrections) go to the
+design phase first: `on_no_accord: [{consult: design}, ask_human]`; in
+`full` the design phase may consult research (max 2). `quick` has neither.
+None names a `manager`, so each gets the thin default manager.
 
 ## Authoring plans
 

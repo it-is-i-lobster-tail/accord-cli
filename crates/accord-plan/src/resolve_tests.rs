@@ -3,7 +3,7 @@ use std::path::Path;
 use super::*;
 use crate::builtin;
 use crate::validate::tests::ctx;
-use crate::{PlanEntry, PlanOrigin, SelectorOverride};
+use crate::{PlanEntry, PlanOrigin, SelectorOverride, TalkTarget, TalkWhen};
 
 fn lib() -> PlanLibrary {
     PlanLibrary::builtin(&ctx())
@@ -79,10 +79,22 @@ fn full_resolves_like_today() {
     );
     assert!(c.independent_provider);
     assert_eq!(c.max_rounds, None);
-    assert_eq!(c.on_no_accord, OnNoAccord::AskHuman);
+    assert_eq!(c.on_no_accord.terminal(), crate::OnNoAccord::AskHuman);
     let verify = r.phase(PhaseKind::Verify).unwrap();
     assert_eq!(verify.max_correction_rounds, None);
-    assert_eq!(verify.on_no_accord, Some(OnNoAccord::AskHuman));
+    // Disputes go to the architect first; an engine without consultations
+    // still runs the terminal step, as before.
+    let to_design: crate::NoAccordChain =
+        serde_json::from_str(r#"[{"consult":"design"},"ask_human"]"#).unwrap();
+    assert_eq!(verify.on_no_accord, Some(to_design.clone()));
+    assert_eq!(
+        verify.on_no_accord.as_ref().unwrap().terminal(),
+        crate::OnNoAccord::AskHuman
+    );
+    let implement = r.phase(PhaseKind::Implement).unwrap();
+    assert_eq!(implement.check.as_ref().unwrap().on_no_accord, to_design);
+    assert_eq!(implement.consult_targets().count(), 1);
+    assert!(r.manager.enabled && r.manager.is_thin() && r.manager.default_agent);
     assert_eq!(r.phase(PhaseKind::Implement).unwrap().on_no_accord, None);
     assert_eq!(verify.questions, Questions::Allowed);
     assert_eq!(verify.on_attempts_exhausted, OnAttemptsExhausted::AskHuman);
@@ -161,7 +173,7 @@ fn agents_tools_and_phase_settings() {
     assert_eq!(c.agent.profile, ResolvedProfile::Ask);
     assert_eq!(c.agent.instructions, "be strict");
     assert_eq!(c.agent.tools, ["R"]);
-    assert_eq!(c.on_no_accord, OnNoAccord::Accept);
+    assert_eq!(c.on_no_accord, crate::OnNoAccord::Accept.into());
     assert!(!c.independent_provider);
     assert_eq!(p.max_correction_rounds, None);
 }
@@ -766,5 +778,310 @@ fn skipping_custom_phases() {
     assert!(
         e.to_string().contains("skipping leaves an invalid plan"),
         "{e}"
+    );
+}
+
+// ------------------------------------------------------------ data flow, talk_to, manager
+
+const FLOW: &str = "\
+version: 1
+name: flow
+acceptance: evidence
+defaults: {max_interface_requests: 5}
+kinds:
+  threat-model: {produces: document, instructions: List threats.}
+agents:
+  a: {profile: claude}
+  b: {profile: codex}
+  boss: {profile: {default: claude, large: claude-max}}
+phases:
+  - id: research
+    kind: research
+    agent: a
+    optional: true
+  - id: design
+    kind: design
+    agent: a
+    talk_to:
+      - {phase: research, max: 2}
+      - {human: true, when: no_accord}
+    check: {agent: b, on_no_accord: [{consult: research}, {consult: manager}]}
+  - id: threats
+    kind: threat-model
+    agent: a
+    outputs:
+      risk_level: {type: enum, values: [low, high]}
+      breaking: {type: bool}
+    human:
+      approve: when
+      when:
+        - output: {risk_level: [high]}
+  - id: implement
+    kind: implement
+    agent: a
+    inputs: [objective, research.brief, threats, threats.risk_level, design.baseline]
+    max_interface_requests: 0
+    talk_to: [{phase: design}, {phase: research, when: no_accord}]
+    check: {agent: b, on_no_accord: [{consult: research}, {consult: design}, accept]}
+  - id: verify
+    kind: verify
+    agent: b
+    on_no_accord: [{consult: design}]
+manager:
+  agent: boss
+  can: [rule_disputes, {approve_phases: [threats]}]
+  max_turns: 9
+";
+
+fn flow(skips: &[&str], d: Difficulty) -> ResolvedPlan {
+    resolve(
+        &with_plan(FLOW),
+        &SelectorSpec::default(),
+        &sel("flow", Some(d), Some(skips)),
+    )
+    .unwrap()
+}
+
+#[test]
+fn flow_settings_resolve() {
+    let r = flow(&[], Difficulty::Large);
+    let design = r.phase_by_id("design").unwrap();
+    // A human entry `when: no_accord` means no questions while working.
+    assert_eq!(design.questions, Questions::Forbidden);
+    assert_eq!(design.human_access().unwrap().when, TalkWhen::NoAccord);
+    assert_eq!(design.talk_to_phase("research").unwrap().max, Some(2));
+    assert_eq!(design.max_interface_requests, 5);
+    let implement = r.phase_by_id("implement").unwrap();
+    assert_eq!(implement.max_interface_requests, 0);
+    // No human entry: `questions` decides.
+    assert_eq!(implement.human_access().unwrap().when, TalkWhen::Anytime);
+    assert_eq!(
+        implement
+            .consult_targets()
+            .map(|t| t.target.clone())
+            .collect::<Vec<_>>(),
+        [TalkTarget::Phase("design".into())]
+    );
+    // Inputs normalised: the field of a listed phase and repeats dropped.
+    assert_eq!(
+        implement
+            .handoff
+            .as_ref()
+            .unwrap()
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>(),
+        ["objective", "research.brief", "threats", "design.baseline"]
+    );
+    // Outputs: declared and built in, with scopes.
+    let threats = r.phase_by_id("threats").unwrap();
+    assert_eq!(threats.outputs.scope, crate::OutputScope::Phase);
+    assert!(threats.outputs.declared.contains_key("risk_level"));
+    assert_eq!(
+        threats.published_field("title").unwrap().1,
+        crate::FieldSource::Service
+    );
+    assert_eq!(
+        threats.published_field("breaking").unwrap().1,
+        crate::FieldSource::Agent
+    );
+    assert_eq!(implement.outputs.scope, crate::OutputScope::Task);
+    assert!(implement.published_field("head").is_some());
+    assert_eq!(threats.human.approve, crate::Approve::When);
+    assert!(!threats.human_approve);
+    // Chains are normalised.
+    assert_eq!(
+        r.phase_by_id("verify")
+            .unwrap()
+            .on_no_accord
+            .as_ref()
+            .unwrap()
+            .to_string(),
+        "consult design, ask_human"
+    );
+    assert_eq!(
+        design.check.as_ref().unwrap().on_no_accord.to_string(),
+        "consult research, consult manager, ask_human"
+    );
+    // Manager.
+    assert!(r.manager.enabled && !r.manager.default_agent);
+    let agent = r.manager.agent.as_ref().unwrap();
+    assert_eq!(agent.name, "boss");
+    assert_eq!(agent.profile, ResolvedProfile::Fixed("claude-max".into()));
+    assert_eq!(r.manager.max_turns, 9);
+    assert!(r.manager.can("rule_disputes"));
+    assert!(r.manager.may_approve_phase("threats"));
+    assert!(!r.manager.may_approve_phase("design"));
+}
+
+#[test]
+fn skipped_phases_drop_out_of_inputs_talk_to_and_chains() {
+    let r = flow(&["research"], Difficulty::Medium);
+    let design = r.phase_by_id("design").unwrap();
+    assert!(design.talk_to_phase("research").is_none());
+    let implement = r.phase_by_id("implement").unwrap();
+    assert_eq!(
+        implement
+            .handoff
+            .as_ref()
+            .unwrap()
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>(),
+        ["objective", "threats", "design.baseline"]
+    );
+    // The chain keeps what was written; the effective chain passes over it.
+    assert_eq!(
+        implement.check.as_ref().unwrap().on_no_accord.to_string(),
+        "consult research, consult design, accept"
+    );
+    assert_eq!(
+        r.effective_no_accord("implement", false)
+            .unwrap()
+            .to_string(),
+        "consult design, accept"
+    );
+    assert_eq!(
+        r.effective_no_accord("design", false).unwrap().to_string(),
+        "consult manager, ask_human"
+    );
+    // Without rule_disputes the manager is passed over too.
+    let mut r2 = r.clone();
+    r2.manager.can.clear();
+    assert_eq!(
+        r2.effective_no_accord("design", false).unwrap().to_string(),
+        "ask_human"
+    );
+    assert_eq!(
+        r.effective_no_accord("verify", true).unwrap().to_string(),
+        "consult design, ask_human"
+    );
+    assert!(r.effective_no_accord("verify", false).is_none());
+    assert!(r.effective_no_accord("nope", false).is_none());
+}
+
+#[test]
+fn every_plan_gets_a_manager() {
+    for name in ["full", "standard", "quick"] {
+        let r = resolve(&lib(), &SelectorSpec::default(), &sel(name, None, None)).unwrap();
+        assert_eq!(r.manager, crate::ResolvedManager::default(), "{name}");
+        let a = r.manager.agent.as_ref().unwrap();
+        assert_eq!(a.name, crate::DEFAULT_MANAGER_AGENT);
+        assert_eq!(
+            a.profile,
+            ResolvedProfile::Fixed(crate::DEFAULT_MANAGER_PROFILE.into())
+        );
+        assert_eq!(r.manager.max_turns, crate::DEFAULT_MANAGER_MAX_TURNS);
+    }
+    let off = FLOW.replace(
+        "manager:\n  agent: boss\n  can: [rule_disputes, {approve_phases: [threats]}]\n  max_turns: 9\n",
+        "manager: {enabled: false}\n",
+    ).replace(", {consult: manager}", "");
+    let r = resolve(
+        &with_plan(&off),
+        &SelectorSpec::default(),
+        &sel("flow", None, None),
+    )
+    .unwrap();
+    assert_eq!(r.manager, crate::ResolvedManager::disabled());
+    assert!(!r.manager.can("rule_disputes"));
+}
+
+#[test]
+fn json_round_trip_with_every_new_field() {
+    let r = flow(&[], Difficulty::Large);
+    let json = serde_json::to_value(&r).unwrap();
+    let back: ResolvedPlan = serde_json::from_value(json.clone()).unwrap();
+    assert_eq!(back, r);
+    assert_eq!(
+        json["phases"][1]["check"]["on_no_accord"][1]["consult"],
+        "manager"
+    );
+    assert_eq!(json["manager"]["can"][1]["approve_phases"][0], "threats");
+}
+
+#[test]
+fn resolved_plans_stored_before_this_change_still_read() {
+    for (name, text) in [
+        (
+            "standard",
+            include_str!("fixtures/resolved_v0_standard.json"),
+        ),
+        ("levels", include_str!("fixtures/resolved_v0_levels.json")),
+    ] {
+        let r: ResolvedPlan = serde_json::from_str(text).unwrap();
+        assert_eq!(r.manager, crate::ResolvedManager::default(), "{name}");
+        assert!(r.amendments.is_empty());
+        for p in &r.phases {
+            assert_eq!(
+                p.max_interface_requests,
+                crate::DEFAULT_MAX_INTERFACE_REQUESTS
+            );
+            assert!(p.talk_to.is_empty() && p.outputs.declared.is_empty());
+            // Built-in fields come from the kind.
+            if p.kind == PhaseKind::Implement {
+                assert!(p.builtin_outputs().fields.contains_key("branch"), "{name}");
+            }
+            if let Some(c) = &p.check {
+                assert!(c.on_no_accord.steps().len() == 1, "{name}");
+            }
+        }
+        // It re-serialises to a shape that reads back equal.
+        let back: ResolvedPlan = serde_json::from_value(serde_json::to_value(&r).unwrap()).unwrap();
+        assert_eq!(back, r, "{name}");
+    }
+    let r: ResolvedPlan =
+        serde_json::from_str(include_str!("fixtures/resolved_v0_levels.json")).unwrap();
+    let p = &r.phases[0];
+    assert_eq!(
+        p.check.as_ref().unwrap().on_no_accord,
+        crate::OnNoAccord::Accept.into()
+    );
+    // `human_approve: true` without a `human` rule still requires approval.
+    assert!(p.human_approve);
+    let facts = crate::HumanFacts {
+        difficulty: Difficulty::Small,
+        outputs: &serde_json::Value::Null,
+        rounds: 0,
+        consulted: false,
+    };
+    assert!(crate::human_required(p, &facts));
+    assert_eq!(p.questions, Questions::Forbidden);
+    assert!(p.human_access().is_none());
+}
+
+#[test]
+fn content_hash_covers_new_fields() {
+    let base = PlanSpec::from_yaml(FLOW).unwrap();
+    for (a, b) in [
+        ("max_turns: 9", "max_turns: 8"),
+        ("{phase: research, max: 2}", "{phase: research, max: 3}"),
+        ("values: [low, high]", "values: [low, mid, high]"),
+        ("max_interface_requests: 0", "max_interface_requests: 1"),
+        ("approve: when", "approve: when  # c"),
+    ] {
+        let other = PlanSpec::from_yaml(&FLOW.replace(a, b)).unwrap();
+        if a == "approve: when" {
+            assert_eq!(base.content_hash(), other.content_hash());
+        } else {
+            assert_ne!(base.content_hash(), other.content_hash(), "{a}");
+        }
+    }
+    // A plan written before these fields hashes as before (fixture hash).
+    let old: serde_json::Value =
+        serde_json::from_str(include_str!("fixtures/resolved_v0_standard.json")).unwrap();
+    assert_ne!(old["hash"], lib().get("standard").unwrap().content_hash());
+}
+
+#[test]
+fn normalize_inputs_drops_absent_redundant_and_repeated() {
+    let list: Vec<crate::Handoff> = ["objective", "a.x", "a", "b.y", "objective", "c"]
+        .into_iter()
+        .map(crate::Handoff::from)
+        .collect();
+    let out = normalize_inputs(&list, &|p| p != "c");
+    assert_eq!(
+        out.iter().map(ToString::to_string).collect::<Vec<_>>(),
+        ["objective", "a", "b.y"]
     );
 }

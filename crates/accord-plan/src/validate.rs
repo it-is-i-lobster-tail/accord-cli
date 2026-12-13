@@ -8,7 +8,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-use crate::enums::{Acceptance, Handoff, PhaseKind, PhaseKindRef, Produces};
+use crate::enums::{Acceptance, PhaseKind, PhaseKindRef, Produces};
 use crate::error::Problem;
 use crate::files;
 use crate::spec::{PLAN_VERSION, PhaseSpec, PlanSpec, ProfileChoice, ProfilePick};
@@ -215,7 +215,7 @@ impl PlanSpec {
                     }
                 },
             }
-            self.check_phase(i, &base, phase, &mut out);
+            self.check_phase(&base, phase, &mut out);
         }
         out.extend(check_composition(
             self.acceptance,
@@ -228,10 +228,11 @@ impl PlanSpec {
             }),
             "phases",
         ));
+        self.check_flow(&mut out);
         out
     }
 
-    fn check_phase(&self, index: usize, base: &str, phase: &PhaseSpec, out: &mut Vec<Problem>) {
+    fn check_phase(&self, base: &str, phase: &PhaseSpec, out: &mut Vec<Problem>) {
         if !self.agents.contains_key(&phase.agent) {
             out.push(Problem::new(
                 format!("{base}.agent"),
@@ -240,9 +241,6 @@ impl PlanSpec {
         }
         check_tools(&format!("{base}.tools"), &phase.tools, out);
         check_tools(&format!("{base}.tools_deny"), &phase.tools_deny, out);
-        if let Some(h) = &phase.handoff {
-            self.check_handoff(index, &format!("{base}.handoff"), h, out);
-        }
         if let Some(check) = &phase.check {
             let cbase = format!("{base}.check");
             if !phase.kind.is_checkable() {
@@ -265,9 +263,6 @@ impl PlanSpec {
             }
             check_tools(&format!("{cbase}.tools"), &check.tools, out);
             check_tools(&format!("{cbase}.tools_deny"), &check.tools_deny, out);
-            if let Some(h) = &check.handoff {
-                self.check_handoff(index, &format!("{cbase}.handoff"), h, out);
-            }
         }
         if !phase.kind.has_correction_loop() {
             if phase.max_correction_rounds.is_some() {
@@ -389,43 +384,6 @@ fn check_tools(path: &str, tools: &[String], out: &mut Vec<Problem>) {
     for (i, t) in tools.iter().enumerate() {
         if t.trim().is_empty() {
             out.push(Problem::new(format!("{path}[{i}]"), "empty tool name"));
-        }
-    }
-}
-
-impl PlanSpec {
-    /// Handoff entries: no repeats; a phase id must name an earlier phase of
-    /// a custom `document` kind.
-    fn check_handoff(&self, index: usize, path: &str, items: &[Handoff], out: &mut Vec<Problem>) {
-        let mut seen = BTreeSet::new();
-        for (i, h) in items.iter().enumerate() {
-            if !seen.insert(h) {
-                out.push(Problem::new(
-                    format!("{path}[{i}]"),
-                    format!("handoff item {h} is listed twice"),
-                ));
-                continue;
-            }
-            let Some(id) = h.phase() else {
-                continue;
-            };
-            let earlier = self.phases.iter().take(index).find(|p| p.id == id);
-            let ok = earlier
-                .and_then(|p| self.kind_of(p))
-                .is_some_and(|k| k.produces == Produces::Document);
-            if !ok {
-                let why = match earlier {
-                    Some(_) => format!("phase {id:?} does not produce a document"),
-                    None if self.phase_by_id(id).is_some() => {
-                        format!("phase {id:?} comes later; only earlier phases can be handed off")
-                    }
-                    None => format!(
-                        "unknown handoff item {id:?}: not a built-in item ({}) nor an earlier phase of a document kind",
-                        crate::enums::HandoffItem::STRS.join(", ")
-                    ),
-                };
-                out.push(Problem::new(format!("{path}[{i}]"), why));
-            }
         }
     }
 }
@@ -848,26 +806,19 @@ phases:
         );
         let ps = problems(&y);
         assert!(has(&ps, "phases[0].handoff[0]", "comes later"), "{ps:?}");
-        // A changes phase has no document.
+        // Any earlier phase can be an input, a changes phase too.
         let y = CUSTOM.replace(
             "  - {id: verify, kind: verify, agent: b}",
-            "  - {id: verify, kind: verify, agent: b, handoff: [docs]}",
+            "  - {id: verify, kind: verify, agent: b, handoff: [docs, docs.head]}",
         );
-        let ps = problems(&y);
-        assert!(
-            has(&ps, "phases[4].handoff[0]", "does not produce a document"),
-            "{ps:?}"
-        );
+        assert_eq!(problems(&y), vec![]);
         // Unknown names are reported with the built-in list.
         let y = CUSTOM.replace(
             "handoff: [task, threats]",
             "handoff: [task, nope, threats, threats]",
         );
         let ps = problems(&y);
-        assert!(
-            has(&ps, "phases[2].handoff[1]", "unknown handoff item"),
-            "{ps:?}"
-        );
+        assert!(has(&ps, "phases[2].handoff[1]", "unknown input"), "{ps:?}");
         assert!(has(&ps, "phases[2].handoff[3]", "twice"), "{ps:?}");
         // Check handoff too.
         let y = CUSTOM.replace(
