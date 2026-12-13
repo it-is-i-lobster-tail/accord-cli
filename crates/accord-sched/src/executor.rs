@@ -1,0 +1,380 @@
+//! The executor (port of `executor.go`, MCP worker model): context →
+//! workspace → prompt → launch → outcome from what the worker reported.
+
+use std::path::{Path, PathBuf};
+
+use accord_core::config::ProviderConfig;
+use accord_core::record::ArtifactRef;
+use accord_core::service::PutArtifactRequest;
+use accord_core::{Code, Identity, Revision, ids};
+use accord_engine::{AttemptOutcome, Engine, OutcomeKind};
+use accord_provider::{Invocation, McpEndpoint, ProviderError, RunResult, redact};
+use tokio_util::sync::CancellationToken;
+
+use crate::claim::Claimed;
+use crate::context::{
+    JobContext, NO_RESULT_PREFIX, TIMEOUT_PREFIX, prior_feedback, resolve_subjects,
+};
+use crate::workspace::{InspectorState, Layout, Workspace, cleanup, prepare};
+use crate::{MAX_LOG_BYTES, Scheduler, blocking, prompts, tools};
+
+/// Everything needed to launch the worker, computed on the blocking pool.
+struct Launch {
+    system: String,
+    prompt: String,
+    ws: Workspace,
+    repo_path: String,
+    provider: String,
+    pcfg: ProviderConfig,
+    model: String,
+    effort: String,
+    extra_args: Vec<String>,
+    job_timeout: std::time::Duration,
+    /// The assignment's current session (resume when it equals the
+    /// attempt's).
+    asg_session: String,
+}
+
+enum Prep {
+    /// Decided without launching.
+    Done(OutcomeKind, &'static str, String),
+    Launch(Box<Launch>),
+}
+
+fn done(kind: OutcomeKind, code: &'static str, msg: impl Into<String>) -> Prep {
+    Prep::Done(kind, code, msg.into())
+}
+
+/// Steps 1–3: context, workspace, prompt.
+fn prepare_attempt(
+    eng: &Engine,
+    layout: &Layout,
+    insp: &InspectorState,
+    c: &ClaimedInfo,
+    redact_tok: &dyn Fn(&str) -> String,
+) -> Prep {
+    let persona = c.job.kind.persona();
+    // 1. Context.
+    let board = match eng.board(&c.job.objective_id) {
+        Ok(b) => b,
+        Err(e) => return done(OutcomeKind::Retry, "", format!("load board: {e}")),
+    };
+    let cfg = eng
+        .objective_config(&c.job.objective_id)
+        .unwrap_or_else(|_| c.cfg.clone());
+    let asg = board
+        .assignment(&c.asg.id)
+        .cloned()
+        .unwrap_or_else(|| c.asg.clone());
+    let subjects = match resolve_subjects(&board, &c.job, &asg) {
+        Ok(s) => s,
+        // The job no longer matches the board (e.g. the subject moved on):
+        // let the engine decide whether it is still needed.
+        Err(e) => {
+            return done(
+                OutcomeKind::Rejected,
+                Code::Gate.as_str(),
+                format!("job subject not actionable: {}", e.message),
+            );
+        }
+    };
+    let feedback = prior_feedback(&board, &c.job, &c.attempt);
+    let lookup = |id: &str, rev: i64| -> Option<Revision> {
+        eng.query(|tx| Ok(tx.get_revision(id, rev)?)).ok()
+    };
+    let mut jc = JobContext {
+        job: c.job.clone(),
+        asg,
+        cfg,
+        persona,
+        board,
+        task: subjects.task,
+        baseline: subjects.baseline,
+        plan: subjects.plan,
+        candidate: subjects.candidate,
+        feedback,
+        lookup: &lookup,
+        ws: Workspace::default(),
+    };
+    // 2. Workspace.
+    match prepare(layout, insp, &jc) {
+        Ok(ws) => jc.ws = ws,
+        Err(e) => {
+            return done(
+                OutcomeKind::Retry,
+                "",
+                redact_tok(&format!("prepare workspace: {e}")),
+            );
+        }
+    }
+    // 3. Prompt.
+    let (system, prompt) = prompts::build(&jc);
+    let profile = jc
+        .cfg
+        .profiles
+        .get(&jc.asg.profile)
+        .cloned()
+        .unwrap_or_default();
+    let provider = if profile.provider.is_empty() {
+        jc.asg.provider.clone()
+    } else {
+        profile.provider.clone()
+    };
+    let Some(pcfg) = jc.cfg.providers.get(&provider).cloned() else {
+        cleanup(&jc.obj().repo_path, &jc.ws);
+        return done(
+            OutcomeKind::Failed,
+            "",
+            format!("provider {provider:?} is not configured"),
+        );
+    };
+    let pick = |a: &str, b: &str| {
+        if a.is_empty() {
+            b.to_owned()
+        } else {
+            a.to_owned()
+        }
+    };
+    Prep::Launch(Box::new(Launch {
+        system,
+        prompt,
+        repo_path: jc.obj().repo_path.clone(),
+        provider,
+        pcfg,
+        model: pick(&profile.model, &jc.asg.model),
+        effort: pick(&profile.effort, &jc.asg.effort),
+        extra_args: profile.args.clone(),
+        job_timeout: jc.cfg.limits.job_timeout.to_std(),
+        asg_session: jc.asg.session_id.clone(),
+        ws: jc.ws,
+    }))
+}
+
+/// The parts of a claim the blocking preparation needs (no token).
+struct ClaimedInfo {
+    job: accord_core::Job,
+    attempt: accord_core::Attempt,
+    asg: accord_core::Assignment,
+    cfg: accord_core::Config,
+}
+
+fn none_if_empty(s: String) -> Option<String> {
+    (!s.is_empty()).then_some(s)
+}
+
+fn run_parts(r: &Result<RunResult, ProviderError>) -> Option<&RunResult> {
+    match r {
+        Ok(r) => Some(r),
+        Err(e) => e.partial(),
+    }
+}
+
+impl Scheduler {
+    /// Runs one claimed attempt end to end and returns its outcome, or
+    /// `None` when `cancel` fired (shutdown or lost lease): the attempt is
+    /// then left running for recovery.
+    pub(crate) async fn execute(
+        &self,
+        c: &Claimed,
+        cancel: &CancellationToken,
+    ) -> Option<AttemptOutcome> {
+        let token = c.token.clone();
+        let red = move |s: &str| redact(s, &[token.as_str()]);
+        // Until a worker actually runs, report the assignment's existing
+        // session: a fresh ID that was never used must not be resumed.
+        let mut out = AttemptOutcome::new(&c.attempt.id, OutcomeKind::Retry);
+        out.session_id.clone_from(&c.asg.session_id);
+        let finish = |mut out: AttemptOutcome, kind: OutcomeKind, code: &str, msg: String| {
+            if cancel.is_cancelled() {
+                return None;
+            }
+            out.kind = kind;
+            out.error_code = code.to_owned();
+            out.error = msg;
+            Some(out)
+        };
+
+        let info = ClaimedInfo {
+            job: c.job.clone(),
+            attempt: c.attempt.clone(),
+            asg: c.asg.clone(),
+            cfg: c.cfg.clone(),
+        };
+        let (eng, layout, insp) = (self.engine.clone(), self.layout.clone(), self.insp.clone());
+        let red2 = red.clone();
+        let prep = blocking(move || Ok(prepare_attempt(&eng, &layout, &insp, &info, &red2))).await;
+        let l = match prep {
+            Err(e) => return finish(out, OutcomeKind::Retry, "", format!("prepare: {e}")),
+            Ok(Prep::Done(kind, code, msg)) => return finish(out, kind, code, msg),
+            Ok(Prep::Launch(l)) => l,
+        };
+        if cancel.is_cancelled() {
+            self.cleanup_async(&l).await;
+            return None;
+        }
+
+        // 4. Launch.
+        let prov = match (self.providers)(&l.provider, &l.pcfg) {
+            Ok(p) => p,
+            Err(e) => {
+                self.cleanup_async(&l).await;
+                let msg = red(&format!("provider {:?}: {e}", l.provider));
+                return finish(out, OutcomeKind::Failed, "", msg);
+            }
+        };
+        let log_path = self.layout.logs_dir().join(format!("{}.log", c.attempt.id));
+        prepare_log(&log_path).await;
+        let mut inv = Invocation {
+            session_id: Some(c.attempt.session_id.clone()),
+            resume: !l.asg_session.is_empty() && l.asg_session == c.attempt.session_id,
+            work_dir: l.ws.dir.clone(),
+            prompt: l.prompt.clone(),
+            system_prompt: l.system.clone(),
+            model: none_if_empty(l.model.clone()),
+            effort: none_if_empty(l.effort.clone()),
+            access: l.ws.access,
+            allow_network: l.ws.allow_network,
+            allow_shell: l.ws.allow_shell.clone(),
+            deny_shell: Vec::new(),
+            extra_args: l.extra_args.clone(),
+            env: l.ws.env.clone(),
+            mcp: McpEndpoint {
+                name: tools::SERVER_NAME.to_owned(),
+                url: self.mcp_url.clone(),
+                bearer_token: c.token.clone(),
+            },
+            log_path: log_path.clone(),
+            timeout: l.job_timeout,
+        };
+        let mut res = prov.run(inv.clone(), cancel.clone()).await;
+        let mut cost = run_parts(&res).map_or(0.0, |r| r.cost_usd);
+        let no_output = |r: &Result<RunResult, ProviderError>| match r {
+            Err(ProviderError::Exit { partial, .. }) => partial
+                .as_ref()
+                .is_none_or(|p| p.final_message.trim().is_empty() && p.output_tokens == 0),
+            _ => false,
+        };
+        if inv.resume && no_output(&res) && !cancel.is_cancelled() {
+            // The session could not be resumed (expired, or a provider that
+            // assigns its own IDs): start a fresh session once.
+            tracing::warn!(attempt = %c.attempt.id, session = ?inv.session_id,
+                "resume failed; retrying with a fresh session");
+            inv.resume = false;
+            inv.session_id = Some(ids::new_uuid());
+            prepare_log(&log_path).await;
+            res = prov.run(inv.clone(), cancel.clone()).await;
+            cost += run_parts(&res).map_or(0.0, |r| r.cost_usd);
+        }
+        if cancel.is_cancelled() {
+            self.cleanup_async(&l).await;
+            return None;
+        }
+        out.cost_usd = cost;
+        out.session_id = run_parts(&res)
+            .and_then(|r| r.session_id.clone())
+            .filter(|s| !s.is_empty())
+            .or_else(|| inv.session_id.clone())
+            .unwrap_or_default();
+
+        // 5. Outcome, from what the worker reported.
+        let eng = self.engine.clone();
+        let (attempt_id, token) = (c.attempt.id.clone(), c.token.clone());
+        let (repo_path, ws) = (l.repo_path.clone(), l.ws.clone());
+        let after = blocking(move || {
+            cleanup(&repo_path, &ws);
+            let log = store_log(&eng, &log_path, &attempt_id, &token);
+            Ok((log, eng.attempt_terminal(&attempt_id)?))
+        })
+        .await;
+        let (log, terminal) = match after {
+            Ok(v) => v,
+            Err(e) => {
+                return finish(
+                    out,
+                    OutcomeKind::Retry,
+                    "",
+                    red(&format!("read outcome: {e}")),
+                );
+            }
+        };
+        out.log = log;
+        if let Some(req) = terminal {
+            tracing::info!(attempt = %c.attempt.id, request = %req, exit_ok = res.is_ok(),
+                "terminal report accepted");
+            return finish(out, OutcomeKind::Succeeded, "", String::new());
+        }
+        let tool = tools::terminal_names(c.job.kind);
+        let (kind, msg) = match &res {
+            Ok(r) => (
+                OutcomeKind::Retry,
+                format!(
+                    "{NO_RESULT_PREFIX}{tool} (process exited with code {})",
+                    r.exit_code
+                ),
+            ),
+            Err(e @ ProviderError::BinaryMissing { .. }) | Err(e @ ProviderError::Config(_)) => {
+                (OutcomeKind::Failed, e.to_string())
+            }
+            Err(ProviderError::Timeout { after, .. }) => (
+                OutcomeKind::Retry,
+                format!("{TIMEOUT_PREFIX} after {after:?} without submitting a result via {tool}"),
+            ),
+            Err(e) => (OutcomeKind::Retry, format!("{NO_RESULT_PREFIX}{tool}: {e}")),
+        };
+        finish(out, kind, "", red(&msg))
+    }
+
+    async fn cleanup_async(&self, l: &Launch) {
+        let (repo, ws) = (l.repo_path.clone(), l.ws.clone());
+        let _ = blocking(move || {
+            cleanup(&repo, &ws);
+            Ok(())
+        })
+        .await;
+    }
+}
+
+/// A fresh log for a (re-)run of the attempt.
+async fn prepare_log(path: &Path) {
+    if let Some(dir) = path.parent() {
+        let _ = tokio::fs::create_dir_all(dir).await;
+    }
+    let _ = tokio::fs::remove_file(path).await;
+}
+
+/// Stores the worker log (redacted, capped to its head and tail) as an
+/// artifact; the on-disk log is rewritten redacted as well.
+fn store_log(eng: &Engine, path: &PathBuf, attempt_id: &str, token: &str) -> Option<ArtifactRef> {
+    let b = std::fs::read(path).ok()?;
+    let text = String::from_utf8_lossy(&b);
+    let red = redact(&text, &[token]);
+    if red.as_bytes() != b.as_slice() {
+        let _ = std::fs::write(path, red.as_bytes());
+    }
+    let mut content = red.into_bytes();
+    if content.len() > MAX_LOG_BYTES {
+        let half = MAX_LOG_BYTES / 2;
+        let omitted = content.len() - 2 * half;
+        let mut capped = Vec::with_capacity(MAX_LOG_BYTES + 64);
+        capped.extend_from_slice(&content[..half]);
+        capped.extend_from_slice(
+            format!("\n\n[... {omitted} bytes omitted by Accord ...]\n\n").as_bytes(),
+        );
+        capped.extend_from_slice(&content[content.len() - half..]);
+        content = capped;
+    }
+    match eng.put_artifact(
+        &Identity::User,
+        PutArtifactRequest {
+            name: format!("{attempt_id}.log"),
+            media_type: "text/plain".into(),
+            content,
+        },
+    ) {
+        Ok(r) => Some(r),
+        Err(e) => {
+            tracing::warn!(attempt = %attempt_id, err = %e, "store worker log");
+            None
+        }
+    }
+}
