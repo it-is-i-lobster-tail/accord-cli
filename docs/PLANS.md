@@ -391,6 +391,79 @@ human:
 entries in `talk_to`, this is the whole of when a person is pulled in; the
 selector's `confirm` and plan `acceptance: user` cover the start and the end.
 
+### Manager
+
+A plan can name a manager: one agent per objective that oversees the whole
+process and is the single point of contact between the user and the
+working agents.
+
+```yaml
+manager:
+  agent: manager                # an entry of `agents`
+  answers_from_record: true     # may answer agents itself when the answer is already recorded
+  digest: on_request            # on_request | each_phase   (when it writes a status report)
+  max_turns: 200                # bound on manager runs per objective
+```
+
+**What goes through the manager**
+
+- *The user asks.* `accord_ask_manager` / `accord ask <objective> "…"` puts
+  a question or a status request to the manager. The manager reads the board
+  (records, jobs, evidence, findings, open questions, history) and answers;
+  no working agent is interrupted. An answer states what it is based on.
+- *An agent needs the human.* Questions to the user, `ask_human` steps,
+  approvals a phase requires, acceptance and interface requests all arrive
+  at the manager first. It attaches the context the user needs (what is
+  blocked, what was tried, the options and their consequences), merges
+  duplicates, orders them by what they block, and presents them to the user
+  as one inbox. `accord_questions` shows that inbox; each item keeps the
+  original request beside the manager's summary.
+- *The user answers.* The manager routes the answer to every agent waiting
+  on it, as typed data.
+- With `answers_from_record`, the manager may answer an agent's question
+  itself when a recorded decision, user answer, criterion or plan rule
+  already settles it. Such an answer cites the record, is marked as the
+  manager's, and the user sees it in the activity; the agent or the user can
+  insist on the human.
+
+**What the manager cannot do.** It has no authority over the work. It
+cannot approve or reject a result, accept an exception, add, change or
+remove a criterion, accept the objective, agree an interface or a plan
+change, re-plan, rule in a dispute, or record evidence. Those stay with the
+user, the checker named by the plan, or the service. A failing check is
+never overridden. The manager also cannot write to any repository.
+
+**Agents are not blocked.** Asking no longer stops an agent:
+
+- A request to the human (or a consultation, or an interface request)
+  returns a ticket at once. The agent says what the answer blocks: nothing,
+  part of its work (named), or its result.
+- The agent keeps working on everything the answer does not block. Answers
+  that arrive meanwhile are delivered by `accord_checkin`.
+- If the agent finishes with a ticket still open that blocks its result, it
+  parks (`accord_park`, with what it has done): the attempt ends as
+  *waiting*, costs no attempt budget, and the job resumes in the same
+  session when the answer arrives. Other jobs of the objective run on.
+- If nothing blocks the result, the agent submits normally; a later answer
+  that contradicts what was submitted is raised by the manager as a finding
+  on that phase.
+
+**Operation**
+
+- The manager is a worker like the others (profile by difficulty, tools,
+  skills, instructions from the plan), with one persistent session per
+  objective, a read-only view of the repository and its own reserved slot so
+  it never competes with working agents for concurrency.
+- It runs when something arrives for it: a user request, an agent request,
+  a user answer, a phase finishing (for `digest: each_phase`), or a failure
+  that needs the user.
+- If the manager is unavailable (failed, out of turns, or no profile), items
+  for the user go to the user directly, unedited. Nothing waits on the
+  manager indefinitely.
+- No `manager` in the plan: requests go straight to the user, as without
+  one. Built-in `full` and `standard` have a manager; `quick` does not.
+- Everything the manager says, forwards, merges or answers is recorded.
+
 ### Acceptance
 
 | value | the objective completes when |
