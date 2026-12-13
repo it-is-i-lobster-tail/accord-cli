@@ -73,6 +73,28 @@ impl ToolDef {
     }
 }
 
+/// One MCP prompt as advertised in `prompts/list`.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct PromptDef {
+    /// Prompt name (`build_plan`).
+    pub name: String,
+    /// Human-readable title.
+    pub title: Option<String>,
+    /// What the prompt is for.
+    pub description: String,
+    /// Arguments: `(name, description, required)`.
+    pub arguments: Vec<(String, String, bool)>,
+}
+
+/// The result of `prompts/get`: a description and one user message.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct PromptText {
+    /// Description of the rendered prompt.
+    pub description: Option<String>,
+    /// The text of the single user message.
+    pub text: String,
+}
+
 /// `serverInfo` and `instructions` sent in the `initialize` result.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct ServerMeta {
@@ -219,4 +241,29 @@ pub trait ToolBackend: Send + Sync + 'static {
 
     /// `serverInfo` / `instructions`.
     fn server_info(&self) -> ServerMeta;
+
+    /// Whether the server advertises the prompts capability (default:
+    /// no prompts).
+    fn has_prompts(&self) -> bool {
+        false
+    }
+
+    /// Prompts visible to this identity (default: none).
+    fn prompts(&self, _who: &Self::Identity) -> Vec<PromptDef> {
+        Vec::new()
+    }
+
+    /// Render prompt `name` with string arguments. The server only calls it
+    /// for a prompt listed by [`prompts`](Self::prompts) for `who`.
+    async fn get_prompt(
+        &self,
+        _who: &Self::Identity,
+        name: &str,
+        _args: serde_json::Map<String, Value>,
+    ) -> Result<PromptText, ToolError> {
+        Err(ToolError::new(
+            codes::UNKNOWN_TOOL,
+            format!("unknown prompt: {name}"),
+        ))
+    }
 }

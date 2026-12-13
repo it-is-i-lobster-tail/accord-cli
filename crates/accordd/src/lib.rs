@@ -34,16 +34,20 @@
 
 #![forbid(unsafe_code)]
 
+pub mod config_repo;
+pub mod ui;
+
 use std::fs::File;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration as StdDuration;
 
+use accord_config::ConfigRepo;
 use accord_core::{Clock, SystemClock, config, ids};
 use accord_engine::{Engine, EngineOptions};
 use accord_mcp::tools::EngineBackend;
-use accord_mcp::{HttpOptions, ServeError, serve_http};
+use accord_mcp::{HttpOptions, ServeError, serve_http_with};
 use accord_store::Store;
 use clap::Parser;
 use tokio::task::JoinHandle;
@@ -218,6 +222,7 @@ pub struct Service {
     server: JoinHandle<std::io::Result<()>>,
     scheduler: Option<JoinHandle<()>>,
     retention: Option<JoinHandle<()>>,
+    config_repo: ConfigRepo,
     _lock: File,
 }
 
@@ -293,6 +298,10 @@ impl Service {
         let user_token = config::ensure_user_token(&data_dir).map_err(setup("user token"))?;
 
         let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+        // <data>/config: plans, selector, projects, skills (one Git repo).
+        let (config_repo, start_sync) = config_repo::open(&data_dir, &cfg, clock.clone())?;
+        let ui_cfg = cfg.clone();
+        let ui_token = user_token.clone();
         let store = Store::open(&data_dir, clock.clone())
             .map_err(|e| DaemonError::Setup(format!("open store: {e}")))?;
         let instance = ids::new_instance_id();
@@ -308,7 +317,19 @@ impl Service {
         })
         .map_err(setup("engine"))?;
 
-        let backend = Arc::new(EngineBackend::new(engine.clone(), VERSION));
+        // PLAN SOURCE: the engine builder attaches `config_repo.clone()` to
+        // the engine here as its plan source (no engine API for it yet).
+        let backend =
+            Arc::new(EngineBackend::new(engine.clone(), VERSION).with_config(config_repo.clone()));
+        // The web editor at /ui on the same loopback server.
+        let ui = ui::router(
+            config_repo.clone(),
+            &ui_cfg,
+            ui_token,
+            &args.allow_host,
+            &args.allow_origin,
+            start_sync,
+        );
         // Cancelled with `shutdown`, or by us if start-up fails after the
         // listener is up.
         let shutdown = shutdown.child_token();
@@ -323,10 +344,19 @@ impl Service {
             ..HttpOptions::default()
         };
         let bound = match args.bind {
-            Some(b) => serve_http(backend.clone(), opts(b), shutdown.clone()).await?,
+            Some(b) => {
+                serve_http_with(backend.clone(), opts(b), shutdown.clone(), ui.clone()).await?
+            }
             None => {
                 let preferred = SocketAddr::from(([127, 0, 0, 1], DEFAULT_PORT));
-                match serve_http(backend.clone(), opts(preferred), shutdown.clone()).await {
+                match serve_http_with(
+                    backend.clone(),
+                    opts(preferred),
+                    shutdown.clone(),
+                    ui.clone(),
+                )
+                .await
+                {
                     Ok(b) => b,
                     Err(ServeError::Bind { source, .. })
                         if source.kind() == std::io::ErrorKind::AddrInUse =>
@@ -336,7 +366,8 @@ impl Service {
                             "default port in use; picking a free port"
                         );
                         let any = SocketAddr::from(([127, 0, 0, 1], 0));
-                        serve_http(backend.clone(), opts(any), shutdown.clone()).await?
+                        serve_http_with(backend.clone(), opts(any), shutdown.clone(), ui.clone())
+                            .await?
                     }
                     Err(e) => return Err(e.into()),
                 }
@@ -389,6 +420,7 @@ impl Service {
             server: bound.join,
             scheduler,
             retention,
+            config_repo,
             _lock: lock,
         })
     }
@@ -406,6 +438,17 @@ impl Service {
     /// The engine.
     pub fn engine(&self) -> &Engine {
         &self.engine
+    }
+
+    /// The configuration repository (`<data>/config`), shared with the MCP
+    /// tools and the web editor; the engine's plan source.
+    pub fn config_repo(&self) -> &ConfigRepo {
+        &self.config_repo
+    }
+
+    /// The web editor's URL (`http://<addr>/ui/`).
+    pub fn ui_url(&self) -> String {
+        format!("{}/ui/", self.url.trim_end_matches("/mcp"))
     }
 
     /// This instance's ID.

@@ -301,9 +301,21 @@ and limits. Workers and the board read only this.
 | `accord_list_skills` / `accord_get_skill` / `accord_save_skill` / `accord_delete_skill` | skills referenced by plans |
 | `accord_config_history` | commits, optionally for one file, with diffs |
 | `accord_config_rollback` | restores a file or the whole repository to a commit |
-| `accord_set_plan` | re-plans a running objective |
+| `accord_init_plans` | writes the built-ins and a commented `selector.yaml` for editing (`accord plan init`) |
+| `accord_set_plan` | re-plans a running objective (**not implemented yet**) |
 
-Workers never get these tools.
+Workers never get these tools: they are offered to the user identity only,
+and only when the service has the configuration repository open (`accordd`
+always does). Write tools take an optional `message` (placed in the commit)
+and `via` (`app` or `cli`), which records who made the change; the web editor
+records itself.
+
+| CLI | tools |
+|---|---|
+| `accord plan init\|list\|show\|validate\|preview\|save\|delete` | the plan tools above |
+| `accord plan history\|diff\|rollback` | `accord_config_history`, `accord_config_rollback` |
+| `accord selector show\|save` | `accord_get_selector`, `accord_save_selector` |
+| `accord project list\|show\|set\|delete` | the project tools (`set` reads, merges and saves one entry) |
 
 ### Skill
 
@@ -320,15 +332,20 @@ each difficulty, and save it.
 ## Web editor
 
 `accordd` serves a local web app at `/ui` on its loopback address, for
-editing everything in the configuration repository. `accord ui` opens it in
-the browser, already signed in.
+editing everything in the configuration repository. `accord ui` prints a
+sign-in link that carries the user token in its `#fragment` (never sent to
+the server; the page moves it to session storage and clears the address bar);
+`accord ui --open` opens it in the browser.
 
 - Plans: list with validity and use; a structured editor (phases as an
   ordered list, agents, checks, human involvement, tools, skills, handoff)
   beside the YAML, both kept in step; problems shown at the field they belong
   to as you type; a preview of the resolved plan per difficulty; save
   commits.
-- Selector, projects and skills: the same pattern.
+- Selector, projects and skills: the same pattern. Projects are edited one
+  entry at a time (`PUT /ui/api/projects/<name>`), or as the whole file.
+- A banner reports edits made outside Accord (committed on the next read)
+  and files elsewhere in the repository that have problems.
 - History: commits per file with diffs; one click to roll back.
 - It reads and writes through the same validated operations as the tools, so
   the editor cannot save what a tool would refuse.

@@ -206,6 +206,18 @@ pub async fn serve_http<B: ToolBackend>(
     opts: HttpOptions,
     shutdown: CancellationToken,
 ) -> Result<BoundServer, ServeError> {
+    serve_http_with(backend, opts, shutdown, Router::new()).await
+}
+
+/// [`serve_http`] with `extra` routes merged into the same server (e.g. the
+/// web editor at `/ui`). `extra` brings its own authentication and Host
+/// checks; it must not use the MCP endpoint's paths.
+pub async fn serve_http_with<B: ToolBackend>(
+    backend: Arc<B>,
+    opts: HttpOptions,
+    shutdown: CancellationToken,
+    extra: Router,
+) -> Result<BoundServer, ServeError> {
     if !opts.allow_non_loopback && !opts.bind.ip().is_loopback() {
         return Err(ServeError::NonLoopback(opts.bind));
     }
@@ -225,7 +237,9 @@ pub async fn serve_http<B: ToolBackend>(
     // rmcp's own token aborts in-flight responses when cancelled, so it is
     // cancelled only after axum has drained (or the grace period expired).
     let rmcp_ct = CancellationToken::new();
-    let app = router(backend, &opts, &rmcp_ct);
+    // Paths `extra` does not serve fall through to the MCP router, so every
+    // unknown path stays behind the bearer check (401, not 404).
+    let app = extra.fallback_service(router(backend, &opts, &rmcp_ct));
     let url = format!("http://{local_addr}{}", opts.path);
     let grace = opts.shutdown_grace;
     let join = tokio::spawn(async move {

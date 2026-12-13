@@ -129,6 +129,30 @@ impl Env {
         }
     }
 
+    /// Like [`Env::new`], with the configuration repository
+    /// (`<data>/config`) attached to the backend (config tools, prompts).
+    pub async fn with_config() -> Env {
+        let mut env = Env::new().await;
+        env.ct.cancel();
+        let repo = accord_config::ConfigRepo::open(
+            env.dir.path(),
+            &test_config(),
+            Arc::new(TickClock {
+                inner: TestClock::new(time::macros::datetime!(2026-03-01 09:00:00 UTC)),
+            }),
+        )
+        .expect("config repo");
+        let backend = Arc::new(EngineBackend::new(env.eng.clone(), "test").with_config(repo));
+        let ct = CancellationToken::new();
+        let bound = serve_http(backend.clone(), HttpOptions::default(), ct.clone())
+            .await
+            .expect("serve_http");
+        env.backend = backend;
+        env.url = bound.url;
+        env.ct = ct;
+        env
+    }
+
     pub async fn client(&self, token: &str) -> Client {
         Client::connect(&self.url, Some(token))
             .await

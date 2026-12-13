@@ -184,7 +184,10 @@ function problemList(problems, { validating, parsed, onJump }) {
  *  doc: 'plan' | 'selector' | 'projects'
  *  yaml, parsed, problems: the initial state (from get)
  *  dirty: start dirty (new documents)
- *  validate(yaml) -> Promise<{parsed, problems}>
+ *  validate(yaml) -> Promise<{parsed, problems, agent_order?}>
+ *  normalize(model, yaml, order) -> model   (optional; `order` is the server's
+ *    agent_order when it sent one)
+ *  agentOrder: the initial document's agent_order (optional)
  *  renderForm(ctx) -> Node        ctx: { model, ui, update(fn, opts), rerender() }
  *  formBanner(model) -> Node|null extra banner above the form (optional)
  *  tabs: [{ id, label, render(api) -> Node }]  extra side tabs (e.g. Preview)
@@ -194,7 +197,7 @@ export function docEditor(opts) {
   let yaml = opts.yaml;
   let savedYaml = opts.dirty ? null : opts.yaml;
   let model = opts.parsed && typeof opts.parsed === 'object' ? structuredClone(opts.parsed) : {};
-  if (opts.normalize && opts.parsed) model = opts.normalize(model, opts.yaml);
+  if (opts.normalize && opts.parsed) model = opts.normalize(model, opts.yaml, opts.agentOrder);
   let problems = opts.problems || [];
   let parsedOk = opts.parsed !== null && opts.parsed !== undefined;
   let validating = false;
@@ -318,7 +321,7 @@ export function docEditor(opts) {
       if (v.parsed && typeof v.parsed === 'object' && !Array.isArray(v.parsed)) {
         parsedOk = true;
         if (source === 'yaml') {
-          model = opts.normalize ? opts.normalize(v.parsed, text) : v.parsed;
+          model = opts.normalize ? opts.normalize(v.parsed, text, v.agent_order) : v.parsed;
           renderForm();
         }
       } else {

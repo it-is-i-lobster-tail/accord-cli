@@ -3,8 +3,8 @@
 use async_trait::async_trait;
 
 use crate::types::{
-    ChangeNote, Commit, CommitDiff, Document, PlanSummary, Preview, PreviewRequest, Problem,
-    ProfileInfo, Saved, Schemas, Skill, SkillSummary, Validation,
+    ChangeNote, Commit, CommitDiff, ConfigStatus, Document, PlanSummary, Preview, PreviewRequest,
+    Problem, ProfileInfo, Saved, Schemas, Skill, SkillSummary, Validation,
 };
 
 /// Errors a backend returns. The router maps them to HTTP statuses.
@@ -78,6 +78,16 @@ pub trait ConfigBackend: Send + Sync + 'static {
     async fn get_projects(&self) -> BackendResult<Document>;
     async fn validate_projects(&self, yaml: &str) -> BackendResult<Validation>;
     async fn save_projects(&self, yaml: &str, note: ChangeNote) -> BackendResult<Saved>;
+    /// Add a project (`project` is one entry of `projects`, in YAML shape)
+    /// or replace the entry named `name`; `project.name` must equal `name`.
+    async fn save_project(
+        &self,
+        name: &str,
+        project: serde_json::Value,
+        note: ChangeNote,
+    ) -> BackendResult<Saved>;
+    /// Remove project `name` from `projects.yaml`.
+    async fn delete_project(&self, name: &str, note: ChangeNote) -> BackendResult<Saved>;
 
     // ---- skills/<name>/SKILL.md ----
     async fn list_skills(&self) -> BackendResult<Vec<SkillSummary>>;
@@ -109,4 +119,11 @@ pub trait ConfigBackend: Send + Sync + 'static {
         file: Option<&str>,
         note: ChangeNote,
     ) -> BackendResult<Saved>;
+
+    // ---- the repository as a whole ----
+    /// Files with problems and recently committed outside edits. The
+    /// default reports nothing.
+    async fn status(&self) -> BackendResult<ConfigStatus> {
+        Ok(ConfigStatus::default())
+    }
 }

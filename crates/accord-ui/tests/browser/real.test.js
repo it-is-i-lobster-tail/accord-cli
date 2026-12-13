@@ -1,0 +1,209 @@
+// Browser test of the web editor against the REAL daemon: `accordd` with a
+// fresh home, the built-in plans written by `accord plan init`, and every
+// change checked in the configuration repository with git.
+//
+//   cargo build -p accordd -p accord
+//   node crates/accord-ui/tests/browser/real.test.js [target/debug dir] [screenshot-dir]
+//
+// Defaults: $CARGO_TARGET_DIR/debug (or target/debug), and screenshots in
+// $UI_SHOTS or ./ui-shots-real. Uses the pre-installed Playwright.
+'use strict';
+
+const { spawn, execFileSync } = require('child_process');
+const path = require('path');
+const fs = require('fs');
+const os = require('os');
+const { chromium } = require('playwright');
+
+const root = path.resolve(__dirname, '../../../..');
+const binDir = process.argv[2]
+  || path.join(process.env.CARGO_TARGET_DIR || path.join(root, 'target'), 'debug');
+const shots = process.argv[3] || process.env.UI_SHOTS || path.join(process.cwd(), 'ui-shots-real');
+fs.mkdirSync(shots, { recursive: true });
+
+let failures = 0;
+let passes = 0;
+function check(cond, what) {
+  if (cond) { passes += 1; console.log(`  ok   ${what}`); } else { failures += 1; console.log(`  FAIL ${what}`); }
+}
+
+const home = fs.mkdtempSync(path.join(os.tmpdir(), 'accord-ui-real-'));
+const cfg = path.join(home, 'config');
+
+function accord(...args) {
+  return execFileSync(path.join(binDir, 'accord'), ['--home', home, ...args], { encoding: 'utf8' });
+}
+function git(...args) {
+  return execFileSync('git', ['-C', cfg, ...args], { encoding: 'utf8' });
+}
+
+async function startDaemon() {
+  const child = spawn(path.join(binDir, 'accordd'), ['--home', home, '--bind', '127.0.0.1:0', '--no-scheduler'],
+    { stdio: ['ignore', 'ignore', 'pipe'] });
+  let err = '';
+  child.stderr.on('data', (d) => { err += d; });
+  const ep = path.join(home, 'endpoint.json');
+  for (let i = 0; i < 300; i += 1) {
+    if (child.exitCode !== null) throw new Error(`accordd exited ${child.exitCode}: ${err}`);
+    if (fs.existsSync(ep)) {
+      try {
+        const { url } = JSON.parse(fs.readFileSync(ep, 'utf8'));
+        const token = fs.readFileSync(path.join(home, 'user.token'), 'utf8').trim();
+        return { child, base: `${url.replace(/\/mcp$/, '')}/ui/`, token };
+      } catch { /* being written */ }
+    }
+    await new Promise((r) => setTimeout(r, 50));
+  }
+  throw new Error(`accordd did not write endpoint.json: ${err}`);
+}
+
+function watch(page, problems) {
+  page.on('console', (m) => { if (m.type() === 'error' || m.type() === 'warning') problems.push(`console ${m.type()}: ${m.text()}`); });
+  page.on('pageerror', (e) => problems.push(`page error: ${e.message}`));
+  page.on('requestfailed', (r) => problems.push(`request failed: ${r.url()}`));
+  page.on('request', (r) => { if (!r.url().startsWith('http://127.0.0.1')) problems.push(`external request: ${r.url()}`); });
+}
+
+async function newPage(browser, scheme, problems) {
+  const ctx = await browser.newContext({ viewport: { width: 1440, height: 900 }, deviceScaleFactor: 2, colorScheme: scheme });
+  const page = await ctx.newPage();
+  watch(page, problems);
+  return page;
+}
+
+async function shot(page, name) {
+  await page.waitForTimeout(250);
+  await page.screenshot({ path: path.join(shots, `${name}.png`) });
+}
+
+async function noToast(page) {
+  await page.waitForFunction(() => !document.querySelector('.toast.show'), null, { timeout: 10000 }).catch(() => {});
+}
+
+(async () => {
+  let daemon = null;
+  let browser = null;
+  const problems = [];
+  try {
+    daemon = await startDaemon();
+    const { base, token } = daemon;
+    console.log(`accordd at ${base} (home ${home})`);
+    accord('plan', 'init');
+    check(git('log', '-1', '--format=%s').includes('built-in plans'), 'accord plan init committed the built-ins');
+    const uiLine = accord('ui').trim();
+    check(uiLine === `${base}#token=${token}`, 'accord ui prints the sign-in URL');
+
+    browser = await chromium.launch();
+    const page = await newPage(browser, 'light', problems);
+
+    console.log('sign in with the fragment');
+    await page.goto(uiLine);
+    await page.getByRole('heading', { name: 'Plans', level: 1 }).waitFor();
+    check(!page.url().includes(token), 'token removed from the address bar');
+    const cards = page.locator('.plan-card');
+    await cards.first().waitFor();
+    check((await cards.count()) === 3, 'three plans (the built-ins) listed');
+    check(await page.locator('.plan-card', { hasText: 'standard' }).getByText('Override').isVisible(), 'standard is an override after init');
+    await shot(page, 'real-plans-list');
+
+    console.log('edit and save a plan');
+    await page.goto(`${base}#/plans/standard`);
+    const yaml = page.getByRole('textbox', { name: 'YAML', exact: true });
+    await yaml.waitFor();
+    await page.waitForFunction(() => document.querySelector('.code-text')?.value.includes('name: standard'));
+    const before = await yaml.inputValue();
+    check(before.startsWith('# Built-in plan "standard"'), 'the file is shown with its comments');
+    const edited = before.replace('max_rounds: 3', 'max_rounds: 4');
+    check(edited !== before, 'found a max_rounds to change');
+    await yaml.fill(edited);
+    await page.waitForFunction(() => !document.querySelector('.page-actions .btn-primary').disabled);
+    await page.getByRole('button', { name: 'Save', exact: true }).click();
+    await page.getByLabel('Message (optional)').fill('Four design rounds');
+    await page.locator('dialog').getByRole('button', { name: 'Save' }).click();
+    await page.locator('.toast.show', { hasText: 'Saved · commit' }).waitFor();
+    check(true, 'saved through the daemon');
+    await shot(page, 'real-plan-saved');
+    const head = git('log', '-1', '--format=%H%n%s%n%b');
+    check(head.includes('Four design rounds'), 'git log has the message');
+    check(/web editor/i.test(head), 'commit records the web editor as the actor');
+    check(fs.readFileSync(path.join(cfg, 'plans', 'standard.yaml'), 'utf8') === edited, 'the file on disk is the saved YAML, comments kept');
+
+    console.log('history');
+    await noToast(page);
+    await page.getByRole('link', { name: 'History' }).click();
+    await page.locator('.commit').first().waitFor();
+    check((await page.locator('.commit .commit-msg').first().textContent()).includes('Update plan standard'), 'the save is first in History');
+    await page.locator('.diff-lines').first().waitFor();
+    check((await page.locator('.detail-pane, main').first().textContent()).includes('Four design rounds'), 'the commit message is shown');
+    const rows = await page.locator('.diff-lines .dl-ctx .dt').allTextContents();
+    check(!rows.some((t) => /^\s*(ndex|index) [0-9a-f]+\.\./.test(t)), 'git headers are not shown as diff lines');
+    check(await page.locator('.dl-add', { hasText: 'max_rounds: 4' }).isVisible(), 'diff shows the added line');
+    await shot(page, 'real-history');
+
+    console.log('roll back');
+    await page.getByLabel('File', { exact: true }).selectOption('plans/standard.yaml');
+    await page.waitForFunction(() => location.hash.includes('file=plans%2Fstandard.yaml'));
+    await page.locator('.commit', { hasText: 'built-in plans' }).click();
+    await page.getByRole('button', { name: 'Roll back to this version' }).click();
+    const dlg = page.locator('dialog');
+    await dlg.getByRole('heading', { name: 'Roll back this file?' }).waitFor();
+    await dlg.getByRole('button', { name: 'Roll back' }).click();
+    await page.locator('.toast.show', { hasText: 'Rolled back' }).waitFor();
+    await page.locator('.commit .commit-msg', { hasText: 'Roll back plans/standard.yaml' }).first().waitFor();
+    check(true, 'rollback shown as a new commit');
+    check(git('log', '-1', '--format=%s').includes('Roll back plans/standard.yaml'), 'git log has the rollback commit');
+    check(fs.readFileSync(path.join(cfg, 'plans', 'standard.yaml'), 'utf8') === before, 'the file is back to the init version');
+    await noToast(page);
+    await shot(page, 'real-rollback');
+
+    console.log('per-project editing');
+    const repoDir = fs.mkdtempSync(path.join(os.tmpdir(), 'accord-ui-repo-'));
+    accord('project', 'set', 'site', '--repo', repoDir, '--plan', 'quick');
+    accord('project', 'set', 'api', '--repo', `${repoDir}-api`, '--plan', 'standard');
+    await page.goto(`${base}#/projects`);
+    await page.locator('.plan-card', { hasText: 'site' }).click();
+    await page.getByLabel('Notes').waitFor();
+    check(await page.getByLabel('Name').evaluate((e) => e.readOnly), 'an existing project\'s name is read-only');
+    await page.getByLabel('Notes').fill('Static site. Content changes only.');
+    await page.waitForFunction(() => !document.querySelector('.page-actions .btn-primary').disabled);
+    await shot(page, 'real-project-edit');
+    await page.getByRole('button', { name: 'Save', exact: true }).click();
+    await page.locator('dialog').getByRole('button', { name: 'Save' }).click();
+    await page.locator('.toast.show', { hasText: 'Saved · commit' }).waitFor();
+    const projects = git('show', 'HEAD:projects.yaml');
+    check(projects.includes('Static site. Content changes only.'), 'projects.yaml has the new notes');
+    check(projects.includes('name: api'), 'the other project is kept');
+    check(/web editor/i.test(git('log', '-1', '--format=%s%n%b')), 'project commit by the web editor');
+    const shown = JSON.parse(accord('project', 'show', 'site'));
+    check(shown.project.notes === 'Static site. Content changes only.', 'accord project show sees the edit');
+
+    console.log('edits made outside Accord');
+    await noToast(page);
+    const broken = before.replace('name: standard', 'name: broken').replace('max_rounds: 3', 'max_rounds: 0');
+    fs.writeFileSync(path.join(cfg, 'plans', 'broken.yaml'), broken);
+    await page.goto(`${base}#/selector`);
+    await page.getByRole('heading', { name: 'Selector', level: 1 }).waitFor();
+    await page.locator('[data-banner="outside"]').waitFor();
+    check((await page.locator('[data-banner="outside"]').textContent()).includes('plans/broken.yaml'), 'outside-edit banner names the file');
+    await page.locator('[data-banner="problems"]').waitFor();
+    check((await page.locator('[data-banner="problems"]').textContent()).includes('plans/broken.yaml'), 'problems-elsewhere banner names the file');
+    check(git('log', '-1', '--format=%s').length > 0 && git('status', '--porcelain').trim() === '', 'the hand edit was committed');
+    await shot(page, 'real-outside-edit');
+
+    console.log('dark');
+    const dark = await newPage(browser, 'dark', problems);
+    await dark.goto(uiLine);
+    await dark.locator('.plan-card').first().waitFor();
+    await shot(dark, 'real-plans-list-dark');
+
+    check(problems.length === 0, `no console errors or external requests${problems.length ? `: ${problems.join(' | ')}` : ''}`);
+  } catch (e) {
+    failures += 1;
+    console.log(`  FAIL ${e.stack || e}`);
+  } finally {
+    if (browser) await browser.close();
+    if (daemon) daemon.child.kill();
+  }
+  console.log(`\n${passes} passed, ${failures} failed; screenshots in ${shots}; home ${home}`);
+  process.exit(failures ? 1 : 0);
+})();

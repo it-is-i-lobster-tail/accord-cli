@@ -20,12 +20,17 @@ mod http;
 mod server;
 pub mod tools;
 
-pub use backend::{AuthError, ServerMeta, ToolBackend, ToolDef, ToolError, codes};
+pub use backend::{
+    AuthError, PromptDef, PromptText, ServerMeta, ToolBackend, ToolDef, ToolError, codes,
+};
 pub use bridge::{
     BridgeError, EndpointResolver, Upstream, run_stdio_bridge, run_stdio_bridge_resolving,
 };
 pub use client::{Client, decode_result, verify_instance};
-pub use http::{BoundServer, HttpOptions, INSTANCE_ROUTE_SUFFIX, ServeError, router, serve_http};
+pub use http::{
+    BoundServer, HttpOptions, INSTANCE_ROUTE_SUFFIX, ServeError, router, serve_http,
+    serve_http_with,
+};
 pub use server::{ToolServer, from_rmcp_tool, to_rmcp_tool};
 
 /// Re-export of the rmcp version this crate is built on.

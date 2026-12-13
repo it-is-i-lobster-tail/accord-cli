@@ -5,8 +5,9 @@ use std::time::Duration;
 use rmcp::{
     ServiceExt,
     model::{
-        CallToolRequestParams, CallToolResult, ClientCapabilities, ClientConfig, Implementation,
-        JsonObject, ProtocolVersion, Tool,
+        CallToolRequestParams, CallToolResult, ClientCapabilities, ClientConfig,
+        GetPromptRequestParams, GetPromptResult, Implementation, JsonObject, Prompt,
+        ProtocolVersion, Tool,
     },
     service::{ClientInitializeError, RoleClient, RunningService, ServiceError},
     transport::{
@@ -128,6 +129,41 @@ impl Client {
 
     pub(crate) async fn list_tools_service(&self) -> Result<Vec<Tool>, ServiceError> {
         self.service.list_all_tools().await
+    }
+
+    /// The prompts visible to this client's identity (raw rmcp prompts).
+    pub async fn list_prompts(&self) -> Result<Vec<Prompt>, ToolError> {
+        self.list_prompts_service()
+            .await
+            .map_err(|e| service_error(&self.url, &e))
+    }
+
+    /// `prompts/get`: the text of the prompt's messages, joined.
+    pub async fn get_prompt(&self, name: &str, args: Value) -> Result<String, ToolError> {
+        let mut params = GetPromptRequestParams::new(name.to_owned());
+        if let Value::Object(m) = args {
+            params = params.with_arguments(m);
+        }
+        let r = self
+            .get_prompt_service(params)
+            .await
+            .map_err(|e| service_error(&self.url, &e))?;
+        Ok(r.messages
+            .iter()
+            .filter_map(|m| m.content.as_text().map(|t| t.text.clone()))
+            .collect::<Vec<_>>()
+            .join("\n\n"))
+    }
+
+    pub(crate) async fn list_prompts_service(&self) -> Result<Vec<Prompt>, ServiceError> {
+        self.service.list_all_prompts().await
+    }
+
+    pub(crate) async fn get_prompt_service(
+        &self,
+        params: GetPromptRequestParams,
+    ) -> Result<GetPromptResult, ServiceError> {
+        self.service.get_prompt(params).await
     }
 
     pub(crate) async fn call_service(

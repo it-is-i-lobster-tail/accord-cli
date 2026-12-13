@@ -726,3 +726,80 @@ async fn unknown_api_routes_are_json_404_behind_auth() {
     assert_eq!(r.status, StatusCode::NOT_FOUND);
     assert_eq!(r.json()["code"], "not_found");
 }
+
+#[tokio::test]
+async fn per_project_save_delete_status_and_agent_order() {
+    let app = app();
+    // Update one project; the others are kept.
+    let r = call(
+        &app,
+        Method::PUT,
+        "/ui/api/projects/website",
+        Some(json!({
+            "project": {"name": "website", "repo": "/Users/me/src/website", "plan": "quick"},
+            "message": "faster"
+        })),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    let p = call(&app, Method::GET, "/ui/api/projects", None)
+        .await
+        .json();
+    let list = p["parsed"]["projects"]
+        .as_array()
+        .expect("projects")
+        .clone();
+    assert_eq!(list.len(), 2);
+    assert_eq!(list[0]["name"], "accord");
+    assert_eq!(list[1]["plan"], "quick");
+
+    // Add, refuse an invalid one (located problem), refuse a name mismatch.
+    let r = call(
+        &app,
+        Method::PUT,
+        "/ui/api/projects/cli",
+        Some(json!({"project": {"name": "cli", "repo": "/src/cli"}})),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    let r = call(
+        &app,
+        Method::PUT,
+        "/ui/api/projects/cli",
+        Some(json!({"project": {"name": "cli", "repo": "/src/cli", "plan": "nope"}})),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(r.json()["problems"][0]["path"], "projects[2].plan");
+    let r = call(
+        &app,
+        Method::PUT,
+        "/ui/api/projects/cli",
+        Some(json!({"project": {"name": "other", "repo": "/src/cli"}})),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+
+    let r = call(&app, Method::DELETE, "/ui/api/projects/cli", None).await;
+    assert_eq!(r.status, StatusCode::OK);
+    let r = call(&app, Method::DELETE, "/ui/api/projects/cli", None).await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND);
+
+    // Status: the memory backend reports no problems or outside edits.
+    let s = call(&app, Method::GET, "/ui/api/status", None).await;
+    assert_eq!(s.status, StatusCode::OK);
+    assert!(s.json()["problems"].is_array(), "{}", s.text());
+    assert!(s.json()["outside_edits"].is_array(), "{}", s.text());
+
+    // Agent order: the server reports the YAML's order, not sorted.
+    let yaml = "version: 1\nname: zz\ndescription: d\nuse_when: u\nacceptance: user\nagents:\n  zed:\n    profile: claude\n  alpha:\n    profile: claude\nphases:\n  - id: write\n    kind: implement\n    agent: zed\n";
+    let v = call(
+        &app,
+        Method::POST,
+        "/ui/api/plans/validate",
+        Some(json!({"yaml": yaml})),
+    )
+    .await
+    .json();
+    assert_eq!(v["agent_order"], json!(["zed", "alpha"]), "{v}");
+}
