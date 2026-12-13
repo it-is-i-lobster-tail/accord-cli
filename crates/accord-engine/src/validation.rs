@@ -22,6 +22,9 @@
 //!   for every required active criterion that lacks current evidence, or
 //!   explains each uncovered one with a finding or question naming it (an
 //!   objective-wide question explains all of them).
+//! * A verify attempt's evidence, `verify.complete` and findings bind to the
+//!   candidate its job is for (the job's subject, which must be `built`),
+//!   not to whatever candidate is current.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
@@ -514,6 +517,48 @@ pub struct Caller<'a> {
     pub persona: Persona,
     /// The reporting assignment (agents only).
     pub assignment: Option<&'a accord_core::Assignment>,
+    /// For a verify attempt: the candidate its job is for (the job's
+    /// subject). Evidence, findings and `verify.complete` of the attempt
+    /// bind to it, not to whatever candidate is current.
+    pub verifies: Option<&'a str>,
+}
+
+/// The candidate a tester change binds to: the verify job's subject (which
+/// must still be `built`), else — callers outside a verify attempt — the
+/// current built candidate.
+fn tester_candidate<'b>(b: &'b Board, who: Caller<'_>) -> Result<&'b accord_board::Candidate> {
+    let Some(id) = who.verifies else {
+        return b
+            .current_candidate()
+            .ok_or_else(|| Error::gate("there is no current built candidate"));
+    };
+    let Some(c) = b.candidate_by_id(id) else {
+        return Err(Error::not_found(format!(
+            "candidate {id} of this verification not found"
+        )));
+    };
+    if c.state != CandidateState::Built {
+        return Err(Error::gate(format!(
+            "candidate {id} of this verification is {}, not built",
+            c.state
+        )));
+    }
+    Ok(c)
+}
+
+/// Whether evidence is for the current revision of an active criterion and
+/// for `cand` (ID and commit).
+fn evidence_current_on(
+    b: &Board,
+    e: &accord_board::Evidence,
+    cand: &accord_board::Candidate,
+) -> bool {
+    b.criterion_by_id(&e.data.criterion.id).is_some_and(|c| {
+        c.state == CriterionState::Active
+            && c.rec.rev == e.data.criterion.rev
+            && e.data.candidate_id == cand.rec.id
+            && e.data.candidate_commit == cand.data.commit
+    })
 }
 
 /// `approval.submit`: target at its current rev, the right judge for the
@@ -900,12 +945,10 @@ pub fn evidence_record(b: &Board, who: Caller<'_>, p: &EvidenceRecord) -> Result
             c.rec.id, c.rec.rev, p.criterion_rev
         )));
     }
-    let Some(cand) = b.current_candidate() else {
-        return Err(Error::gate("there is no current built candidate"));
-    };
+    let cand = tester_candidate(b, who)?;
     if !p.candidate_id.is_empty() && p.candidate_id != cand.rec.id {
         return Err(Error::gate(format!(
-            "candidate {} is not the current built candidate ({})",
+            "candidate {} is not the candidate under verification ({})",
             p.candidate_id, cand.rec.id
         )));
     }
@@ -933,9 +976,7 @@ pub fn evidence_record(b: &Board, who: Caller<'_>, p: &EvidenceRecord) -> Result
 /// evidence from this attempt, or is named by a finding or question of this
 /// attempt (an objective-wide question explains all).
 pub fn verify_complete(b: &Board, who: Caller<'_>, created: &[String]) -> Result<()> {
-    let Some(cand) = b.current_candidate() else {
-        return Err(Error::gate("there is no current built candidate"));
-    };
+    let cand = tester_candidate(b, who)?;
     permission::check_tester(who.assignment, &cand.rec.id)?;
     let mine = |id: &String| created.contains(id);
     let mut evidenced: BTreeSet<&str> = BTreeSet::new();
@@ -959,7 +1000,7 @@ pub fn verify_complete(b: &Board, who: Caller<'_>, created: &[String]) -> Result
         let earlier = b
             .evidence_for(&c.rec.id)
             .iter()
-            .any(|e| !mine(&e.rec.id) && b.evidence_current(e));
+            .any(|e| !mine(&e.rec.id) && evidence_current_on(b, e, cand));
         if earlier || wide || explained.contains(c.rec.id.as_str()) {
             continue;
         }
@@ -976,8 +1017,10 @@ pub fn verify_complete(b: &Board, who: Caller<'_>, created: &[String]) -> Result
 
 // ---------------------------------------------------------------- findings, questions, exceptions
 
-/// `finding.open`: title; active criteria; an existing task.
-pub fn finding_open(b: &Board, p: &FindingOpen, source: &str) -> Result<Finding> {
+/// `finding.open`: title; active criteria; an existing task. The finding's
+/// candidate is the one a verify attempt is for (`who.verifies`), else the
+/// current built candidate (if any).
+pub fn finding_open(b: &Board, who: Caller<'_>, p: &FindingOpen, source: &str) -> Result<Finding> {
     if blank(&p.title) {
         return Err(Error::invalid("finding title is required"));
     }
@@ -1000,10 +1043,13 @@ pub fn finding_open(b: &Board, p: &FindingOpen, source: &str) -> Result<Finding>
         severity: p.severity,
         criteria: p.criteria.clone(),
         task_id: p.task_id.clone(),
-        candidate_id: b
-            .current_candidate()
-            .map(|c| c.rec.id.clone())
-            .unwrap_or_default(),
+        candidate_id: match who.verifies {
+            Some(id) => id.to_owned(),
+            None => b
+                .current_candidate()
+                .map(|c| c.rec.id.clone())
+                .unwrap_or_default(),
+        },
         source: source.to_owned(),
         corrective_task_id: String::new(),
         question_id: String::new(),

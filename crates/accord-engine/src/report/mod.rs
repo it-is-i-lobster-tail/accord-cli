@@ -24,7 +24,11 @@
 //! Any error rolls back everything. An attempt may send several reports;
 //! the first accepted one containing a terminal op of its job kind is
 //! recorded as the attempt's terminal report
-//! ([`crate::Engine::attempt_terminal`]).
+//! ([`crate::Engine::attempt_terminal`]). After it, the attempt is done:
+//! any further report of the attempt that is not an exact replay of an
+//! earlier one is refused with `gate` ("this job is already complete;
+//! stop"), whatever its ops. Until it, advance defers the attempt's partial
+//! results (see [`crate::workflow`]).
 //!
 //! The per-attempt bookkeeping (requests, records created, blocking
 //! findings opened, terminal request) is kept in the store's meta table
@@ -270,6 +274,20 @@ pub(crate) fn report(inner: &Inner, who: &Identity, mut req: ReportRequest) -> R
             }
             return Ok((r, None));
         }
+        // One terminal result per attempt: once the attempt's terminal
+        // report was accepted, anything but an exact replay is refused.
+        let mut log = match &agent {
+            Some(a) => Some(attempt_log(tx, &a.attempt.id)?),
+            None => None,
+        };
+        if let (Some(a), Some(l)) = (&agent, &log)
+            && let Some(t) = &l.terminal
+        {
+            return Err(Error::gate(format!(
+                "this job is already complete; stop (attempt {} delivered its result in report {t}; only an exact replay of an earlier call is accepted)",
+                a.attempt.id
+            )));
+        }
         let start = tx.max_seq()?;
         // 3. The persona matrix and job kind do not depend on board state:
         // a forbidden op is forbidden whatever its payload.
@@ -281,10 +299,6 @@ pub(crate) fn report(inner: &Inner, who: &Identity, mut req: ReportRequest) -> R
         let mut w = Wtx::new(inner, tx, req.request_id.clone(), actor.clone());
         w.agent = agent.clone();
         resolve_objective(&mut w, &req)?;
-        let mut log = match &agent {
-            Some(a) => Some(attempt_log(w.rtx(), &a.attempt.id)?),
-            None => None,
-        };
         let mut blocking_here = Vec::new();
         if req.changes.len() == 1 && req.changes[0].op == Op::ObjectiveCreate {
             ops::apply(&mut w, 0, &req.changes[0])?;
@@ -316,13 +330,28 @@ pub(crate) fn report(inner: &Inner, who: &Identity, mut req: ReportRequest) -> R
                 let mut created = log.as_ref().map(|l| l.records.clone()).unwrap_or_default();
                 created.extend(w.created.iter().cloned());
                 let asg = w.assignment().cloned();
+                let verifies = w.verify_subject();
                 let who = validation::Caller {
                     persona: actor.persona,
                     assignment: asg.as_ref(),
+                    verifies: verifies.as_deref(),
                 };
                 validation::verify_complete(&b, who, &created)
                     .map_err(|e| with_change_index(e, i, Op::VerifyComplete))?;
             }
+        }
+        // The attempt log is written before advance runs: advance defers
+        // the partial results of an attempt that has not delivered its
+        // terminal report yet, and acts on them once it has.
+        if let (Some(a), Some(l)) = (&agent, log.as_mut()) {
+            l.requests.push(req.request_id.clone());
+            l.records.extend(w.created.iter().cloned());
+            l.blocking.extend(blocking_here);
+            let terminal = terminal_ops(a.job.kind);
+            if req.changes.iter().any(|c| terminal.contains(&c.op)) {
+                l.terminal = Some(req.request_id.clone());
+            }
+            put_attempt_log(w.tx, &a.attempt.id, l)?;
         }
         // 6. Derive and advance.
         w.settle()?;
@@ -346,7 +375,6 @@ pub(crate) fn report(inner: &Inner, who: &Identity, mut req: ReportRequest) -> R
             cursor: 0,
         };
         let obj = w.obj_id.clone();
-        let created = std::mem::take(&mut w.created);
         drop(w);
         let cur = ack(tx, agent.as_ref(), &req, &obj)?;
         if cur >= 0 {
@@ -355,16 +383,6 @@ pub(crate) fn report(inner: &Inner, who: &Identity, mut req: ReportRequest) -> R
         let json = serde_json::to_string(&r)
             .map_err(|e| Error::internal(format!("encode receipt: {e}")))?;
         tx.put_receipt(&req.request_id, &actor_s, &hash, &json)?;
-        if let (Some(a), Some(l)) = (&agent, log.as_mut()) {
-            l.requests.push(req.request_id.clone());
-            l.records.extend(created);
-            l.blocking.extend(blocking_here);
-            let terminal = terminal_ops(a.job.kind);
-            if l.terminal.is_none() && req.changes.iter().any(|c| terminal.contains(&c.op)) {
-                l.terminal = Some(req.request_id.clone());
-            }
-            put_attempt_log(tx, &a.attempt.id, l)?;
-        }
         let c = committed(tx, start, &obj)?;
         Ok((r, c))
     })

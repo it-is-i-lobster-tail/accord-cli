@@ -6,6 +6,7 @@ use accord_core::record::{
     QuestionState, Route, Severity, Task, TaskState,
 };
 use accord_core::{EventType, Result};
+use std::collections::HashSet;
 
 use super::{answer_text, bound_options, grants};
 use crate::wtx::{COORDINATOR, Wtx};
@@ -76,7 +77,13 @@ impl Wtx<'_, '_> {
     /// A build_failed candidate, or a failed required criterion with no
     /// blocking finding about it on that candidate, gets a coordinator
     /// blocking code finding so a failing check always routes.
-    pub(crate) fn auto_findings(&mut self, b: &Board) -> Result<bool> {
+    ///
+    /// Failing evidence that is still `deferred` (its attempt has not
+    /// delivered its terminal report) derives nothing yet; once it is
+    /// processed, a blocking finding on the same candidate naming the
+    /// criterion — whoever opened it, e.g. the tester itself — makes the
+    /// coordinator's finding unnecessary (one failure, one finding).
+    pub(crate) fn auto_findings(&mut self, b: &Board, deferred: &HashSet<String>) -> Result<bool> {
         if let Some(c) = b.candidates().last()
             && c.state == CandidateState::BuildFailed
             && !b.findings().iter().any(|f| f.data.candidate_id == c.rec.id)
@@ -98,6 +105,13 @@ impl Wtx<'_, '_> {
         };
         for cs in b.acceptance() {
             if !cs.required || cs.status != CriterionStatus::Failed || cs.excepted {
+                continue;
+            }
+            if cs
+                .evidence_id
+                .as_ref()
+                .is_some_and(|id| deferred.contains(id))
+            {
                 continue;
             }
             let found = b.findings().iter().any(|f| {
@@ -133,15 +147,16 @@ impl Wtx<'_, '_> {
         Ok(false)
     }
 
-    /// Routes one open blocking finding not covered by an exception.
-    /// Non-blocking findings stay open for the user.
-    pub(crate) fn route_findings(&mut self, b: &Board) -> Result<bool> {
+    /// Routes one open blocking finding not covered by an exception and not
+    /// `deferred` (opened by an attempt that has not delivered its terminal
+    /// report). Non-blocking findings stay open for the user.
+    pub(crate) fn route_findings(&mut self, b: &Board, deferred: &HashSet<String>) -> Result<bool> {
         let cfg = self.config()?;
         for f in b.findings() {
             if f.state != FindingState::Open || f.data.severity != Severity::Blocking {
                 continue;
             }
-            if b.exception_covering(&f.rec.id).is_some() {
+            if b.exception_covering(&f.rec.id).is_some() || deferred.contains(&f.rec.id) {
                 continue;
             }
             let mut d = f.data.clone();
@@ -286,8 +301,13 @@ impl Wtx<'_, '_> {
         Ok(())
     }
 
-    /// Resolves routed findings whose corrective work is done.
-    pub(crate) fn resolve_findings(&mut self, b: &Board) -> Result<bool> {
+    /// Resolves routed findings whose corrective work is done (judged on
+    /// evidence that is not `deferred`).
+    pub(crate) fn resolve_findings(
+        &mut self,
+        b: &Board,
+        deferred: &HashSet<String>,
+    ) -> Result<bool> {
         for f in b.findings() {
             if f.state != FindingState::Routed {
                 continue;
@@ -310,8 +330,13 @@ impl Wtx<'_, '_> {
                         continue;
                     }
                     let pass = d.criteria.iter().all(|cid| {
-                        b.criterion_acceptance(cid)
-                            .is_none_or(|cs| cs.status == CriterionStatus::Satisfied)
+                        b.criterion_acceptance(cid).is_none_or(|cs| {
+                            cs.status == CriterionStatus::Satisfied
+                                && !cs
+                                    .evidence_id
+                                    .as_ref()
+                                    .is_some_and(|id| deferred.contains(id))
+                        })
                     });
                     if !pass {
                         continue;

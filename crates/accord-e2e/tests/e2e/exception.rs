@@ -142,14 +142,28 @@ fn failed_check_blocks_readiness_despite_approvals() {
             j.kind
         );
     }
-    // Any outcome counts: the first run ends in an error because of the bug
-    // shown by `defect::bug_tester_blocked_after_failing_evidence`.
-    let n = e.trace().iter().filter(|t| t.job == "verify").count();
+    // Each candidate was verified once, by a run that completed.
+    let ver: Vec<_> = e
+        .trace()
+        .into_iter()
+        .filter(|t| t.job == "verify")
+        .collect();
     chk!(
         s,
-        n == 2,
-        "want 2 verifications (candidates 1 and 2), got {n}"
+        ver.len() == 2 && ver.iter().all(|t| t.mode == "ok"),
+        "want 2 completed verifications (candidates 1 and 2), got {:?}",
+        ver.iter().map(|t| &t.mode).collect::<Vec<_>>()
     );
+    for j in e.jobs_of("verify") {
+        chk!(
+            s,
+            j.state.as_str() == "succeeded" && j.attempts_used() == 1,
+            "verify job {} is {} after {} attempt(s)",
+            j.id,
+            j.state,
+            j.attempts_used()
+        );
+    }
     let fv = e.view("findings");
     chk!(
         s,

@@ -653,11 +653,16 @@ impl Harness {
             .exec(|tx| {
                 let now = tx.now();
                 let key = format!("fake:{}:{n}", self.name);
+                // A verify attempt binds to its job's subject (the candidate).
+                let subject = match kind {
+                    JobKind::Verify => tx.get_assignment(assignment_id)?.subject_id,
+                    _ => format!("fake-subject-{n}"),
+                };
                 let job = Job {
                     id: ids::job_id(&key),
                     objective_id: FAKE_OBJECTIVE.into(),
                     kind,
-                    subject_id: format!("fake-subject-{n}"),
+                    subject_id: subject,
                     subject_rev: 0,
                     round: 0,
                     dedupe_key: key,

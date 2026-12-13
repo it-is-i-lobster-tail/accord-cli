@@ -35,6 +35,32 @@ Consequences:
   evidence batch + `verify.complete`). An attempt succeeds when its terminal
   report was accepted; a process that exits without one is retried with
   "you did not submit a result" feedback.
+  - *Partial results wait.* While a job's latest attempt has not delivered
+    its terminal report, `advance` does not act on what the job's attempts
+    reported so far: their blocking findings are not routed, their evidence
+    derives no coordinator finding and resolves nothing, so no corrective
+    task is created and the candidate under verification stays current.
+    Everything is processed in the `advance` of the terminal report, or as
+    soon as the job stops being queued/running (succeeded, failed for good,
+    cancelled). An attempt that ends without a terminal report and is
+    retried (retry, rejected, abandoned) keeps its results deferred until the
+    retry's terminal report, so they cannot make the retry impossible; the
+    queued verify job keeps its key and its input lists only the criteria
+    still lacking current evidence. Evidence is immutable and stays recorded.
+    Questions are not deferred (they only hold new work).
+  - *Tester changes bind to the job's candidate* (the verify job's subject,
+    which must be `built`), not to whatever is current: evidence,
+    `verify.complete` and the candidate of the tester's `finding.open`. The
+    coordinator's "Required criterion X fails on candidate C" finding is
+    derived only once the evidence is processed, and only if no blocking
+    finding on C already names X, whoever opened it: one failure, one
+    finding, one corrective task.
+  - *One terminal result per attempt.* After an attempt's terminal report is
+    accepted, any further report of that attempt that is not an exact replay
+    of an earlier request is refused with `gate` ("this job is already
+    complete; stop"), for every job kind (design's `section.put/remove`
+    belong in the same report as `baseline.propose`; evidence before
+    `verify.complete`).
 - **Request IDs.** Tools take an optional `request_id`. When a worker omits
   it, the service derives one from (attempt, tool, canonical arguments), so an
   accidental duplicate call replays the receipt instead of applying twice.

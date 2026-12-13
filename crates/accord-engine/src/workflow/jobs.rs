@@ -14,6 +14,11 @@
 //! | review | `review:<task>:<commit>[:a<answers>]` |
 //! | integrate | `integrate:<obj>:<hash16(task@commit,…)>:<candidates>` |
 //! | verify | `verify:<candidate>:<hash16(criterion@rev,…)>` |
+//!
+//! A queued or running verify job for the current candidate keeps being the
+//! wanted one (its key is reused) while its attempts' partial evidence
+//! changes the lacking set; a queued retry's input lists only the criteria
+//! still lacking current evidence.
 
 use accord_board::{Board, Task};
 use accord_core::record::{
@@ -483,12 +488,27 @@ impl Wtx<'_, '_> {
                         let (_, od) = self.objective()?;
                         let env = accord_core::config::verification_env_name(od.overrides.as_ref())
                             .to_owned();
+                        // A live verify job for this candidate stays the
+                        // wanted one while partial evidence of its attempts
+                        // changes what is lacking: a retry covers the rest.
+                        let key = b
+                            .jobs()
+                            .iter()
+                            .find(|j| {
+                                j.kind == JobKind::Verify
+                                    && j.subject_id == cc.rec.id
+                                    && matches!(j.state, JobState::Queued | JobState::Running)
+                            })
+                            .map_or_else(
+                                || format!("verify:{}:{}", cc.rec.id, ids::hash16(sigs.join(","))),
+                                |j| j.dedupe_key.clone(),
+                            );
                         wants.push(Want {
                             kind: JobKind::Verify,
                             subject: cc.rec.id.clone(),
                             subject_rev: cc.rec.rev,
                             round: 1,
-                            key: format!("verify:{}:{}", cc.rec.id, ids::hash16(sigs.join(","))),
+                            key,
                             asg_subject: cc.rec.id.clone(),
                             fresh: true,
                             input: obj(vec![
@@ -538,6 +558,14 @@ impl Wtx<'_, '_> {
         for wt in wants {
             if let Ok(j) = self.tx.get_job_by_dedupe_key(&wt.key) {
                 match j.state {
+                    // A queued verify retry carries what is still lacking.
+                    JobState::Queued
+                        if j.kind == JobKind::Verify && j.input.as_ref() != Some(&wt.input) =>
+                    {
+                        let mut j = j;
+                        j.input = Some(wt.input);
+                        self.tx.update_job(&j)?;
+                    }
                     JobState::Cancelled => self.requeue_job(j, true)?,
                     JobState::Succeeded => {
                         let since = self.last_attempt_start(&j)?;

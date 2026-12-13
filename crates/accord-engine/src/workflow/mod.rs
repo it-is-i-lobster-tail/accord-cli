@@ -20,6 +20,12 @@
 //!    objective-wide question or open questions with no active job; blocked
 //!    when an assignment is impossible; else active).
 //!
+//! Partial results wait: the records created by the attempts of a live job
+//! whose latest attempt has not delivered its terminal report are
+//! [deferred](Wtx::deferred_records) — not routed, deriving no automatic
+//! finding and resolving nothing — until that terminal report (or until
+//! the job is no longer queued or running).
+//!
 //! Bounds (design rounds, plan rounds, review cycles, correction rounds)
 //! escalate to the user with `continue` / `stop` options; each `continue`
 //! grants another full bound.
@@ -34,6 +40,9 @@ use accord_core::record::{
 };
 use accord_core::{EventType, JobState, Kind, Persona, Result};
 
+use std::collections::HashSet;
+
+use crate::report::attempt_log;
 use crate::wtx::{COORDINATOR, Wtx};
 
 pub(crate) use jobs::grants;
@@ -235,7 +244,11 @@ impl Wtx<'_, '_> {
             self.cancel_queued_jobs("objective is complete")?;
             return Ok(false);
         }
-        if self.auto_findings(b)? || self.route_findings(b)? || self.resolve_findings(b)? {
+        let deferred = self.deferred_records()?;
+        if self.auto_findings(b, &deferred)?
+            || self.route_findings(b, &deferred)?
+            || self.resolve_findings(b, &deferred)?
+        {
             return Ok(true);
         }
         if self.task_questions(b)? {
@@ -244,7 +257,45 @@ impl Wtx<'_, '_> {
         if b.objective_wide_question_open() {
             return Ok(false);
         }
-        self.job_phase(b)
+        if self.job_phase(b)? {
+            return Ok(true);
+        }
+        // A job the phase cancelled releases its deferred results: go round
+        // again so they are processed in this transaction.
+        Ok(!deferred.is_empty() && self.deferred_records()? != deferred)
+    }
+
+    /// The records whose effects advance holds back: everything created by
+    /// the attempts of a live (queued or running) job of the objective whose
+    /// latest attempt has not delivered its terminal report. A job's partial
+    /// results are acted on once its terminal report is accepted (in that
+    /// report's advance), or once the job stops being live (succeeded,
+    /// failed or cancelled). An attempt that ends without a terminal report
+    /// and is retried (retry, rejected, abandoned) keeps its partial results
+    /// deferred until the retry delivers its terminal report, so acting on
+    /// them cannot make the retry impossible; a job that fails for good has
+    /// them processed at once.
+    pub(crate) fn deferred_records(&self) -> Result<HashSet<String>> {
+        let mut out = HashSet::new();
+        for j in self.tx.list_jobs(&self.obj_id)? {
+            if !matches!(j.state, JobState::Queued | JobState::Running) {
+                continue;
+            }
+            let mut attempts = self.tx.list_attempts_by_job(&j.id)?;
+            attempts.sort_by_key(|a| a.n);
+            let mut logs = Vec::with_capacity(attempts.len());
+            for a in &attempts {
+                logs.push(attempt_log(self.rtx(), &a.id)?);
+            }
+            if logs.last().is_none_or(|l| l.terminal.is_some()) {
+                continue;
+            }
+            // The attempts since the job's last terminal report.
+            for l in logs.iter().rev().take_while(|l| l.terminal.is_none()) {
+                out.extend(l.records.iter().cloned());
+            }
+        }
+        Ok(out)
     }
 
     // ------------------------------------------------------------ questions

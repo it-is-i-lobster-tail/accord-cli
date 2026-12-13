@@ -384,8 +384,9 @@ fn milestone4(tester_files_finding: bool) {
             );
         }
     }
-    // Verification ran twice, each time in a new session. (Any outcome of the
-    // first run counts: see `bug_tester_blocked_after_failing_evidence`.)
+    // Verification ran twice, each time in a new session, and each run
+    // completed: the first one recorded evidence for every criterion on
+    // candidate 1 (including the failure) and finished its verification.
     let ver: Vec<_> = e
         .trace()
         .into_iter()
@@ -406,6 +407,42 @@ fn milestone4(tester_files_finding: bool) {
         "verify results should go from failing to passing: {:?} then {:?}",
         ver[0].result,
         ver[1].result
+    );
+    chk!(
+        s,
+        ver.iter().all(|t| t.mode == "ok"),
+        "every tester run must complete: {:?}",
+        ver.iter().map(|t| &t.mode).collect::<Vec<_>>()
+    );
+    let on_cand1 = records_of(&snap, "evidence")
+        .iter()
+        .filter(|r| r.data.s("candidate_id") == cand1)
+        .count();
+    chk!(
+        s,
+        on_cand1 == 3,
+        "want evidence for all 3 criteria on candidate 1 from its one verification, got {on_cand1}"
+    );
+    // One failure ⇒ one blocking finding ⇒ one corrective task.
+    let findings = records_of(&snap, "finding");
+    chk!(
+        s,
+        findings.len() == 1,
+        "want exactly one finding, got {}: {:?}",
+        findings.len(),
+        findings
+            .iter()
+            .map(|f| f.data.s("title"))
+            .collect::<Vec<_>>()
+    );
+    let fixes = records_of(&snap, "task")
+        .iter()
+        .filter(|t| !t.data.s("corrects_finding").is_empty())
+        .count();
+    chk!(
+        s,
+        fixes == 1,
+        "want exactly one corrective task, got {fixes}"
     );
 
     // ---- History is intact.
@@ -518,19 +555,25 @@ fn milestone4(tester_files_finding: bool) {
     // Jobs: every job succeeded; the run created 2 verify and 2 integrate jobs.
     let mut kinds: BTreeMap<String, usize> = BTreeMap::new();
     let act = e.activity();
-    let first_verify = act
-        .jobs
-        .iter()
-        .filter(|j| j.kind.as_str() == "verify")
-        .min_by_key(|j| j.created_at)
-        .map(|j| j.id.clone());
     for j in &act.jobs {
         *kinds.entry(j.kind.as_str().to_owned()).or_default() += 1;
-        // The first verification may be cancelled by the coordinator's reaction
-        // to its own failing evidence (see `bug_tester_blocked_after_failing_evidence`).
-        let ok = j.state.as_str() == "succeeded"
-            || (Some(&j.id) == first_verify.as_ref() && j.state.as_str() == "cancelled");
-        chk!(s, ok, "job {} ({}) {}", j.id, j.kind, j.state);
+        chk!(
+            s,
+            j.state.as_str() == "succeeded",
+            "job {} ({}) {}",
+            j.id,
+            j.kind,
+            j.state
+        );
+        if j.kind.as_str() == "verify" {
+            chk!(
+                s,
+                j.attempts_used() == 1,
+                "verify job {} took {} attempts",
+                j.id,
+                j.attempts_used()
+            );
+        }
     }
     let k = |n: &str| kinds.get(n).copied().unwrap_or(0);
     chk!(
@@ -549,11 +592,12 @@ fn milestone4_cross_component_defect() {
 }
 
 /// The same flow when the tester, as its prompt tells it, records the failing
-/// evidence and then opens a blocking finding for it. PRODUCT BUG (see the
-/// report): the coordinator reacts to the failing evidence at once, opens its
-/// own finding and corrective task; the tester's finding then lacks
-/// `candidate_id` (the candidate is no longer current) so it is not seen as a
-/// duplicate and gets a second corrective task.
+/// evidence and then opens a blocking finding for it. Regression test for a
+/// former bug: the coordinator reacted to the failing evidence at once,
+/// opened its own finding and corrective task, and the tester's finding
+/// (lacking `candidate_id`) got a second corrective task. Now the attempt's
+/// partial results wait for its terminal report, the tester's finding names
+/// the candidate under verification, and it is the only finding.
 #[test]
 fn bug_milestone4_tester_finding_duplicates_coordinator_finding() {
     milestone4(true);
@@ -595,12 +639,12 @@ fn corrective_task_builds_on_candidate() {
 
 /// The tester records failing evidence for the first criterion (all
 /// criteria are verified on the same candidate, so it must be able to record
-/// the rest and complete its verification). PRODUCT BUG (see the report): the
-/// coordinator reacts to the failing evidence at once, opens a finding and a
-/// corrective task, which makes the candidate non-current while the tester is
-/// still working: its remaining `accord_record_evidence` calls and its
-/// `accord_complete_verification` are rejected ("there is no current built
-/// candidate"), its attempt fails and its job is cancelled.
+/// the rest and complete its verification). Regression test for a former
+/// bug: the coordinator reacted to the failing evidence at once, opened a
+/// finding and a corrective task, which made the candidate non-current while
+/// the tester was still working, so its remaining `accord_record_evidence`
+/// calls and its `accord_complete_verification` were rejected ("there is no
+/// current built candidate").
 #[test]
 fn bug_tester_blocked_after_failing_evidence() {
     let mut sc = defect_scenario();

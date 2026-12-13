@@ -128,9 +128,13 @@ events with `seq > cursor` ascending, limited; it never writes.
   and listed with its approved commit. Previous candidates → `superseded`
   (only a newer `candidate.record` supersedes a candidate; a candidate that
   stops being current because of new work stays `built`).
-- `evidence.record`: tester; criterion must be active; candidate must be the
-  current `built` candidate. Evidence is immutable.
-- `finding.open`: anyone. Routed by `advance`.
+- `evidence.record`: tester; criterion must be active; candidate is the one
+  the verify job is for (its subject) and must be `built`. Evidence is
+  immutable.
+- `finding.open`: anyone. Routed by `advance`. A tester's finding names the
+  verify job's candidate.
+- After an attempt's terminal report is accepted, any other report of that
+  attempt (not an exact replay) is refused with `gate`.
 - `question.answer`, `exception.accept`, `finding.dismiss`,
   `finding.resolve`, `job.retry`, pause/resume/cancel: user only.
 - No op lets an agent remove a criterion or lower `Check`.
@@ -152,6 +156,17 @@ It does nothing when the objective is paused, cancelled, failed or completed,
 and creates no new jobs while an objective-wide question is open
 (`waiting_input`).
 
+An attempt may report several times; its partial results are not acted on
+until it delivers its terminal report. While a queued or running job's
+latest attempt has no accepted terminal report, the records its attempts
+created are *deferred*: their blocking findings are not routed (step 7),
+their evidence derives no automatic finding and resolves no finding, so the
+candidate under verification is not made non-current. They are processed in
+the `advance` of the terminal report, or once the job is no longer queued or
+running. A retried attempt (no terminal report) keeps them deferred until the
+retry's terminal report; the live verify job keeps its key and its queued
+input lists only the criteria still lacking current evidence.
+
 1. **Research** — no brief → job `research`.
 2. **Design** — brief exists, no current approved baseline:
    - no baseline, or latest is `challenged`/`superseded` → job `design`
@@ -172,7 +187,9 @@ and creates no new jobs while an objective-wide question is open
 6. **Verification** — current candidate `built` with required criteria
    lacking current evidence → job `verify` with a NEW tester assignment
    (fresh session). `build_failed` → coordinator opens a blocking `code`
-   finding.
+   finding. A failing required criterion (evidence no longer deferred) with
+   no blocking finding on that candidate naming it, by anyone → coordinator
+   opens one blocking `code` finding for it.
 7. **Findings** (open → routed):
    - `code` → coordinator creates a corrective task (`pending`,
      `corrects_finding` set, criteria copied, no deps, `base_commit` = the

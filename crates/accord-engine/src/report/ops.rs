@@ -76,9 +76,11 @@ impl Wtx<'_, '_> {
 pub(crate) fn apply(w: &mut Wtx<'_, '_>, i: usize, ch: &Change) -> Result<()> {
     let actor = w.actor_string();
     let asg = w.assignment().cloned();
+    let verifies = w.verify_subject();
     let caller = Caller {
         persona: w.actor.persona,
         assignment: asg.as_ref(),
+        verifies: verifies.as_deref(),
     };
     match ch.op {
         Op::ObjectiveCreate => {
@@ -442,7 +444,7 @@ pub(crate) fn apply(w: &mut Wtx<'_, '_>, i: usize, ch: &Change) -> Result<()> {
             require_no_id(ch)?;
             let p: FindingOpen = ch.decode()?;
             let b = w.board()?;
-            let f = validation::finding_open(&b, &p, &actor)?;
+            let f = validation::finding_open(&b, caller, &p, &actor)?;
             let id = w.change_id(Kind::Finding, i, 0);
             w.create(
                 &id,

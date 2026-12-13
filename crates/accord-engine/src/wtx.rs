@@ -109,6 +109,14 @@ impl<'a, 't> Wtx<'a, 't> {
         self.agent.as_ref().map(|a| &a.assignment)
     }
 
+    /// The candidate a reporting verify attempt is for (its job's subject).
+    pub(crate) fn verify_subject(&self) -> Option<String> {
+        self.agent
+            .as_ref()
+            .filter(|a| a.job.kind == accord_core::JobKind::Verify)
+            .map(|a| a.job.subject_id.clone())
+    }
+
     /// The deterministic ID of the `sub`-th record created by change `i`.
     pub(crate) fn change_id(&self, kind: Kind, i: usize, sub: usize) -> String {
         ids::change_id(kind, &self.req_id, i, sub)

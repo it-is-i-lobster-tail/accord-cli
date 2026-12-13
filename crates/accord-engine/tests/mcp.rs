@@ -247,8 +247,13 @@ fn multiple_reports_per_attempt_and_terminal_marker() {
         h.eng.attempt_terminal(&c.attempt.id).expect("t").as_deref(),
         Some("r-3")
     );
-    // More reports after the terminal one are accepted; the marker stays.
-    agent_report(&mut h, &c.who, "r-4", vec![nb_finding("afterthought")]).expect("r4");
+    // One terminal result per attempt: a further report after the terminal
+    // one is refused (gate); the marker stays.
+    let e = want_code(
+        agent_report(&mut h, &c.who, "r-4", vec![nb_finding("afterthought")]),
+        Code::Gate,
+    );
+    assert!(e.message.contains("already complete"), "{}", e.message);
     assert_eq!(
         h.eng.attempt_terminal(&c.attempt.id).expect("t").as_deref(),
         Some("r-3")
@@ -257,10 +262,10 @@ fn multiple_reports_per_attempt_and_terminal_marker() {
         .eng
         .query(|tx| accord_engine::report::attempt_log(tx, &c.attempt.id))
         .expect("log");
-    assert_eq!(log.requests, vec!["r-1", "r-3", "r-4"]);
+    assert_eq!(log.requests, vec!["r-1", "r-3"]);
     h.finish(&c, OutcomeKind::Succeeded, "", "");
     assert_eq!(h.job(&j.id).state, JobState::Succeeded);
-    assert_eq!(h.board().findings().len(), 2);
+    assert_eq!(h.board().findings().len(), 1);
     h.run_all();
     assert_eq!(
         h.obj_state().0,
