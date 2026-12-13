@@ -209,6 +209,151 @@ phases:
 - The web editor has a Kinds section in the plan form; the kind menu of a
   phase lists built-in and custom kinds.
 
+### Data passed between phases
+
+Phases exchange structured, typed data. Nothing is handed on as free prose
+alone: every phase result is a record whose fields have declared types, the
+service validates them when the result is submitted, and a result that does
+not match is refused with the path of each problem.
+
+```yaml
+phases:
+  - id: threats
+    kind: threat-model
+    agent: security
+    outputs:                       # fields the author must submit, besides what the kind produces
+      risk_level:   {type: enum, values: [low, medium, high, critical]}
+      breaking:     {type: bool}
+      entry_points: {type: list, of: file-path, max_items: 50}
+      tracker:      {type: url, required: false}
+      notes:        {type: text, required: false}
+  - id: implement
+    kind: implement
+    agent: implementer
+    inputs: [objective, criteria, design, threats.risk_level, threats.entry_points]
+    outputs:
+      migration_needed: {type: bool}
+      pr:               {type: pr, required: false}
+```
+
+| type | value | checked |
+|---|---|---|
+| `bool`, `int`, `float` | JSON boolean / number | `min`, `max` |
+| `str` | one line | `max_len`, `pattern` |
+| `text` | Markdown | `max_len` |
+| `enum` | one of `values` | membership |
+| `url` | absolute `http`/`https` URL | parses; no credentials in it |
+| `file-path` | path inside the repository | relative, no `..`; `exists: true` also checks the worktree |
+| `repo-name` | `owner/name` | pattern |
+| `branch-name` | Git branch | valid ref name |
+| `worktree-name` | Accord worktree | name rule |
+| `commit` | commit id | hex; exists in the repository |
+| `pr` | `{repo, number, url, title?, state?, head?, base?}` | field types above; `state` one of open, closed, merged |
+| `list` | array `of` one type | `min_items`, `max_items` |
+| `object` | `fields` of the types above | each field |
+
+- Every field is required unless `required: false`.
+- **Built-in fields.** Each built-in kind already publishes typed fields that
+  the service fills in itself and agents cannot forge: `implement` gives per
+  task `branch` (branch-name), `worktree` (worktree-name), `base` and `head`
+  (commit) and `files` (list of file-path); `integrate` gives `branch`,
+  `head` and `merged` (list of commit); `verify` gives per criterion `result`
+  (enum pass/fail), `command` (str) and `exit_code` (int); `research`,
+  `design` and `breakdown` give their brief, baseline and task records.
+  `outputs` adds fields to these; it cannot redefine them.
+- **`inputs`** lists what a phase receives: a built-in item (`objective`,
+  `criteria`, `decisions`, `findings`, `answers`, `evidence`), a phase id
+  (everything that phase published) or `<phase id>.<field>`. It replaces
+  `handoff`, which is still read as a synonym. Missing: the default set for
+  the kind plus everything earlier custom phases published. A plan that
+  names a phase or field that does not exist, or one from a later phase, is
+  invalid.
+- Agents receive inputs as a JSON object with the declared types beside the
+  rendered text, and fetch them with `accord_checkin`. They submit outputs
+  as the `data` argument of their submit tool.
+- Conditions elsewhere in the plan (`human.when`, below) can test output
+  fields.
+
+### Who a phase may talk to
+
+Agents do not talk to each other freely. A phase states which other phases
+its agents may consult and when; a consultation is a recorded question to
+that phase's author agent, answered in that agent's own session, and the
+answer is recorded and handed back as typed data.
+
+```yaml
+phases:
+  - id: design
+    kind: design
+    agent: architect
+    talk_to:
+      - {phase: research, when: anytime, max: 2}      # the architect may ask the researcher
+      - {human: true, when: anytime}                  # and the user
+  - id: implement
+    kind: implement
+    agent: implementer
+    check:
+      agent: reviewer
+      max_rounds: 3
+      on_no_accord: [{consult: design}, ask_human]    # tried in order
+    talk_to:
+      - {phase: design, when: anytime, max: 3}
+  - id: verify
+    kind: verify
+    agent: tester
+    max_correction_rounds: 2
+    on_no_accord: [{consult: design}, ask_human]      # implementer and tester cannot agree
+```
+
+- `talk_to` entries: `phase` (a phase of this plan) or `human: true`; `when`
+  is `anytime` (the agent may ask while it works) or `no_accord` (only as an
+  escalation step); `max` bounds consultations of that target per objective.
+  No `talk_to`: the phase may ask the user if `questions` allows it and
+  nobody else. `questions: forbidden` equals having no `human` entry.
+- **Asking.** The agent calls `accord_consult {phase, question, context}`;
+  the tool is offered only for the targets its phase allows. The asker's job
+  waits. The consulted agent gets a `consult` job in a read-only checkout
+  with the question, both sides' positions and its own phase's inputs, and
+  answers with `accord_answer_consult {answer, ruling?, data?}`.
+- **The consulted agent has its own rules.** While answering it may consult
+  onward or ask the user, exactly as its own phase's `talk_to` allows; the
+  original asker keeps waiting. A chain cannot revisit a phase already on it
+  and is at most three deep; past that, the user is asked.
+- **No accord.** `on_no_accord` is an ordered list of steps: `{consult:
+  <phase>}`, `ask_human`, `accept`, `fail`. A single value is a one-step
+  list. On `consult`, the consulted agent rules: *side with the author*,
+  *side with the checker*, or *guidance for both*; the ruling is recorded as
+  a decision, handed to both sides, and one more round runs. If that round
+  still ends without accord, the next step applies. A list that runs out
+  ends in `ask_human`.
+- A consultation never approves anything. Approvals still come only from
+  the checker the plan names, from the user, or from the service when the
+  plan has no check; a ruling cannot override a failing check.
+- A step that names a phase that was skipped for this objective is passed
+  over.
+- Every consultation, answer and ruling is on the board with who asked, who
+  answered and what was decided.
+
+### When a human is needed
+
+Any phase can say when the user must be involved:
+
+```yaml
+human:
+  approve: when                 # never | always | when
+  when:                         # any match
+    - difficulty: [large]
+    - output: {risk_level: [high, critical]}
+    - output: {breaking: true}
+    - rounds_over: 2            # the check needed more than two rounds
+    - consulted: true           # the phase needed a consultation or a ruling
+```
+
+`human.approve: true|false` is read as `always|never`. Together with
+`ask_human` steps in `on_no_accord`, `on_attempts_exhausted` and `human`
+entries in `talk_to`, this is the whole of when a person is pulled in; the
+selector's `confirm` and plan `acceptance: user` cover the start and the end.
+
 ### Acceptance
 
 | value | the objective completes when |
