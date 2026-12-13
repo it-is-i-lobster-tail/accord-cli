@@ -334,6 +334,43 @@ phases:
 - Every consultation, answer and ruling is on the board with who asked, who
   answered and what was decided.
 
+### Asking for a new interface
+
+The plan is not assumed to be complete. An agent that needs data the plan
+does not hand it can ask for the plan to be extended; only the user can
+agree.
+
+- Any agent may call `accord_request_interface` with what it is missing:
+  the phase that should supply it, a field name, its type (one of the types
+  above), why it is needed, and what it would do without it. It may instead
+  ask for a `talk_to` entry (leave to consult a phase it cannot reach).
+- The service turns the request into a concrete, validated change to the
+  plan — an `outputs` field on the supplying phase and an `inputs` entry on
+  the asking phase, or a `talk_to` entry — and raises a question showing
+  that change as a YAML diff. A request that cannot be made valid (unknown
+  phase, a later phase supplying an earlier one, a name already taken with
+  another type) is refused back to the agent with the reason, and the user
+  is not asked.
+- The user answers one of:
+  - *Add for this objective* — the resolved plan of this objective is
+    amended; the plan file is untouched.
+  - *Add and save to the plan* — as above, and the plan file is changed and
+    committed in the configuration repository, so later objectives have the
+    interface too.
+  - *Answer directly* — the user supplies the value once; no plan change.
+  - *Decline*, with optional text handed to the agent.
+- When the supplying phase has already finished, its agent gets a short
+  `supply` job in its own session to publish just the new field, validated
+  like any output; the phase is not redone and its approvals stand. When it
+  has not finished, the field simply becomes part of its required output.
+- The asking job waits for the outcome and then continues with the data, or
+  with the user's answer, or with the refusal.
+- Requests per phase are bounded (`max_interface_requests`, default 3 per
+  objective; 0 turns the tool off for that phase). Repeating a declined
+  request is refused.
+- Agents never edit plans. Every request, the diff shown, the answer and any
+  commit it produced are on the board and in the configuration history.
+
 ### When a human is needed
 
 Any phase can say when the user must be involved:
