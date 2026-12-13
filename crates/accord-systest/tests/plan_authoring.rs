@@ -160,7 +160,9 @@ async fn journey(mut app: App, d: &Daemon, fe: &FakeEnv, sb: &Sandbox) {
     );
 
     // ---- the guide.
-    let guide = app.call("accord_plan_guide", json!({})).await;
+    let guide = app
+        .call("accord_plan_guide", json!({"section": "all"}))
+        .await;
     let guide = guide.ok("guide").clone();
     let profiles: Vec<&str> = guide["profiles"]
         .as_array()

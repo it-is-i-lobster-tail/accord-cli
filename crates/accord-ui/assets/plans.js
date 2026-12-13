@@ -276,8 +276,9 @@ export async function planEditor(main, name, params) {
       saveBtn.disabled = !st.dirty || !st.valid || st.validating;
       saveBtn.title = !st.valid ? 'Fix the problems first' : (!st.dirty ? 'No changes' : '');
       clear(status);
-      if (st.validating) status.append(h('span', { class: 'muted', text: 'Checking…' }));
-      else if (!st.valid) status.append(h('span', { class: 'status-bad' }, icon('alert', 14), h('span', { text: 'Invalid — cannot save' })));
+      // Known problems are listed while a re-check runs: say so, not "Checking…".
+      if (!st.valid) status.append(h('span', { class: 'status-bad' }, icon('alert', 14), h('span', { text: 'Invalid — cannot save' })));
+      else if (st.validating) status.append(h('span', { class: 'muted', text: 'Checking…' }));
       else if (st.dirty) status.append(h('span', { class: 'status-dirty', text: 'Unsaved changes' }));
       else if (lastCommit) status.append(h('a', { class: 'status-ok', href: `#/history?commit=${lastCommit}` }, icon('check', 14), h('span', { text: `Saved · ${shortId(lastCommit)}` })));
     },
@@ -323,7 +324,9 @@ export async function planEditor(main, name, params) {
   }
 
   clear(main).append(head, editor.el);
-  return { dirty: () => editor.state().dirty };
+  // A new document can be saved as it is, but leaving it untouched loses
+  // nothing: only an edit makes it dirty for the guard.
+  return { dirty: () => (isNew ? editor.state().yaml !== doc.yaml : editor.state().dirty) };
 }
 
 export { DIFFICULTIES };

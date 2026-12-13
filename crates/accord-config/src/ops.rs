@@ -76,6 +76,49 @@ fn check_size(text: &str, max: usize) -> Result<()> {
     Ok(())
 }
 
+/// Refuses text holding a control character other than tab, newline and
+/// carriage return (a NUL byte, an escape, ...): the one check for all
+/// content entering the repository. `path` locates the text in `what`.
+pub(crate) fn check_chars(what: &str, path: &str, text: &str) -> Result<()> {
+    match text
+        .char_indices()
+        .find(|(_, c)| c.is_control() && !matches!(c, '\t' | '\n' | '\r'))
+    {
+        None => Ok(()),
+        Some((i, c)) => Err(crate::invalid_with_problems(
+            what,
+            vec![Problem::new(
+                path,
+                format!(
+                    "contains control character U+{:04X} at byte {i}; only tab, newline and carriage return are allowed",
+                    u32::from(c)
+                ),
+            )],
+        )),
+    }
+}
+
+/// [`check_chars`] on every string in `v` (paths like `repo`, `a.b[0]`).
+fn check_value_chars(what: &str, path: &str, v: &serde_json::Value) -> Result<()> {
+    match v {
+        serde_json::Value::String(s) => check_chars(what, path, s),
+        serde_json::Value::Array(a) => a
+            .iter()
+            .enumerate()
+            .try_for_each(|(i, x)| check_value_chars(what, &format!("{path}[{i}]"), x)),
+        serde_json::Value::Object(m) => m.iter().try_for_each(|(k, x)| {
+            check_chars(what, path, k)?;
+            let p = if path.is_empty() {
+                k.clone()
+            } else {
+                format!("{path}.{k}")
+            };
+            check_value_chars(what, &p, x)
+        }),
+        _ => Ok(()),
+    }
+}
+
 impl ConfigRepo {
     /// Validates `edits` on a copy of the state and refuses them when the
     /// written files have problems or another valid file would break.
@@ -91,6 +134,7 @@ impl ConfigRepo {
         for e in edits {
             match e {
                 Edit::Write(f, text) => {
+                    check_chars(what, "", text)?;
                     after.set(f, Some(text.clone()));
                     targets.push(f.rel_path());
                 }
@@ -383,6 +427,9 @@ impl ConfigRepo {
     /// comments in it are not kept.
     pub fn save_project(&self, project: &ProjectSpec, by: &ChangeBy) -> Result<Committed> {
         files::check_name("project", &project.name)?;
+        if let Ok(v) = serde_json::to_value(project) {
+            check_value_chars(&format!("project {:?}", project.name), "", &v)?;
+        }
         let _g = self.guard();
         let outside = self.sync_locked()?;
         let state = self.read_state()?;

@@ -88,8 +88,17 @@ pub(crate) fn specs() -> Vec<Spec> {
             "accord_plan_guide",
             "Plan authoring guide",
             READ,
-            "Everything needed to write an Accord orchestration plan, selector or project entry: the authoring procedure (skill), the field reference, the built-in plans full/standard/quick as YAML examples, the JSON Schemas, and the model profiles that exist in this installation (only those names are valid in `profile`). Call this FIRST, before writing or changing any plan, selector or project; do not write plan YAML from memory.",
-            || object(vec![], &[]),
+            "Everything needed to write an Accord orchestration plan, selector or project entry: the authoring procedure (skill), the field reference, the built-in plans full/standard/quick as YAML examples, the JSON Schemas, and the model profiles that exist in this installation (only those names are valid in `profile`). Call this FIRST, before writing or changing any plan, selector or project; do not write plan YAML from memory. `section` picks a part: overview (default: the procedure, the field reference and the profiles), schema (the JSON Schemas), examples (the built-in plans as YAML) or all.",
+            || object(
+                vec![(
+                    "section",
+                    enumeration(
+                        "What to return (default overview; schema and examples hold the large parts).",
+                        &["overview", "schema", "examples", "all"]
+                    )
+                )],
+                &[]
+            ),
             plan_guide
         ),
         spec!(
@@ -115,10 +124,15 @@ pub(crate) fn specs() -> Vec<Spec> {
             "Validate plan YAML without saving it, against the current profiles, skills and plans. Returns valid (true/false) and every problem as {path, message, line, column} (path like `phases[2].check.max_rounds`). Call it after every edit and fix all problems before accord_preview_plan and accord_save_plan. With `name`, also checks that the plan's `name` field equals it.",
             || object(
                 vec![
-                    ("yaml", string("The complete plan YAML.")),
+                    (
+                        "yaml",
+                        string(
+                            "The complete plan YAML (an empty document is reported as a problem)."
+                        )
+                    ),
                     ("name", string("Expected plan name (optional).")),
                 ],
-                &["yaml"],
+                &[],
             ),
             validate_plan
         ),
@@ -136,7 +150,7 @@ pub(crate) fn specs() -> Vec<Spec> {
                     (
                         "plan",
                         string(
-                            "Saved plan name. Default: the project's plan, else the selector's default_plan."
+                            "Saved plan name. Blank or omitted means the default plan: the project's plan, else the selector's default_plan."
                         )
                     ),
                     (
@@ -173,7 +187,9 @@ pub(crate) fn specs() -> Vec<Spec> {
                     ),
                     (
                         "name",
-                        string("Plan name; defaults to the YAML's `name` and must equal it.")
+                        string(
+                            "Plan name; blank or omitted means the `name` in the YAML (if given, it must equal it)."
+                        )
                     ),
                 ]),
                 &["yaml"],
@@ -482,15 +498,57 @@ fn plan_name_of(yaml: &str) -> Option<String> {
 
 // ----------------------------------------------------------------- handlers
 
-fn plan_guide(ctx: &Ctx<'_>, _: &Args) -> Result<Value, ToolError> {
+fn plan_guide(ctx: &Ctx<'_>, args: &Args) -> Result<Value, ToolError> {
     let r = repo(ctx)?;
+    let section = args.opt("section").map(str::trim).filter(|s| !s.is_empty());
     let schema = |s: &str| serde_json::from_str::<Value>(s).unwrap_or(Value::Null);
     let schemas = ConfigRepo::schemas();
     let plans: Vec<String> = accord_plan::builtin::BUILTIN_PLANS
         .iter()
         .map(|(n, _)| (*n).to_owned())
         .collect();
+    let next = "Interview the user (kind of work, risk, checks, human approval, acceptance), start from the closest built-in plan, then accord_validate_plan → accord_preview_plan → accord_save_plan.";
+    match section.unwrap_or("overview") {
+        "overview" => {
+            return Ok(json!({
+                "section": "overview",
+                "skill": PLAN_AUTHOR_SKILL,
+                "guide": format!("{}\nThe built-in plan files as YAML: accord_plan_guide with section `examples` (or accord_get_plan). The JSON Schemas: section `schema`.\n", accord_plan::GUIDE),
+                "profiles": to_json(&r.list_profiles())?,
+                "built_in_plans": plans,
+                "next": next,
+            }));
+        }
+        "schema" => {
+            return Ok(json!({
+                "section": "schema",
+                "schemas": {
+                    "plan": schema(schemas.plan),
+                    "selector": schema(schemas.selector),
+                    "projects": schema(schemas.projects),
+                },
+            }));
+        }
+        "examples" => {
+            let examples: Map<String, Value> = accord_plan::builtin::BUILTIN_PLANS
+                .iter()
+                .map(|(n, y)| ((*n).to_owned(), json!(y)))
+                .collect();
+            return Ok(json!({
+                "section": "examples",
+                "built_in_plans": plans,
+                "examples": examples,
+            }));
+        }
+        "all" => {}
+        other => {
+            return Err(bad_args(format!(
+                "unknown section {other:?} (overview, schema, examples or all)"
+            )));
+        }
+    }
     Ok(json!({
+        "section": "all",
         "skill": PLAN_AUTHOR_SKILL,
         "guide": ConfigRepo::guide(),
         "profiles": to_json(&r.list_profiles())?,
@@ -500,7 +558,7 @@ fn plan_guide(ctx: &Ctx<'_>, _: &Args) -> Result<Value, ToolError> {
             "selector": schema(schemas.selector),
             "projects": schema(schemas.projects),
         },
-        "next": "Interview the user (kind of work, risk, checks, human approval, acceptance), start from the closest built-in plan, then accord_validate_plan → accord_preview_plan → accord_save_plan.",
+        "next": next,
     }))
 }
 
@@ -516,7 +574,16 @@ fn get_plan(ctx: &Ctx<'_>, args: &Args) -> Result<Value, ToolError> {
 }
 
 fn validate_plan(ctx: &Ctx<'_>, args: &Args) -> Result<Value, ToolError> {
-    let yaml = args.s("yaml");
+    let Some(yaml) = args.opt("yaml").map(str::to_owned) else {
+        return Err(bad_args("missing required argument(s): yaml"));
+    };
+    if yaml.trim().is_empty() {
+        return Ok(json!({
+            "valid": false,
+            "problems": [{"path": "", "message": "the document is empty"}],
+            "next": "Write the complete plan YAML (start from a built-in in accord_plan_guide) and validate again.",
+        }));
+    }
     let name = args.opt("name").map(str::trim).filter(|n| !n.is_empty());
     let v = repo(ctx)?
         .validate_plan(&yaml, name)

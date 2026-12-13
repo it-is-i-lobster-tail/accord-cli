@@ -284,6 +284,7 @@ impl Scheduler {
             }
         }
         *last = Some(now);
+        note(self.stop_cancelled().await);
         note(self.recover_locked(false).await);
         let n = match self.claim().await {
             Ok(n) => n,
@@ -339,6 +340,53 @@ impl Scheduler {
 
     fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Stops the executors whose job the engine cancelled (a re-plan
+    /// removed its role, ...) before they reported: their provider runs end
+    /// now instead of at the next lease renewal, and recovery closes the
+    /// attempts. Runs on every tick, i.e. on every engine commit notice.
+    async fn stop_cancelled(&self) -> Result<()> {
+        let live: Vec<(String, CancellationToken)> = self
+            .lock()
+            .inflight
+            .iter()
+            .filter(|(_, c)| !c.cancel.is_cancelled())
+            .map(|(id, c)| (id.clone(), c.cancel.clone()))
+            .collect();
+        if live.is_empty() {
+            return Ok(());
+        }
+        let ids: Vec<String> = live.iter().map(|(id, _)| id.clone()).collect();
+        let eng = self.engine.clone();
+        let cancelled: HashSet<String> = blocking(move || {
+            let found: HashSet<String> = eng.query(|tx| {
+                let mut out = HashSet::new();
+                for id in ids {
+                    if let Ok(a) = tx.get_attempt(&id)
+                        && let Ok(j) = tx.get_job(&a.job_id)
+                        && j.state == accord_core::JobState::Cancelled
+                    {
+                        out.insert(id);
+                    }
+                }
+                Ok(out)
+            })?;
+            // A worker whose own accepted report ended its job (a selector
+            // choosing the plan) is done: let it exit by itself.
+            Ok(found
+                .into_iter()
+                .filter(|id| matches!(eng.attempt_terminal(id), Ok(None)))
+                .collect())
+        })
+        .await?;
+        for (id, cancel) in live {
+            if cancelled.contains(&id) {
+                tracing::info!(attempt = %id, "job cancelled; stopping its executor");
+                cancel.cancel();
+            }
+        }
+        Ok(())
     }
 
     fn inflight_ids(&self) -> HashSet<String> {

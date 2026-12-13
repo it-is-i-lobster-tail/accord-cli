@@ -1091,9 +1091,9 @@ fn replan_mid_flight_and_after_completion() {
             .iter()
             .any(|j| j.id == plan_job && j.state.as_str() == "cancelled")
     });
-    // The cancelled planner is still parked on its gate; let it go. Its late
-    // report must be refused: the job is cancelled and its token revoked.
-    e.open_gate("plan-gate");
+    // The cancelled planner is still parked on its gate: the scheduler stops
+    // its process at once (no lease renewal needed) and the attempt ends
+    // while the gate is still closed.
     e.wait_until(
         "the cancelled attempt has ended",
         Duration::from_secs(60),
@@ -1103,16 +1103,16 @@ fn replan_mid_flight_and_after_completion() {
                 .all(|a| a.state.as_str() != "running")
         },
     );
-    e.wait_until("the planner's trace line", Duration::from_secs(30), || {
-        !e.trace().iter().all(|t| t.job != "plan")
-    });
+    // Opening the gate now changes nothing: no planner is left to submit,
+    // and any late submission would be refused (token revoked).
+    e.open_gate("plan-gate");
+    std::thread::sleep(Duration::from_millis(500));
     let late: Vec<_> = e.trace().into_iter().filter(|t| t.job == "plan").collect();
     chk!(
         s,
-        late.len() == 1
-            && late[0].mode.starts_with("error:")
-            && late[0].mode.contains("unauthorized"),
-        "the cancelled planner's late submission must be refused: {:?}",
+        late.iter()
+            .all(|t| t.mode.starts_with("error:") && t.mode.contains("unauthorized")),
+        "the cancelled planner must not submit: {:?}",
         late.iter().map(|t| &t.mode).collect::<Vec<_>>()
     );
     let ov = e.overview();

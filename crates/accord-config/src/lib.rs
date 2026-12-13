@@ -216,6 +216,39 @@ pub struct Loaded {
     pub problems: Vec<FileProblems>,
 }
 
+/// Removes the `*.lock` files git leaves behind when killed (`index.lock`,
+/// `HEAD.lock`, ref locks, ...) directly in `git_dir` and under its `refs/`
+/// (regular files only, no symbolic links followed; Accord's own lock
+/// file is kept). Called with the repository lock held.
+fn remove_stale_git_locks(git_dir: &Path) {
+    fn visit(dir: &Path, recurse: bool) {
+        let Ok(entries) = fs::read_dir(dir) else {
+            return;
+        };
+        for e in entries.flatten() {
+            let Ok(ft) = e.file_type() else { continue };
+            let path = e.path();
+            if ft.is_dir() && recurse {
+                visit(&path, true);
+            } else if ft.is_file()
+                && e.file_name() != LOCK_FILE
+                && path.extension().is_some_and(|x| x == "lock")
+            {
+                match fs::remove_file(&path) {
+                    Ok(()) => {
+                        tracing::warn!(path = %path.display(), "configuration repository: removed a stale git lock file")
+                    }
+                    Err(err) => {
+                        tracing::warn!(path = %path.display(), error = %err, "configuration repository: cannot remove a stale git lock file")
+                    }
+                }
+            }
+        }
+    }
+    visit(git_dir, false);
+    visit(&git_dir.join("refs"), true);
+}
+
 /// Per-repository locks, so concurrent operations in one process
 /// serialise.
 static LOCKS: LazyLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> =
@@ -372,6 +405,10 @@ impl ConfigRepo {
             .and_then(|f| f.lock().ok().map(|()| f));
         if file.is_none() {
             tracing::warn!(path = %path.display(), "configuration repository: no file lock; serialising within this process only");
+        } else {
+            // Every Accord git command runs under this lock, so a git lock
+            // file present now was left by a killed git.
+            remove_stale_git_locks(&self.inner.root.join(".git"));
         }
         Guard {
             _mutex: m,

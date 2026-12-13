@@ -53,6 +53,10 @@ Rules:
   integrate, verify), each kind at most once, at least one phase.
 - breakdown, integrate and verify need an implement phase;
   `acceptance: evidence` needs verify.
+- `acceptance: user`: once every phase is done the objective waits in
+  waiting_input until the user accepts; the app answers the "Accept the
+  result" question with accord_answer_question, option_key `accept`
+  (`reject` with text reopens the last authoring phase).
 - Every phase and check names an agent defined under `agents`; every
   profile exists in `config.json`; every skill exists.
 - A missing check means the author's result is accepted as submitted. A

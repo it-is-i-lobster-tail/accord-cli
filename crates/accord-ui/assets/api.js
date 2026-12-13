@@ -4,7 +4,7 @@
 const KEY = 'accord-ui-token';
 
 export function getToken() {
-  try { return sessionStorage.getItem(KEY) || ''; } catch { return ''; }
+  try { return sessionStorage.getItem(KEY) || ''; } catch { return memoryToken; }
 }
 
 export function setToken(token) {
@@ -48,7 +48,9 @@ async function request(method, path, body) {
   }
   if (!res.ok) {
     const err = new ApiError(res.status, data?.code || 'error', data?.message || `${res.status} ${res.statusText}`, data?.problems);
-    if (res.status === 401) window.dispatchEvent(new CustomEvent('accord:unauthorized'));
+    // detail.token: the token that was refused (a late answer to a request
+    // sent with an older token must not end the current session).
+    if (res.status === 401) window.dispatchEvent(new CustomEvent('accord:unauthorized', { detail: { token } }));
     throw err;
   }
   return data;

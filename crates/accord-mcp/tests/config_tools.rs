@@ -139,7 +139,7 @@ async fn plans_validate_preview_save_delete() {
     let env = Env::with_config().await;
     let u = env.user().await;
 
-    let g = ok(&u, "accord_plan_guide", json!({})).await;
+    let g = ok(&u, "accord_plan_guide", json!({"section": "all"})).await;
     assert!(
         g["skill"]
             .as_str()

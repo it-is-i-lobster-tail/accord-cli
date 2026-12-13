@@ -167,8 +167,10 @@ function problemList(problems, { validating, parsed, onJump }) {
   const ul = h('ul', { class: 'problems-list' });
   for (const p of problems) {
     const where = p.line ? `Line ${p.line}` : 'Document';
+    // The path is shown once, as code: drop it when the message repeats it.
+    const msg = p.path && p.message.startsWith(`${p.path}: `) ? p.message.slice(p.path.length + 2) : p.message;
     const content = [h('span', { class: 'problem-where', text: where }), h('span', { class: 'problem-msg' },
-      p.path ? h('code', { text: p.path }) : null, p.path ? ' ' : null, p.message)];
+      p.path ? h('code', { text: p.path }) : null, p.path ? ' ' : null, msg)];
     ul.append(h('li', {}, p.line
       ? h('button', { type: 'button', class: 'problem', on: { click: () => onJump(p) } }, content)
       : h('div', { class: 'problem' }, content)));
@@ -291,7 +293,7 @@ export function docEditor(opts) {
           h('span', { text: 'The YAML has a syntax error, so the form shows the last version that parsed. Fix the YAML to continue.' }))));
     } else if (unplaced.length) {
       formBanner.append(h('div', { class: 'banner banner-error', role: 'status' }, icon('alert', 16),
-        h('div', {}, unplaced.map((p) => h('p', { text: p.path ? `${p.path}: ${p.message}` : p.message })))));
+        h('div', {}, unplaced.map((p) => h('p', { text: p.path && !p.message.startsWith(`${p.path}: `) ? `${p.path}: ${p.message}` : p.message })))));
     }
     if (opts.formBanner) {
       const extra = opts.formBanner(model);
@@ -533,6 +535,11 @@ export function chipList(values, onChange, { label, suggestions, placeholder, mo
     clear(adderHost);
     if (suggestions) {
       const left = suggestions.filter((s) => !list.includes(typeof s === 'string' ? s : s.value));
+      if (!suggestions.length && !list.length) {
+        // Nothing to choose from (only skills offer suggestions): say how to get some.
+        adderHost.append(h('p', { class: 'hint' }, 'No skills exist yet. ', h('a', { href: '#/skills', text: 'Add one on the Skills page' }), '.'));
+        return;
+      }
       if (!left.length) return;
       const sel = select(undefined, left, (v) => {
         if (v && !list.includes(v)) { list.push(v); renderChips(); emitChange(); renderAdder(); }

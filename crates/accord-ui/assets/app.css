@@ -13,7 +13,7 @@
   --border-strong: #cfcfd8;
   --text: #17171c;
   --text-2: #4e4e5a;
-  --text-3: #6e6e7a;
+  --text-3: #63636e;
   --accent: #4f46e5;
   --accent-hover: #4338ca;
   --accent-text: #4338ca;
@@ -51,7 +51,7 @@
     --border-strong: #3a3a45;
     --text: #ececf1;
     --text-2: #b0b0bb;
-    --text-3: #8d8d99;
+    --text-3: #9a9aa6;
     --accent: #7c83f7;
     --accent-hover: #959bfa;
     --accent-text: #a9aefc;
@@ -189,6 +189,8 @@ code { background: var(--surface-2); border: 1px solid var(--border); border-rad
 .btn-sm { height: 28px; padding: 0 9px; font-size: 12.5px; }
 .btn-sq { width: 28px; padding: 0; }
 .btn-block { width: 100%; }
+/* After the variants: their own box-shadow must not hide the focus ring. */
+.btn:focus-visible { box-shadow: var(--focus); }
 
 .input {
   display: block; width: 100%;
@@ -268,7 +270,9 @@ code { background: var(--surface-2); border: 1px solid var(--border); border-rad
 .chip > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .chip-x { display: inline-flex; align-items: center; justify-content: center; width: 20px; height: 20px; border-radius: 50%; border: 0; background: transparent; color: var(--text-3); cursor: pointer; padding: 0; }
 .chip-x:hover { background: var(--surface-3); color: var(--text); }
-.chip-adder { flex: 1 1 140px; min-width: 140px; max-width: 220px; }
+.chip-adder { flex: 1 1 200px; min-width: min(200px, 100%); max-width: 260px; }
+.chip-adder:has(> .hint) { max-width: none; }
+.chip-adder .hint a { font-weight: 550; }
 
 .badge { display: inline-flex; align-items: center; height: 21px; padding: 0 8px; border-radius: 11px; font-size: 11.5px; font-weight: 600; letter-spacing: 0.01em; white-space: nowrap; border: 1px solid transparent; }
 .badge-neutral { background: var(--surface-2); color: var(--text-2); border-color: var(--border); }
@@ -407,7 +411,7 @@ code { background: var(--surface-2); border: 1px solid var(--border); border-rad
   font: 12.5px/20px var(--mono); color: var(--text-3); background: var(--surface-2); border-right: 1px solid var(--border);
   user-select: none;
 }
-.ln { padding-right: 10px; height: 20px; opacity: 0.75; }
+.ln { padding-right: 10px; height: 20px; }
 .ln-err { color: var(--danger); opacity: 1; font-weight: 700; background: var(--danger-soft); box-shadow: inset 2px 0 0 var(--danger); }
 .code-text {
   flex: 1; min-width: 0; border: 0; resize: none; margin: 0;
@@ -415,6 +419,15 @@ code { background: var(--surface-2); border: 1px solid var(--border); border-rad
   white-space: pre; overflow: auto; tab-size: 2;
 }
 .code-text:focus-visible { box-shadow: inset 2px 0 0 var(--accent); border-radius: 0; }
+/* Scroll cue: a shade at an edge with more text beyond it (the covers move
+   with the content and hide the shade once that edge is reached). */
+.code-text {
+  background:
+    linear-gradient(to right, var(--surface) 40%, transparent) 0 0 / 28px 100% no-repeat local,
+    linear-gradient(to left, var(--surface) 40%, transparent) 100% 0 / 28px 100% no-repeat local,
+    linear-gradient(to right, var(--border-strong), transparent) 0 0 / 10px 100% no-repeat scroll,
+    linear-gradient(to left, var(--border-strong), transparent) 100% 0 / 10px 100% no-repeat scroll;
+}
 .code-hint { flex: none; font-size: 11.5px; color: var(--text-3); padding: 4px 14px; border-top: 1px solid var(--border); background: var(--surface-2); }
 .problems-host { flex: none; max-height: 34%; overflow: auto; border-top: 1px solid var(--border); }
 .problems { padding: 10px 16px 12px; }
@@ -513,7 +526,7 @@ button.problem:hover { background: var(--surface-2); }
 .diff-file-name[data-state="deleted"]::after { content: "deleted"; font-family: var(--font); font-weight: 600; font-size: 11px; color: var(--danger); margin-left: 8px; }
 .diff-lines { font: 12.5px/20px var(--mono); overflow-x: auto; }
 .dl { display: grid; grid-template-columns: 44px 44px minmax(0, 1fr); min-width: max-content; }
-.dn { text-align: right; padding-right: 10px; color: var(--text-3); opacity: 0.75; user-select: none; }
+.dn { text-align: right; padding-right: 10px; color: var(--text-3); user-select: none; }
 .dt { white-space: pre; padding-right: 16px; }
 .dm { display: inline-block; width: 16px; color: var(--text-3); user-select: none; }
 .dl-add { background: var(--add-bg); }
@@ -578,8 +591,20 @@ button.problem:hover { background: var(--surface-2); }
   .agent-used { display: none; }
   .agent-card > summary { grid-template-columns: minmax(90px, auto) minmax(0, 1fr); }
 }
+@media (max-width: 1180px) {
+  /* Title on its own row, then one deliberate row of actions: the
+     secondary ones on the left, status and Save on the right. */
+  .page-head:has(.page-actions) .page-heading { flex-basis: 100%; }
+  .page-actions { flex: 1 1 100%; justify-content: flex-start; }
+  .page-actions .save-status { order: 1; margin-left: auto; }
+  .page-actions .save-status:empty { display: none; }
+  .page-actions > .btn-primary:last-child { order: 2; margin-left: auto; }
+  .page-actions:has(> .save-status:not(:empty)) > .btn-primary:last-child { margin-left: 0; }
+}
 @media (max-width: 1020px) {
   :root { --sidebar: 184px; }
+  .editor-split { grid-template-columns: minmax(0, 1.4fr) minmax(0, 1fr); }
+  .seg { padding: 4px 8px; font-size: 12.5px; }
   .form-pane { padding: 18px 20px 40px; }
   .page-head { padding-left: 20px; padding-right: 20px; }
   .page-head .crumb { left: 20px; }

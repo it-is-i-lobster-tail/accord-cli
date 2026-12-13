@@ -81,6 +81,7 @@ const ICONS = {
   back: ['M15 6l-6 6 6 6'],
   logout: ['M15 4h4v16h-4', 'M10 8l-4 4 4 4', 'M6 12h10'],
   book: ['M4 5a2 2 0 0 1 2-2h13v16H6a2 2 0 0 0-2 2z', 'M4 21V5'],
+  info: ['M12 3a9 9 0 1 0 0 18a9 9 0 1 0 0-18z', 'M12 11v6', 'M12 7.5v.5'],
   key: ['M14.5 9.5a4 4 0 1 0-3.9 3.9L6 18v3h3v-2h2v-2h2l1.6-1.6'],
 };
 
@@ -133,6 +134,13 @@ export function toast(message, kind = 'info') {
   toastTimer = setTimeout(() => { el.className = 'toast'; }, kind === 'error' ? 6000 : 3200);
 }
 
+/** Hides the toast at once (a dialog opens, the user goes elsewhere). */
+export function dismissToast() {
+  const el = document.getElementById('toast');
+  clearTimeout(toastTimer);
+  if (el) el.className = 'toast';
+}
+
 // ----------------------------------------------------------------- dialog
 
 /**
@@ -142,6 +150,7 @@ export function toast(message, kind = 'info') {
  *       input: { label, placeholder, value }, choices: [{value, label, hint, checked}]
  */
 export function dialog(opts) {
+  dismissToast();
   return new Promise((resolve) => {
     const d = h('dialog', { class: 'dialog', 'aria-labelledby': 'dlg-title' });
     let inputEl = null;

@@ -305,7 +305,19 @@ impl App {
                 let mut a = json!({"yaml": yaml, "via": "cli"});
                 opt(&mut a, "message", message);
                 match self.call("accord_save_plan", a).await {
-                    Ok(v) => self.out(&v),
+                    Ok(mut v) => {
+                        if v["changed"] == json!(false)
+                            && let Some(o) = v.as_object_mut()
+                        {
+                            // no commit was made: no subject to report
+                            o.remove("subject");
+                            let plan = o.get("plan").and_then(Value::as_str).unwrap_or_default();
+                            let note =
+                                format!("nothing changed: plan {plan} already has this content");
+                            o.insert("message".into(), json!(note));
+                        }
+                        self.out(&v)
+                    }
                     Err(CliError::Tool(e)) => {
                         if let Some(p) = e.details.as_ref().and_then(|d| d.get("problems")) {
                             let p = p.clone();

@@ -1,7 +1,7 @@
 // Shell: sign-in, navigation, the unsaved-changes guard and shared page parts.
 
 import { api, getToken, setToken } from './api.js';
-import { h, clear, button, dialog, toast, icon, shortId } from './dom.js';
+import { h, clear, button, dialog, toast, dismissToast, icon, shortId } from './dom.js';
 import { plansList, planEditor } from './plans.js';
 import { selectorPage } from './selector.js';
 import { projectsPage } from './projects.js';
@@ -160,12 +160,19 @@ async function confirmLeave() {
 }
 
 async function route() {
+  // A forced navigation (after a save, delete or rollback) keeps its toast.
+  if (!skipGuard) dismissToast();
   if (location.hash !== currentHash && currentHash) {
+    const target = location.hash;
+    const ask = !skipGuard && current.dirty && current.dirty();
+    // The old page is still shown while asking: so is its address.
+    if (ask) history.replaceState(null, '', currentHash);
     const ok = await confirmLeave();
     if (!ok) {
       history.replaceState(null, '', currentHash);
       return;
     }
+    if (ask) history.replaceState(null, '', target);
   }
   skipGuard = false;
   currentHash = location.hash;
@@ -225,20 +232,26 @@ function showSignIn(message) {
   input.focus();
 }
 
+let startSeq = 0;
+
 async function start() {
+  // The token tried, read before the request: a refusal clears it.
+  const tried = getToken();
+  const mine = ++startSeq;
   let session;
   try {
     session = await api.session();
   } catch (e) {
+    if (mine !== startSeq) return; // a newer sign-in superseded this one
     if (e.status === 401) {
-      const had = !!getToken();
-      setToken('');
-      showSignIn(had ? 'That token was not accepted. Check it and try again.' : '');
+      if (getToken() === tried) setToken('');
+      showSignIn(tried ? 'That token was not accepted. Check it and try again.' : '');
     } else {
       showSignIn(e.message);
     }
     return;
   }
+  if (mine !== startSeq) return;
   document.getElementById('signin').hidden = true;
   document.getElementById('app').hidden = false;
   const who = document.getElementById('who');
@@ -269,9 +282,13 @@ function boot() {
   window.addEventListener('beforeunload', (e) => {
     if (current.dirty && current.dirty()) { e.preventDefault(); e.returnValue = ''; }
   });
-  window.addEventListener('accord:unauthorized', () => {
+  window.addEventListener('accord:unauthorized', (e) => {
     // Only for a session that was working; start() reports its own failure.
     if (document.getElementById('app').hidden) return;
+    // A late refusal of a request sent with an older token is not this
+    // session's end.
+    const refused = e.detail ? e.detail.token : undefined;
+    if (refused !== undefined && refused !== getToken()) return;
     setToken('');
     showSignIn('Your session ended. Sign in again.');
   });

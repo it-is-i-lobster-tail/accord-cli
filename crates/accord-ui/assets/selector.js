@@ -104,7 +104,7 @@ export async function selectorPage(main) {
     dirty: false,
     validate: (y) => api.validateSelector(y),
     renderForm: selectorForm(env),
-    formBanner: () => (doc.exists ? null : h('div', { class: 'banner banner-info' }, icon('book', 16),
+    formBanner: () => (doc.exists ? null : h('div', { class: 'banner banner-info' }, icon('info', 16),
       h('div', {}, h('span', { text: 'selector.yaml does not exist yet, so Accord runs the full plan at medium for every objective. Saving creates the file.' })))),
     onChange: (st) => statusFor(st, saveBtn, status),
   });
@@ -121,7 +121,7 @@ export function statusFor(st, saveBtn, status) {
   saveBtn.disabled = !st.dirty || !st.valid || st.validating;
   saveBtn.title = !st.valid ? 'Fix the problems first' : (!st.dirty ? 'No changes' : '');
   clear(status);
-  if (st.validating) status.append(h('span', { class: 'muted', text: 'Checking…' }));
-  else if (!st.valid) status.append(h('span', { class: 'status-bad' }, icon('alert', 14), h('span', { text: 'Invalid — cannot save' })));
+  if (!st.valid) status.append(h('span', { class: 'status-bad' }, icon('alert', 14), h('span', { text: 'Invalid — cannot save' })));
+  else if (st.validating) status.append(h('span', { class: 'muted', text: 'Checking…' }));
   else if (st.dirty) status.append(h('span', { class: 'status-dirty', text: 'Unsaved changes' }));
 }

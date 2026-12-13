@@ -16,10 +16,16 @@ Never write a plan from memory. Work through these steps with the tools.
 
 ## 1. Load the reference
 
-Call `accord_plan_guide` once. It returns the field reference, the JSON
-Schemas, the built-in plans (`full`, `standard`, `quick`) as YAML and the
-**profiles** that exist in this installation. Only those profile names are
-valid. Call `accord_list_plans` to see what exists (and what is invalid).
+Call `accord_plan_guide` once. It returns this procedure, the field
+reference and the **profiles** that exist in this installation; only those
+profile names are valid. Pass `section: examples` for the built-in plans
+(`full`, `standard`, `quick`) as YAML, `section: schema` for the JSON
+Schemas. Call `accord_list_plans` to see what exists (and what is invalid),
+`accord_list_skills` for the skills a plan may reference and
+`accord_list_projects` for the repositories that already have defaults.
+
+To change an existing plan, read it with `accord_get_plan` (YAML and
+problems), edit that YAML and continue at step 5.
 
 ## 2. Interview the user (short, concrete)
 
@@ -83,6 +89,10 @@ independent checks possible.
 1. Start from the closest built-in (copy its YAML from the guide), rename it,
    and edit. Keep `description` to one line and write a `use_when` that tells
    apps and the selector when to pick it.
+   A skill the plan references must exist: read one with `accord_get_skill`,
+   create or change one with `accord_save_skill` (a `SKILL.md` with `name`
+   and `description` front matter), remove an unused one with
+   `accord_delete_skill`.
 2. `accord_validate_plan` with the YAML. Fix every problem; each has a `path`
    (`phases[2].check.max_rounds`) and often `line`/`column`. Repeat until
    `valid` is true.
@@ -97,6 +107,14 @@ independent checks possible.
 `accord_save_plan` with the YAML and a `message` saying why ("Docs plan: one
 writer, user accepts"). It refuses invalid YAML and returns the problems;
 fix and retry. Saving a plan named like a built-in replaces that built-in.
+`accord_init_plans` writes the built-ins to files to edit (existing files
+kept unless `force`).
+
+With `acceptance: user` the objective waits in `waiting_input` once every
+phase is done, until the user accepts: the app shows the "Accept the result"
+question (`accord_questions`) and answers it with `accord_answer_question`,
+option_key `accept` (or `reject` with text to reopen the last authoring
+phase), only with the user's decision.
 
 ## 7. Make it used
 
@@ -105,6 +123,7 @@ Pick one, and confirm with the user:
 - **One repository**: `accord_get_project` (by `name` or `repo` path) to
   see its entry, then `accord_save_project` with `plan: <name>` (and,
   optionally, a `selector` override with `rules`) and `notes`.
+  `accord_delete_project` removes the entry again.
 - **By difficulty, everywhere**: `accord_get_selector`, edit `rules`
   (e.g. `small: {plan: <name>}`), `accord_save_selector`. `mode: fixed` uses
   `default_plan` at `default_difficulty`; `mode: agent` lets a selector agent
@@ -124,4 +143,7 @@ commit; history is never rewritten. `accord_delete_plan` removes a user plan
 (a built-in of the same name comes back); it is refused, with `referrers`,
 while the selector or a project still names the plan.
 
-Objectives already running keep the plan they started with.
+Objectives already running keep the plan they started with. To re-plan a
+running objective, confirm with the user and call `accord_set_plan` (plan,
+difficulty and/or `skip_phases`): results of phases still in the plan are
+kept, queued and running work of removed phases is cancelled.

@@ -172,8 +172,8 @@ async function projectEditor(main, name) {
     const valid = !problems.length && !others.length && !validating;
     saveBtn.disabled = !valid || !dirty() || !model.name;
     clear(status);
-    if (validating) status.append(h('span', { class: 'muted', text: 'Checking…' }));
-    else if (problems.length || others.length) status.append(h('span', { class: 'status-bad' }, icon('alert', 14), h('span', { text: 'Invalid — cannot save' })));
+    if (problems.length || others.length) status.append(h('span', { class: 'status-bad' }, icon('alert', 14), h('span', { text: 'Invalid — cannot save' })));
+    else if (validating) status.append(h('span', { class: 'muted', text: 'Checking…' }));
     else if (dirty()) status.append(h('span', { class: 'status-dirty', text: 'Unsaved changes' }));
   }
   const runValidate = debounce(async () => {

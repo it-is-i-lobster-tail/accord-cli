@@ -1041,6 +1041,70 @@ async fn lease_lost_cancels_without_finish() {
     assert_eq!(fx.job(&j.id).state, JobState::Running);
 }
 
+/// A re-plan that cancels a running job stops its worker on the next tick
+/// (the engine's commit notice wakes the scheduler), not at the next lease
+/// renewal (lease/3 = 40 s here).
+#[tokio::test(flavor = "multi_thread")]
+async fn replan_stops_the_running_worker_promptly() {
+    let fx = Fx::new();
+    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+    let tx = Arc::new(Mutex::new(Some(tx)));
+    let g = Gate::new();
+    {
+        let (tx, inner) = (tx.clone(), g.behavior());
+        fx.set_all(behave(move |c: Ctx| {
+            let (tx, inner) = (tx.clone(), inner.clone());
+            async move {
+                let cancel = c.cancel.clone();
+                let r = inner(c).await;
+                if cancel.is_cancelled()
+                    && let Some(tx) = tx.lock().unwrap().take()
+                {
+                    let _ = tx.send(());
+                }
+                r
+            }
+        }));
+    }
+    let obj = fx.create(None);
+    let (stop, h) = fx.start();
+    g.started().await;
+    let j = research_job(&fx, &obj);
+    assert_eq!(fx.job(&j.id).state, JobState::Running);
+
+    let who = fx.eng.authenticate(Some(USER_TOKEN)).unwrap();
+    let p = accord_core::ops::ObjectiveSetPlan {
+        skip_phases: Some(vec!["research".into()]),
+        reason: "research is not needed".into(),
+        ..Default::default()
+    };
+    fx.eng
+        .report(
+            &who,
+            accord_core::ReportRequest {
+                objective_id: obj.clone(),
+                request_id: ids::new_request_id(),
+                changes: vec![ch_id(Op::ObjectiveSetPlan, &obj, &p)],
+                ..Default::default()
+            },
+        )
+        .expect("set_plan");
+    assert_eq!(fx.job(&j.id).state, JobState::Cancelled);
+    let t0 = std::time::Instant::now();
+    tokio::time::timeout(Duration::from_secs(2), rx)
+        .await
+        .expect("worker of a re-planned job still running after 2 s")
+        .unwrap();
+    assert!(t0.elapsed() < Duration::from_secs(2));
+    fx.wait_for("the attempt is closed", 5, |fx| {
+        fx.attempts(&j.id)[0].state != AttemptState::Running
+    })
+    .await;
+    assert_eq!(fx.job(&j.id).state, JobState::Cancelled);
+    stop.cancel();
+    h.await.unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn sleep_gap_extends_leases() {
     let fx = Fx::new();
