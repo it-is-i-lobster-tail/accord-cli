@@ -73,15 +73,12 @@ type PlanTask struct {
 // ImplRound is what the implementer does on its Nth call for one task (the
 // last entry repeats).
 type ImplRound struct {
-	Files   map[string]string `json:"files,omitempty"`  // path -> full content, written in the worktree
-	Delete  []string          `json:"delete,omitempty"` // paths removed
-	Summary string            `json:"summary,omitempty"`
-	Blocker string            `json:"blocker,omitempty"`
-	// MergeIntegration merges the objective's integration branch into the task
-	// worktree first (how a corrective task builds on the candidate).
-	MergeIntegration bool       `json:"merge_integration,omitempty"`
-	NoCommit         bool       `json:"no_commit,omitempty"`
-	Questions        []Question `json:"questions,omitempty"`
+	Files     map[string]string `json:"files,omitempty"`  // path -> full content, written in the worktree
+	Delete    []string          `json:"delete,omitempty"` // paths removed
+	Summary   string            `json:"summary,omitempty"`
+	Blocker   string            `json:"blocker,omitempty"`
+	NoCommit  bool              `json:"no_commit,omitempty"`
+	Questions []Question        `json:"questions,omitempty"`
 }
 
 // Check is a shell command the tester runs for every criterion whose text

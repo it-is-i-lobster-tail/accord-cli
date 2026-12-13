@@ -321,25 +321,83 @@ func (b *promptBuilder) findings(title string, recs []model.Record) {
 	}
 }
 
-func (b *promptBuilder) answeredQuestions(jc *jobContext) {
-	recs := jc.ix.kind(model.KindQuestion, model.QuestionAnswered)
-	if len(recs) == 0 {
-		return
-	}
-	b.section("Decisions made by the user")
-	for _, r := range recs {
+// Question kinds whose answers are content (requirements and guidance), as
+// opposed to process escalations (design_rounds, review_cycles, job_failed,
+// no_progress, manual_model, ...), which never reach workers.
+const (
+	escProductFinding = "product_finding"
+	escTaskBlocked    = "task_blocked"
+)
+
+// userAnswers renders the retained answers relevant to a job: answered
+// questions that are objective-wide (no Blocks) or that name the job's task
+// (Blocks/SubjectID) or one of its criteria (Blocks). Worker questions and
+// product decisions count; a task_blocked answer counts for its own task.
+// The tester (fresh eyes) gets only objective-wide worker/product answers:
+// those are requirements, not judgments about the implementation.
+func (b *promptBuilder) userAnswers(jc *jobContext, taskID string, crits []string, tester bool) {
+	var lines []string
+	for _, r := range jc.ix.kind(model.KindQuestion, model.QuestionAnswered) {
 		q := decode[model.Question](r)
-		ans := ""
-		if q.Answer != nil {
-			ans = q.Answer.Text
-			for _, o := range q.Options {
-				if o.Key == q.Answer.OptionKey {
-					ans = strings.TrimSpace(o.Label + " " + ans)
+		if q.Answer == nil {
+			continue
+		}
+		wide := len(q.Blocks) == 0
+		names := taskID != "" && (q.SubjectID == taskID || containsStr(q.Blocks, taskID))
+		for _, c := range crits {
+			names = names || containsStr(q.Blocks, c)
+		}
+		ok := false
+		switch q.Escalation {
+		case "", escProductFinding:
+			ok = wide || (!tester && names)
+		case escTaskBlocked:
+			ok = !tester && names
+		}
+		if !ok {
+			continue
+		}
+		var a strings.Builder
+		fmt.Fprintf(&a, "- %s: %s", r.ID, q.Title)
+		for _, o := range q.Options {
+			if o.Key == q.Answer.OptionKey {
+				fmt.Fprintf(&a, "\n  chosen option: %s", o.Label)
+				if o.Consequences != "" {
+					fmt.Fprintf(&a, " (consequences: %s)", o.Consequences)
 				}
 			}
 		}
-		b.line("- %s: %s\n  answer: %s", r.ID, q.Title, ans)
+		if t := strings.TrimSpace(q.Answer.Text); t != "" {
+			fmt.Fprintf(&a, "\n  the user wrote: %s", t)
+		}
+		lines = append(lines, a.String())
 	}
+	if len(lines) == 0 {
+		return
+	}
+	b.section("Decisions made by the user")
+	b.line("These answers are binding requirements; follow them.")
+	for _, l := range lines {
+		b.line("%s", l)
+	}
+}
+
+func containsStr(list []string, s string) bool {
+	for _, x := range list {
+		if x == s {
+			return true
+		}
+	}
+	return false
+}
+
+// critIDs returns the IDs of recs.
+func critIDs(recs []model.Record) []string {
+	out := make([]string, 0, len(recs))
+	for _, r := range recs {
+		out = append(out, r.ID)
+	}
+	return out
 }
 
 func (b *promptBuilder) taskDetail(r model.Record) {
@@ -423,6 +481,7 @@ func researchPrompt(jc *jobContext) (string, string, json.RawMessage) {
 		}
 	}
 	b.findings("Assumptions found to be wrong", assum)
+	b.userAnswers(jc, "", critIDs(jc.activeCriteria()), false)
 	b.workspace(jc)
 	b.extras(jc)
 	return systemPrompt(jc.persona, schema), b.String(), schema
@@ -461,7 +520,7 @@ func designPrompt(jc *jobContext) (string, string, json.RawMessage) {
 		}
 	}
 	b.findings("Open interface findings", iface)
-	b.answeredQuestions(jc)
+	b.userAnswers(jc, "", critIDs(jc.activeCriteria()), false)
 	b.workspace(jc)
 	b.extras(jc)
 	return systemPrompt(jc.persona, schema), b.String(), schema
@@ -481,6 +540,7 @@ func challengePrompt(jc *jobContext) (string, string, json.RawMessage) {
 	b.sections("Baseline sections (pinned revisions)", jc.baselineSections(jc.baseline))
 	b.section("Architect's rationale")
 	b.line("%s", bl.Rationale)
+	b.userAnswers(jc, "", critIDs(jc.activeCriteria()), false)
 	b.workspace(jc)
 	b.extras(jc)
 	return systemPrompt(jc.persona, schema), b.String(), schema
@@ -525,6 +585,7 @@ func planPrompt(jc *jobContext) (string, string, json.RawMessage) {
 	if p := jc.ix.latest(model.KindPlan); p != nil && p.State == model.PlanChallenged {
 		b.challenges(fmt.Sprintf("Challenges to the previous plan %s", p.ID), jc.approvalsFor(p.ID))
 	}
+	b.userAnswers(jc, "", critIDs(jc.activeCriteria()), false)
 	b.workspace(jc)
 	b.extras(jc)
 	return systemPrompt(jc.persona, schema), b.String(), schema
@@ -549,6 +610,7 @@ func planCheckPrompt(jc *jobContext) (string, string, json.RawMessage) {
 			b.WriteByte('\n')
 		}
 	}
+	b.userAnswers(jc, "", critIDs(jc.activeCriteria()), false)
 	b.workspace(jc)
 	b.extras(jc)
 	return systemPrompt(jc.persona, schema), b.String(), schema
@@ -570,6 +632,7 @@ func implementPrompt(jc *jobContext) (string, string, json.RawMessage) {
 	if base := jc.baseline; base != nil {
 		b.sections("Design (approved baseline)", jc.baselineSections(base))
 	}
+	b.userAnswers(jc, jc.task.ID, t.Criteria, false)
 	b.challenges("Review feedback on earlier candidates of this task", jc.approvalsFor(jc.task.ID))
 	var fs []model.Record
 	for _, r := range jc.ix.kind(model.KindFinding) {
@@ -579,6 +642,16 @@ func implementPrompt(jc *jobContext) (string, string, json.RawMessage) {
 		}
 	}
 	b.findings("Findings for this task", fs)
+	if t.CorrectsFinding != "" && jc.ws.base != "" {
+		for _, r := range jc.ix.kind(model.KindCandidate) {
+			if decode[model.Candidate](r).Commit == jc.ws.base {
+				b.section("Starting point")
+				b.line("This is a corrective task: your worktree starts from commit %s of candidate %s, so it already "+
+					"contains the integrated work of every other task. Change only what the fix needs.", jc.ws.base, r.ID)
+				break
+			}
+		}
+	}
 	if len(t.Deps) > 0 {
 		b.section("Dependencies (already merged into your worktree)")
 		for _, id := range t.Deps {
@@ -615,6 +688,7 @@ func reviewPrompt(jc *jobContext) (string, string, json.RawMessage) {
 		b.section("Implementer's summary")
 		b.line("%s", t.Summary)
 	}
+	b.userAnswers(jc, jc.task.ID, t.Criteria, false)
 	b.workspace(jc)
 	b.extras(jc)
 	return systemPrompt(jc.persona, schema), b.String(), schema
@@ -658,6 +732,7 @@ func integratePrompt(jc *jobContext) (string, string, json.RawMessage) {
 	}
 	b.section("Verification environment")
 	b.line("%s: %s", ws.envName, ws.envDesc)
+	b.userAnswers(jc, "", critIDs(jc.activeCriteria()), false)
 	b.workspace(jc)
 	b.extras(jc)
 	return systemPrompt(jc.persona, schema), b.String(), schema
@@ -665,7 +740,9 @@ func integratePrompt(jc *jobContext) (string, string, json.RawMessage) {
 
 // verifyPrompt deliberately contains nothing about how implementers,
 // reviewers or the integrator judged the work: no tasks, summaries,
-// approvals or build results. The tester verifies with fresh eyes.
+// approvals or build results. The tester verifies with fresh eyes. The
+// user's objective-wide product answers are requirements, so they are
+// included (process escalations and task-scoped answers are not).
 func verifyPrompt(jc *jobContext) (string, string, json.RawMessage) {
 	schema := outputSchema(js{"evidence": sArr(sObj(js{
 		"criterion_id": sStr("the exact criterion ID"),
@@ -694,6 +771,7 @@ func verifyPrompt(jc *jobContext) (string, string, json.RawMessage) {
 	if jc.ws.setupLog != "" {
 		b.line("Setup already run:\n```\n%s\n```", tail(jc.ws.setupLog, 4000))
 	}
+	b.userAnswers(jc, "", nil, true)
 	b.workspace(jc)
 	b.extras(jc)
 	return systemPrompt(jc.persona, schema), b.String(), schema

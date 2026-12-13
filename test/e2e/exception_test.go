@@ -32,7 +32,7 @@ func (e *env) socket() string {
 func persistentFailureScenario() *scenario.Scenario {
 	sc := defectScenario()
 	sc.OpenFindings = false
-	sc.Implement["fix-*"] = []scenario.ImplRound{{MergeIntegration: true, Files: map[string]string{"NOTES.md": "tried; still failing\n"},
+	sc.Implement["fix-*"] = []scenario.ImplRound{{Files: map[string]string{"NOTES.md": "tried; still failing\n"},
 		Summary: "Investigated; no code change fixes the round trip yet"}}
 	return sc
 }

@@ -9,8 +9,9 @@ of them in the same change.
 
 - `accordd` — the one persistent service. Owns the SQLite DB and artifact
   store, runs the coordinator and scheduler, listens on a Unix socket
-  (`<data>/accord.sock`, mode 0600). On macOS it is supervised by a user
-  launchd agent (`accord service install`).
+  (`<data>/accord.sock`, mode 0600) and holds an exclusive lock on
+  `<data>/accord.lock` (a second instance refuses to start). On macOS it is
+  supervised by a user launchd agent (`accord service install`).
 - `accord` — the small internal client. Subcommands map 1:1 to `api.Service`.
   `accord mcp` is the MCP wrapper (stdio, and loopback HTTP for apps that need
   a URL) exposing the same tool contract.
@@ -19,7 +20,7 @@ of them in the same change.
 Data dir: `~/Library/Application Support/Accord/` on macOS,
 `$XDG_DATA_HOME/accord` (or `~/.local/share/accord`) elsewhere, overridable by
 `ACCORD_HOME`. Contains `accord.sqlite3` (WAL), `artifacts/`, `config.json`,
-`accord.sock`, `worktrees/`, `logs/`, `backups/`.
+`accord.sock`, `accord.lock`, `worktrees/`, `logs/`, `backups/`.
 
 ## Packages (dependency order; no cycles)
 
@@ -64,8 +65,11 @@ Data dir: `~/Library/Application Support/Accord/` on macOS,
 Inside one `BEGIN IMMEDIATE` transaction:
 
 1. Authenticate: empty credential = user; otherwise assignment must exist, be
-   active, and `sha256(token)` must equal `token_hash`. The actor's persona is
-   the assignment's persona; its objective must equal `ObjectiveID`.
+   active, and `sha256(token)` must equal `token_hash`. Tokens are
+   HMAC-derived from a service secret and the assignment ID; only the
+   executor holds them (it reports on the worker's behalf), workers never
+   receive them. The actor's persona is the assignment's persona; its
+   objective must equal `ObjectiveID`.
 2. Idempotency: look up `receipts[request_id]`. If present and the content
    hash matches → return the stored receipt with `Replayed=true` (still apply
    the cursor ack, which is monotonic). If present with a different hash →
@@ -73,6 +77,7 @@ Inside one `BEGIN IMMEDIATE` transaction:
    `{actor, objective_id, expected, changes, note}`.
 3. Expected revisions: every `Expected[id]` and every `Change.ExpectedRev`
    must equal the current rev → else `conflict` with details; nothing applied.
+   On pause/resume/cancel and `job.retry` `ExpectedRev` is advisory (ignored).
 4. For each change: check `api.Permitted`, validate payload, enforce the gate
    rules below, apply (new revision + event). New record IDs are
    `<prefix>_<first 16 hex of sha256(request_id + "/" + change_index + "/" + sub_index)>`.
@@ -106,20 +111,23 @@ events with `seq > cursor` ascending, limited; it never writes.
 - `plan.propose`: planner, requires a current approved baseline. Every active
   required criterion must be covered by ≥1 task; deps must be acyclic and
   refer to tasks in the plan. Creates task records (state `planned`) and a
-  plan record. Tasks approved under an earlier plan whose key+content are
-  unchanged are carried over, not recreated.
+  plan record. Any non-cancelled earlier task whose key+content match is
+  carried over, not recreated; the other earlier tasks are cancelled.
 - `approval.submit` on a plan: architect. Approve → plan `approved`, tasks
   `planned` → `pending`.
 - `task.submit`: the task's implementer assignment; task must be
-  `implementing`; commit must be non-empty and differ from the base commit.
-  → `in_review`.
+  `implementing`; commit must be non-empty and differ from the base commit
+  (`Task.BaseCommit`: set by the coordinator for corrective tasks, else
+  reported by the executor). → `in_review`.
 - `task.block`: → `blocked`; coordinator raises a user question.
 - `approval.submit` on a task: the task's reviewer assignment; target rev and
   `candidate_commit` must equal the task's current ones; task must be
   `in_review`. Approve → `approved`. Challenge → `implementing` with
   `review_cycles+1`; at `max_review_cycles` → `escalated` + user question.
 - `candidate.record`: integrator; every non-cancelled task must be `approved`
-  and listed with its approved commit. Previous candidates → `superseded`.
+  and listed with its approved commit. Previous candidates → `superseded`
+  (only a newer `candidate.record` supersedes a candidate; a candidate that
+  stops being current because of new work stays `built`).
 - `evidence.record`: tester; criterion must be active; candidate must be the
   current `built` candidate. Evidence is immutable.
 - `finding.open`: anyone. Routed by `advance`.
@@ -130,7 +138,16 @@ events with `seq > cursor` ascending, limited; it never writes.
 ## Workflow (`advance`), run at the end of every accepted report
 
 `advance` is a deterministic function of the objective's records. It is
-idempotent: jobs are inserted with unique `dedupe_key`s (`INSERT OR IGNORE`).
+idempotent: jobs are inserted with unique `dedupe_key`s (`INSERT OR IGNORE`):
+`research:<obj>:<round>`, `design:<obj>:<round>`, `challenge:<baseline>`,
+`plan:<obj>:<round>:<baselineID>`, `plan_check:<plan>`,
+`implement:<task>:<cycle>`, `review:<task>:<commit>`,
+`integrate:<obj>:<hash of task@commit>:<n candidates>`,
+`verify:<cand>:<hash of lacking criterion id@rev>`; implement/review keys
+gain `:a<n>` once n answered questions name the task. A succeeded job that
+is still wanted re-runs only if the user answered a question since its last
+attempt (or its last report changed records and attempts remain); otherwise
+a `no_progress` escalation.
 It does nothing when the objective is paused, cancelled, failed or completed,
 and creates no new jobs while an objective-wide question is open
 (`waiting_input`).
@@ -158,8 +175,12 @@ and creates no new jobs while an objective-wide question is open
    finding.
 7. **Findings** (open → routed):
    - `code` → coordinator creates a corrective task (`pending`,
-     `corrects_finding` set, criteria copied) → flows through 4–6 again.
-     Bounded by `max_correction_rounds` → escalate.
+     `corrects_finding` set, criteria copied, no deps, `base_commit` = the
+     commit of the finding's candidate, else of the newest built/build_failed
+     candidate, else empty = base branch head) → flows through 4–6 again; its
+     worktree starts from that commit, which already contains every other
+     task, so integration merges it cleanly. Bounded by
+     `max_correction_rounds` → escalate.
    - `interface` → baseline superseded; phase back to design.
    - `assumption` → brief invalidated; job `research` round n+1, then design.
    - `product` → coordinator asks the user a question (objective-wide).
@@ -172,17 +193,32 @@ and creates no new jobs while an objective-wide question is open
    `ready_with_accepted_exceptions`.
 
 Escalation = coordinator-authored question with `escalation` set + state
-`waiting_input`. The user's answer (option keys `continue`, `stop`, or a
-persona-specific choice) resets the relevant bound or cancels.
+`waiting_input`. Kinds: `design_rounds`, `plan_rounds`, `review_cycles`,
+`correction_rounds`, `product_finding`, `manual_model`, `job_failed`,
+`no_progress`, `task_blocked`. The user's answer (option keys `continue`,
+`stop`, `retry`, or a persona-specific choice) resets the relevant bound,
+retries or cancels.
+
+Worker questions (no `escalation`): answering one asked by persona P re-runs
+P's stage job with the answer while that stage's artifact is not approved —
+a baseline or plan proposed in the same run is superseded (design/plan round
+n+1, input carries the answers), a task the implementer submitted goes back
+to `implementing`; a run that produced nothing has its job re-queued. Once
+the artifact is approved (or has no approval step: brief, candidate,
+evidence) the answer only flows downstream. Prompts of every persona carry
+the answered questions that are objective-wide or name the job's task or
+criteria (title, chosen option + consequences, free text); the tester gets
+only objective-wide worker/`product_finding` answers. Process escalations
+reach no prompt.
 
 Role assignment: `coord` resolves config (service ⊕ objective overrides),
 picks a profile per `RoleConfig.Selection`, enforces provider independence
 (challenger ≠ architect, reviewer ≠ implementer) by filtering candidates, and
-stores an `Assignment` with a fresh random token (only the hash is stored;
-the token is handed to the executor through `coord`'s in-process
-`AssignmentToken`/re-issue API). Assignments persist through retries.
-Random choices use a seed derived from the objective and subject IDs so a
-replay makes the same choice.
+stores an `Assignment` whose token is HMAC-derived (only the hash is
+stored; the executor obtains the token through `coord`'s in-process
+`AssignmentToken` API and never passes it to the worker). Assignments
+persist through retries. Random choices use a seed derived from the
+objective and subject IDs so a replay makes the same choice.
 
 ## Acceptance (`board`)
 
@@ -191,8 +227,8 @@ Per active criterion, in priority order:
 | status | when |
 |---|---|
 | `blocked` | a linked task is `blocked`/`escalated`, or an open question blocks it |
-| `missing_work` | no linked task, or a linked task is not `approved`, or no built candidate |
-| `failed` | newest current evidence is `fail` |
+| `failed` | newest evidence for the current criterion rev on the newest non-superseded `built` candidate is `fail` (and no newer built candidate passes it) — also while corrective work makes that candidate non-current; Reason names the candidate and any corrective task in progress |
+| `missing_work` | no linked task, or a linked task is not `approved`, or no current built candidate |
 | `stale_evidence` | evidence exists but none is for the current criterion rev AND current candidate |
 | `missing_evidence` | work is integrated but there is no evidence at all |
 | `satisfied` | newest current evidence is `pass` |
@@ -211,11 +247,15 @@ each unsatisfied required criterion and each blocking finding is named by an
   (`max_objective_attempts`, `max_objective_cost_usd`; exceeding → objective
   `failed` with reason). Claiming creates an `Attempt` with a pre-allocated
   `request_id` and a lease; a heartbeat renews the lease.
-- Execute: prepare workspace (task worktree for implement; detached
-  read-only checkout for review; integration worktree for integrate; fresh
-  worktree of the candidate commit for verify), build the prompt from the
-  snapshot (scoped context), launch the provider with persona permissions
-  and an explicit session ID, store raw output as an artifact, parse
+- Execute: prepare workspace (task worktree for implement, branched from
+  `Task.BaseCommit` when set, else from the base branch head plus the
+  dependencies' approved commits; disposable writable detached checkout of
+  the candidate commit for review, diff stat against the task base;
+  integration worktree for integrate; fresh worktree of the candidate commit
+  for verify), build the prompt from the snapshot (scoped context), launch
+  the provider with persona permissions and an explicit session ID where the
+  CLI supports it (Codex assigns its own thread ID, which is recorded and
+  resumed), store raw output as an artifact, parse
   `api.WorkerOutput`, translate to a report, submit with the attempt's
   `request_id` and the assignment credential.
 - Outcomes: accepted → attempt/job `succeeded`. `conflict`/`gate` → job
@@ -239,7 +279,7 @@ each unsatisfied required criterion and each blocking finding is named by an
 | researcher | read-only repo | read-only cmds, web | |
 | architect, challenger, planner | read-only repo | read-only cmds | |
 | implementer | write in task worktree only | build/test/git commit; no push | |
-| reviewer | read-only checkout of candidate | build/test, no writes outside tmp | other provider than implementer |
+| reviewer | writable disposable checkout of candidate (discarded) | build/test | other provider than implementer |
 | integrator | write in integration worktree | build/test/git merge; no push | |
 | tester | write in fresh verify worktree | build/test/run | new session every time |
 

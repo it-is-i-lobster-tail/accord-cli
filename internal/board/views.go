@@ -820,7 +820,8 @@ type EvidenceItem struct {
 type AcceptanceItem struct {
 	CriterionStatus
 	// Evidence is the evidence the verdict rests on (failed/satisfied), or the
-	// newest stale evidence when the status is stale_evidence.
+	// newest stale evidence when the status is stale_evidence. A failed verdict
+	// during corrective work rests on evidence that is no longer current.
 	Evidence      *EvidenceItem `json:"evidence,omitempty"`
 	EvidenceCount int           `json:"evidence_count"`
 }
@@ -857,8 +858,10 @@ func (b *Board) AcceptanceView() AcceptanceView {
 		all := b.EvidenceFor(cs.CriterionID)
 		it.EvidenceCount = len(all)
 		if cs.EvidenceID != "" {
+			// failed may rest on the newest built candidate while corrective
+			// work keeps it from being current: report currency honestly.
 			e, _ := b.EvidenceByID(cs.EvidenceID)
-			it.Evidence = b.evidenceItem(e, true)
+			it.Evidence = b.evidenceItem(e, b.EvidenceCurrent(e))
 		} else if len(all) > 0 {
 			newest := all[0]
 			for _, e := range all[1:] {

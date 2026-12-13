@@ -232,6 +232,8 @@ func (w *wtx) onAnswer(qid string, q model.Question) error {
 		}
 	}
 	switch q.Escalation {
+	case "":
+		return w.revisitAsker(q)
 	case escReviewCycles:
 		if t, err := w.tx.GetRecord(q.SubjectID); err == nil && t.State == model.TaskEscalated {
 			_, err = w.update(t.ID, model.TaskImplementing, nil, w.actorString())
@@ -274,6 +276,62 @@ func (w *wtx) onAnswer(qid string, q model.Question) error {
 		}
 		_, err := w.createAssignment(model.Persona(per), subject, key)
 		return err
+	}
+	return nil
+}
+
+// revisitAsker applies the rule for an answered worker question: the asking
+// persona's stage job runs again with the answer while that stage's artifact
+// is not yet approved; once it is approved the answer only flows into
+// downstream prompts. When the asker's run produced no artifact, or the
+// artifact is still awaiting the next stage's job, reconcile re-queues the
+// asker's (or that) job because an answer arrived after its last attempt.
+// When the run DID produce an unapproved artifact along with the question,
+// that artifact is set aside here so a new round of the stage is wanted:
+//
+//	architect    proposed baseline superseded → design round n+1 (input carries the answers)
+//	planner      proposed plan superseded → plan round n+1
+//	implementer  task in_review → implementing → implement job again
+//
+// Challenger, reviewer and the architect's plan check produce verdicts: an
+// approval means the artifact is approved, a challenge already re-runs the
+// producing stage, and no verdict leaves their own job to be re-queued.
+// A brief has no approval step (it is accepted when written) and candidates
+// and evidence are records of fact, not proposals, so answers to questions
+// from the researcher, integrator and tester flow downstream (a researcher
+// question without a brief still re-runs research).
+func (w *wtx) revisitAsker(q model.Question) error {
+	per, asgID, _ := strings.Cut(q.Source, ":")
+	b, err := w.board()
+	if err != nil {
+		return err
+	}
+	switch model.Persona(per) {
+	case model.PersonaArchitect:
+		if hasApprovedBaseline(b) {
+			return nil
+		}
+		if lb, ok := b.LatestBaseline(); ok && lb.Rec.State == model.BaselineProposed {
+			_, err := w.update(lb.Rec.ID, model.BaselineSuperseded, nil, coordinatorActor)
+			return err
+		}
+	case model.PersonaPlanner:
+		if hasApprovedPlan(b) {
+			return nil
+		}
+		if lp, ok := b.LatestPlan(); ok && lp.Rec.State == model.PlanProposed {
+			_, err := w.update(lp.Rec.ID, model.PlanSuperseded, nil, coordinatorActor)
+			return err
+		}
+	case model.PersonaImplementer:
+		a, err := w.tx.GetAssignment(asgID)
+		if err != nil {
+			return nil // unknown asker: nothing to revisit
+		}
+		if t, ok := b.TaskByID(a.SubjectID); ok && t.Rec.State == model.TaskInReview {
+			_, err := w.update(t.Rec.ID, model.TaskImplementing, nil, coordinatorActor)
+			return err
+		}
 	}
 	return nil
 }
@@ -437,8 +495,12 @@ func (w *wtx) routeFindings(b *board.Board) (bool, error) {
 			if d.CandidateID != "" {
 				desc = fmt.Sprintf("%s\n\n(Found on candidate %s; build on top of it.)", d.Detail, d.CandidateID)
 			}
+			// The corrective worktree starts from the failing candidate's commit
+			// (which already integrates every other task); the executor creates
+			// the task branch at Task.BaseCommit when it is set.
 			task := model.Task{Title: "Fix: " + d.Title, Description: desc, Criteria: crits, Deps: []string{},
-				Tests: "Add or fix a test that reproduces the finding, then make it pass.", CorrectsFinding: f.Rec.ID}
+				Tests: "Add or fix a test that reproduces the finding, then make it pass.", CorrectsFinding: f.Rec.ID,
+				BaseCommit: correctionBase(b, d.CandidateID)}
 			key := "fix-" + f.Rec.ID
 			for n := 2; ; n++ {
 				if _, err := w.tx.GetRecordByKey(w.objID, model.KindTask, key); err != nil {
@@ -486,6 +548,23 @@ func (w *wtx) routeFindings(b *board.Board) (bool, error) {
 		return true, nil
 	}
 	return false, nil
+}
+
+// correctionBase is the commit a corrective task builds on: the commit of the
+// candidate the finding was found on, else the newest built/build_failed
+// candidate's, else "" (the executor then starts from the base branch head).
+func correctionBase(b *board.Board, candidateID string) string {
+	if c, ok := b.CandidateByID(candidateID); ok && c.Data.Commit != "" {
+		return c.Data.Commit
+	}
+	cands := b.Candidates()
+	for i := len(cands) - 1; i >= 0; i-- {
+		c := cands[i]
+		if (c.Rec.State == model.CandidateBuilt || c.Rec.State == model.CandidateBuildFailed) && c.Data.Commit != "" {
+			return c.Data.Commit
+		}
+	}
+	return ""
 }
 
 func correctionRound(f model.Finding, id string) string {

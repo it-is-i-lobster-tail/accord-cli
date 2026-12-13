@@ -11,15 +11,15 @@ import (
 // Acceptance statuses, in priority order (first match wins).
 const (
 	StatusBlocked         = "blocked"
-	StatusMissingWork     = "missing_work"
 	StatusFailed          = "failed"
+	StatusMissingWork     = "missing_work"
 	StatusStaleEvidence   = "stale_evidence"
 	StatusMissingEvidence = "missing_evidence"
 	StatusSatisfied       = "satisfied"
 )
 
 // Statuses lists the acceptance statuses in priority order.
-var Statuses = []string{StatusBlocked, StatusMissingWork, StatusFailed, StatusStaleEvidence, StatusMissingEvidence, StatusSatisfied}
+var Statuses = []string{StatusBlocked, StatusFailed, StatusMissingWork, StatusStaleEvidence, StatusMissingEvidence, StatusSatisfied}
 
 // CriterionStatus is the acceptance verdict for one active criterion.
 type CriterionStatus struct {
@@ -43,8 +43,10 @@ type CriterionStatus struct {
 // in criterion creation order, against the table in ARCHITECTURE.md:
 //
 //	blocked          a linked task is blocked/escalated, or an open question blocks it
+//	failed           newest evidence (current criterion rev) on the newest
+//	                 non-superseded built candidate is fail, even while
+//	                 corrective work makes that candidate no longer current
 //	missing_work     no linked task, a linked task not approved, or no current built candidate
-//	failed           newest current evidence is fail
 //	stale_evidence   evidence exists but none is current
 //	missing_evidence integrated, no evidence at all
 //	satisfied        newest current evidence is pass
@@ -112,6 +114,36 @@ func (b *Board) criterionStatus(c Criterion, cand Candidate, hasCand bool) Crite
 		return set(StatusBlocked, capitalize(strings.Join(why, "; "))+".")
 	}
 
+	// failed: the newest evidence for the current criterion rev on the newest
+	// non-superseded built candidate is a fail. Candidates are superseded only
+	// by a newer candidate.record, so no newer built candidate (with or without
+	// passing evidence) can exist; while corrective work is pending that
+	// candidate is no longer current, but the failure stays visible.
+	if lc, ok := b.latestBuiltCandidate(); ok {
+		var newest Evidence
+		found := false
+		for _, e := range b.EvidenceFor(id) {
+			if b.evidenceCurrentFor(e, lc) && (!found || newerEvidence(e, newest)) {
+				newest, found = e, true
+			}
+		}
+		if found && newest.Data.Result == model.ResultFail {
+			cs.EvidenceID = newest.Rec.ID
+			reason := fmt.Sprintf("The check failed on candidate %s/%s per evidence %s%s.",
+				lc.Rec.ID, short(lc.Data.Commit), newest.Rec.ID, colon(truncate(newest.Data.Details, 160)))
+			var fixes []string
+			for _, t := range linked {
+				if t.Data.CorrectsFinding != "" && !b.TaskApproved(t) {
+					fixes = append(fixes, t.Rec.ID)
+				}
+			}
+			if len(fixes) > 0 {
+				reason += fmt.Sprintf(" Corrective task %s is in progress.", strings.Join(fixes, ", "))
+			}
+			return set(StatusFailed, reason)
+		}
+	}
+
 	// missing_work
 	if len(linked) == 0 {
 		return set(StatusMissingWork, "No task serves this criterion.")
@@ -149,6 +181,8 @@ func (b *Board) criterionStatus(c Criterion, cand Candidate, hasCand bool) Crite
 		if newest.Data.Result == model.ResultPass {
 			return set(StatusSatisfied, fmt.Sprintf("Passed on %s per evidence %s.", where, newest.Rec.ID))
 		}
+		// Unreachable in practice (the current candidate is the newest built
+		// one, handled above); kept so a non-pass never reads satisfied.
 		return set(StatusFailed, fmt.Sprintf("Newest current evidence %s on %s is %q%s.",
 			newest.Rec.ID, where, newest.Data.Result, colon(truncate(newest.Data.Details, 160))))
 	}
@@ -157,6 +191,17 @@ func (b *Board) criterionStatus(c Criterion, cand Candidate, hasCand bool) Crite
 			len(all), c.Rec.Rev, cand.Rec.ID))
 	}
 	return set(StatusMissingEvidence, fmt.Sprintf("Work is integrated in candidate %s but no evidence has been recorded.", cand.Rec.ID))
+}
+
+// latestBuiltCandidate returns the newest candidate that is built (not
+// superseded or build_failed), current or not.
+func (b *Board) latestBuiltCandidate() (Candidate, bool) {
+	for i := len(b.candidates) - 1; i >= 0; i-- {
+		if b.candidates[i].Rec.State == model.CandidateBuilt {
+			return b.candidates[i], true
+		}
+	}
+	return Candidate{}, false
 }
 
 // newerEvidence orders by created_at, then ID.

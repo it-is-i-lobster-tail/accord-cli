@@ -627,10 +627,38 @@ func TestAcceptancePriorityOrder(t *testing.T) {
 	f.evidence("evid_a2", "crit_a", "cand_1", model.ResultFail)
 	f.setState("task_1", model.TaskBlocked)
 	wantStatus(t, f.board(), "crit_a", StatusBlocked)
-	// missing_work beats failed (task unapproved, failing evidence on the old candidate is not current anyway)
+	// failed beats missing_work: cand_1 is no longer current (task_1 is being
+	// re-implemented) but it is still the newest built candidate and its newest
+	// evidence fails, so the failure stays visible while the work is pending.
 	f = ready(t)
 	f.evidence("evid_a2", "crit_a", "cand_1", model.ResultFail)
 	f.setState("task_1", model.TaskImplementing)
+	cs := wantStatus(t, f.board(), "crit_a", StatusFailed)
+	if cs.EvidenceID != "evid_a2" || !strings.Contains(cs.Reason, "cand_1") || strings.Contains(cs.Reason, "Corrective task") {
+		t.Fatalf("%+v", cs)
+	}
+	// ... but a newer pass on that candidate does not turn into satisfied while
+	// the work is unapproved: it is missing_work again.
+	f.evidence("evid_a3", "crit_a", "cand_1", model.ResultPass)
+	wantStatus(t, f.board(), "crit_a", StatusMissingWork)
+	// a pending corrective task is named in the reason; it outranks missing_work
+	f = ready(t)
+	f.evidence("evid_a2", "crit_a", "cand_1", model.ResultFail)
+	f.task("task_fix", nil, "crit_a")
+	mut(f, "task_fix", model.TaskImplementing, func(d *model.Task) { d.CorrectsFinding = "find_1" })
+	cs = wantStatus(t, f.board(), "crit_a", StatusFailed)
+	if !strings.Contains(cs.Reason, "Corrective task task_fix is in progress") {
+		t.Fatalf("reason %q", cs.Reason)
+	}
+	// once a newer candidate is recorded (cand_1 superseded), the old failure is
+	// only stale history
+	f.setState("cand_1", model.CandidateSuperseded)
+	f.candidate("cand_2", "c-int-2", "task_1", "task_2")
+	wantStatus(t, f.board(), "crit_a", StatusMissingWork) // task_fix not approved / not included
+	// build_failed newest candidate: no built candidate, missing_work
+	f = ready(t)
+	f.evidence("evid_a2", "crit_a", "cand_1", model.ResultFail)
+	f.setState("cand_1", model.CandidateBuildFailed)
 	wantStatus(t, f.board(), "crit_a", StatusMissingWork)
 	// failed beats stale (stale older evidence + current fail)
 	f = ready(t)

@@ -25,7 +25,7 @@ func defectScenario() *scenario.Scenario {
 			"t1-writer": {{Files: map[string]string{"src/writer.sh": writerSh, "tests/test_writer.sh": writerTest}, Summary: "Added the writer"}},
 			"t2-reader": {{Files: map[string]string{"src/reader.sh": readerColon, "tests/test_reader.sh": readerColonTest}, Summary: "Added the reader"}},
 			// The corrective task: build on the failing candidate, make the reader accept both forms.
-			"fix-*": {{MergeIntegration: true, Files: map[string]string{"src/reader.sh": readerBoth, "tests/test_reader.sh": readerBothTest},
+			"fix-*": {{Files: map[string]string{"src/reader.sh": readerBoth, "tests/test_reader.sh": readerBothTest},
 				Summary: "Reader now accepts key=value as emitted by the writer"}},
 		},
 		Checks: []scenario.Check{
@@ -84,11 +84,15 @@ func TestMilestone4CrossComponentDefect(t *testing.T) {
 	if accA.Readiness == model.Ready || len(accA.Gaps) == 0 {
 		t.Errorf("acceptance says ready despite the failure: %+v", accA)
 	}
-	// While the corrective task is unfinished the criterion is missing_work (the
-	// table puts that above failed); it must in any case never read satisfied.
+	// While the corrective task is unfinished the failure stays visible: the
+	// criterion reads failed (not missing_work), naming the failing candidate and
+	// the corrective task in progress.
 	rt := critStatus(accA, "round trip")
-	if rt.Status != board.StatusFailed && rt.Status != board.StatusMissingWork {
-		t.Errorf("round-trip criterion status %s", rt.Status)
+	if rt.Status != board.StatusFailed {
+		t.Errorf("round-trip criterion status %s during the fix, want failed", rt.Status)
+	}
+	if len(workA.Candidates) == 0 || !strings.Contains(rt.Reason, workA.Candidates[0].ID) || !strings.Contains(rt.Reason, "Corrective task") {
+		t.Errorf("failed reason should name the failing candidate and the corrective task: %q", rt.Reason)
 	}
 	if rt.Evidence == nil || rt.Evidence.Result != model.ResultFail || rt.Evidence.Procedure == "" || rt.Evidence.CandidateCommit == "" || len(rt.Evidence.Artifacts) == 0 {
 		t.Errorf("failed criterion lacks its failing evidence: %+v", rt.Evidence)

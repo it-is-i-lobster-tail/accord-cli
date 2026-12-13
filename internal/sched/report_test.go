@@ -55,6 +55,21 @@ func seedBoard(f *fixture) *board {
 		Commit: b.commitA, Branch: "accord/obj_1/integration", Tasks: []model.TaskCommit{{TaskID: "task_a", Rev: 1, Commit: b.commitA}},
 		BuildCommand: "go test ./...", BuildResult: model.ResultPass, Notes: "INTEGRATOR-NOTES-XYZ",
 	}))
+	// Answered (and one open) questions: which ones reach which prompt is
+	// checked by checkAnswers.
+	ans := func(id, esc, text string, blocks ...string) {
+		put(f.record(model.KindQuestion, id, "", model.QuestionAnswered, model.Question{Title: "TITLE-" + id, Context: "c",
+			Options:        []model.Option{{Key: "x", Label: "LABEL-" + id, Consequences: "CONSEQ-" + id}, {Key: "y", Label: "other"}},
+			Recommendation: "x", Blocks: blocks, Escalation: esc, Source: "architect:asg_arch", Answer: &model.Answer{OptionKey: "x", Text: text}}))
+	}
+	ans("q_wide", "", "WIDE-ANSWER")
+	ans("q_prod", "product_finding", "PRODUCT-ANSWER")
+	ans("q_taskb", "", "TASKB-ANSWER", "task_b")
+	ans("q_crita", "", "CRITA-ANSWER", "crit_a")
+	ans("q_proc", "design_rounds", "PROCESS-ANSWER")
+	ans("q_fail", "job_failed", "JOBFAILED-ANSWER")
+	put(f.record(model.KindQuestion, "q_open", "", model.QuestionOpen, model.Question{Title: "OPEN-QUESTION", Context: "c",
+		Options: []model.Option{{Key: "x", Label: "x"}, {Key: "y", Label: "y"}}, Source: "architect:asg_arch"}))
 	f.assignment("asg_res", model.PersonaResearcher, f.obj, "claude")
 	f.assignment("asg_arch", model.PersonaArchitect, f.obj, "claude")
 	f.assignment("asg_chal", model.PersonaChallenger, f.obj, "codex")
@@ -325,6 +340,79 @@ func TestReportForEveryJobKind(t *testing.T) {
 			}
 			assertStrictSchema(t, inv.OutputSchema)
 			c.check(t, f, b, req, inv)
+			checkAnswers(t, c.kind, inv.Prompt)
 		})
+	}
+}
+
+// checkAnswers: every persona but the tester sees the answers that are
+// objective-wide or name its task/criteria (title, chosen label,
+// consequences, free text); the tester sees only objective-wide worker and
+// product answers; process escalations and open questions reach nobody.
+func checkAnswers(t *testing.T, kind model.JobKind, prompt string) {
+	t.Helper()
+	want := map[string]bool{"WIDE-ANSWER": true, "TITLE-q_wide": true, "LABEL-q_wide": true, "CONSEQ-q_wide": true, "PRODUCT-ANSWER": true}
+	never := []string{"PROCESS-ANSWER", "JOBFAILED-ANSWER", "OPEN-QUESTION"}
+	switch kind {
+	case model.JobVerify:
+		never = append(never, "TASKB-ANSWER", "CRITA-ANSWER")
+	case model.JobImplement: // task_b serves crit_b
+		want["TASKB-ANSWER"] = true
+		never = append(never, "CRITA-ANSWER")
+	case model.JobReview: // task_c serves crit_a
+		want["CRITA-ANSWER"] = true
+		never = append(never, "TASKB-ANSWER")
+	default: // objective-level jobs see every criterion
+		want["CRITA-ANSWER"] = true
+		never = append(never, "TASKB-ANSWER")
+	}
+	for s := range want {
+		if !strings.Contains(prompt, s) {
+			t.Errorf("%s prompt lacks %s", kind, s)
+		}
+	}
+	for _, s := range never {
+		if strings.Contains(prompt, s) {
+			t.Errorf("%s prompt must not contain %s", kind, s)
+		}
+	}
+}
+
+// TestCorrectiveTaskStartsFromBaseCommit: a task the coordinator created with
+// BaseCommit set (a corrective task, based on the failing candidate) gets its
+// worktree branched from that commit, not from the base branch head, and the
+// submit and the prompt report it as the base.
+func TestCorrectiveTaskStartsFromBaseCommit(t *testing.T) {
+	f := newFixture(t)
+	b := seedBoard(f)
+	f.record(model.KindFinding, "find_1", "", model.FindingRouted, model.Finding{Title: "round trip fails", Detail: "d",
+		Route: model.RouteCode, Severity: model.SeverityBlocking, CandidateID: "cand_1", CorrectiveTaskID: "task_fix"})
+	f.record(model.KindTask, "task_fix", "fix-find_1", model.TaskImplementing, model.Task{Title: "Fix", Description: "fix it",
+		Criteria: []string{"crit_a"}, Deps: []string{}, CorrectsFinding: "find_1", BaseCommit: b.commitA})
+	f.assignment("asg_fix", model.PersonaImplementer, "task_fix", "claude")
+	f.job("job_1", model.JobImplement, "task_fix", "asg_fix")
+	p := f.provs["claude"]
+	var startHead string
+	p.set(func(ctx context.Context, inv provider.Invocation) (*provider.Result, error) {
+		startHead = git(t, inv.WorkDir, "rev-parse", "HEAD")
+		writeFile(t, filepath.Join(inv.WorkDir, "fix.txt"), "fixed\n")
+		return result(inv, map[string]any{"summary": "fixed", "blocker": ""}), nil
+	})
+	if n := f.tick(); n != 1 {
+		t.Fatalf("claimed %d", n)
+	}
+	if fin := f.rt.lastFinish(t); fin.Kind != OutcomeSucceeded {
+		t.Fatalf("outcome %s: %s", fin.Kind, fin.Error)
+	}
+	if startHead != b.commitA {
+		t.Fatalf("corrective worktree started at %s, want the candidate commit %s (base branch head is %s)", startHead, b.commitA, f.base)
+	}
+	sub := changeData[api.TaskSubmit](t, f.rt.lastReport(t).Changes[0])
+	if sub.BaseCommit != b.commitA || sub.CandidateCommit == b.commitA {
+		t.Fatalf("submit = %+v", sub)
+	}
+	inv := p.lastCall(t)
+	if !strings.Contains(inv.Prompt, "starts from commit "+b.commitA+" of candidate cand_1") {
+		t.Errorf("prompt does not explain the starting point")
 	}
 }

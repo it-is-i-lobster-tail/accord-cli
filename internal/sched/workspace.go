@@ -91,8 +91,9 @@ func (s *Scheduler) taskBaseFile(obj, task string) string {
 }
 
 // readTaskBase returns the base commit recorded when the task worktree was
-// first prepared ("" if none). The coordinator has no op to store a task's
-// base commit yet, so the executor keeps it next to the worktree.
+// first prepared from the base branch ("" if none). Until the first
+// task.submit stores it on the task, the executor keeps it next to the
+// worktree.
 func (s *Scheduler) readTaskBase(obj, task string) (string, error) {
 	b, err := os.ReadFile(s.taskBaseFile(obj, task))
 	if err != nil {
@@ -168,6 +169,11 @@ func (s *Scheduler) prepare(ctx context.Context, jc *jobContext) (*workspace, er
 		ws.dir = s.taskDir(objID, jc.task.ID)
 		ws.branch = "accord/" + objID + "/" + jc.task.ID
 		ws.access = provider.AccessWorkspaceWrite
+		// Task.BaseCommit is set by the coordinator when it creates a task that
+		// must start from a specific commit (a corrective task starts from the
+		// failing candidate), and by task.submit afterwards. When set, the task
+		// branch is created at it on first preparation (an existing branch or
+		// worktree is reused unchanged).
 		base := task.BaseCommit
 		if base == "" {
 			if base, err = s.readTaskBase(objID, jc.task.ID); err != nil {

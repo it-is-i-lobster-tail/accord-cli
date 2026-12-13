@@ -474,12 +474,6 @@ func (w *worker) implement() (*api.WorkerOutput, error) {
 		out.Questions = toQuestions(r.Questions, w.taskID)
 		return out, nil
 	}
-	if r.MergeIntegration {
-		branch := "accord/" + w.objID + "/integration"
-		if o, code := sh(dir, "git -c user.name=fake -c user.email=fake@localhost -c commit.gpgsign=false merge --no-edit "+branch); code != 0 {
-			return nil, fmt.Errorf("merging %s failed: %s", branch, o)
-		}
-	}
 	for p, content := range r.Files {
 		full := filepath.Join(dir, p)
 		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {

@@ -24,6 +24,18 @@ func separatorQuestion(blocksTask bool) scenario.Question {
 	}
 }
 
+// answeredDesignRound is the architect's revision once the separator question
+// is answered: the design is revisited with the answer, no longer "pending".
+func answeredDesignRound() scenario.DesignRound {
+	return scenario.DesignRound{
+		Sections: []scenario.Section{
+			{Key: "overview", Title: "Overview", Body: "Writer and reader joined by a line format."},
+			{Key: "format", Title: "Line format", Body: "One `key=value` pair per line, as the user decided."},
+		},
+		Rationale: "Revised with the user's separator decision.",
+	}
+}
+
 // TestArchitectQuestionBlocksObjective: a design-time question with options
 // stops the objective (waiting_input), nothing further is scheduled until the
 // user answers, the answer is kept on the record and reaches later workers.
@@ -38,7 +50,7 @@ func TestArchitectQuestionBlocksObjective(t *testing.T) {
 		},
 		Rationale: "Design proposed; the separator needs a decision.",
 		Questions: []scenario.Question{separatorQuestion(false)},
-	}}
+	}, answeredDesignRound()}
 	e := newEnv(t, sc, nil)
 	obj := e.startObjective("kv toolkit", kvCriteria...)
 
@@ -97,6 +109,31 @@ func TestArchitectQuestionBlocksObjective(t *testing.T) {
 	if tl := e.traceFor("challenge"); len(tl) != 1 {
 		t.Errorf("challenge ran %d times", len(tl))
 	}
+	// The baseline proposed together with the question was not challenged as
+	// is: the architect revisited the design with the answer in its prompt, and
+	// only the revised baseline went to the challenger.
+	des := e.traceFor("design")
+	if len(des) != 2 || des[0].Marker || !des[1].Marker {
+		t.Errorf("design runs should be (question, revision with the answer): %+v", des)
+	}
+	if tl := e.traceFor("challenge"); len(tl) == 1 && !tl[0].Marker {
+		t.Errorf("the user's answer is missing from the challenger's prompt")
+	}
+	var approved, superseded int
+	for _, r := range recordsOf(e.snapshot(), model.KindBaseline) {
+		switch r.State {
+		case model.BaselineApproved:
+			approved++
+			if decode[model.Baseline](r).Round != 2 {
+				t.Errorf("approved baseline round %d, want 2", decode[model.Baseline](r).Round)
+			}
+		case model.BaselineSuperseded:
+			superseded++
+		}
+	}
+	if approved != 1 || superseded != 1 {
+		t.Errorf("baselines: approved=%d superseded=%d, want 1/1", approved, superseded)
+	}
 	var dec struct {
 		AnsweredQuestions []struct {
 			ID            string `json:"id"`
@@ -120,7 +157,7 @@ func TestUserAnswerReachesImplementers(t *testing.T) {
 		Sections:  []scenario.Section{{Key: "overview", Title: "Overview", Body: "Writer and reader joined by a line format."}},
 		Rationale: "Design proposed; the separator needs a decision.",
 		Questions: []scenario.Question{separatorQuestion(false)},
-	}}
+	}, answeredDesignRound()}
 	e := newEnv(t, sc, nil)
 	e.startObjective("kv toolkit", kvCriteria...)
 	q := e.waitQuestion(longWait, nil)
@@ -133,6 +170,19 @@ func TestUserAnswerReachesImplementers(t *testing.T) {
 	for _, tl := range impl {
 		if !tl.Marker {
 			t.Errorf("the user's answer %q (separator decision) is missing from the implementer's prompt for %s", answerMarker, tl.TaskKey)
+		}
+	}
+	// Reviewers, the integrator and the tester (product answers are
+	// requirements, even for fresh eyes) see it too.
+	for _, job := range []string{"review", "integrate", "verify", "plan", "plan_check", "challenge"} {
+		runs := e.traceFor(job)
+		if len(runs) == 0 {
+			t.Errorf("no %s runs", job)
+		}
+		for _, tl := range runs {
+			if !tl.Marker {
+				t.Errorf("the user's answer is missing from the %s prompt (%s)", job, tl.TaskKey)
+			}
 		}
 	}
 }

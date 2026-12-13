@@ -48,6 +48,14 @@ func TestCodeFindingCorrectionLoop(t *testing.T) {
 	if ct.Data.CorrectsFinding != f.Rec.ID || len(ct.Data.Criteria) != 1 || ct.Data.Criteria[0] != h.critIDs()[0] {
 		t.Fatalf("corrective task %+v", ct.Data)
 	}
+	// The corrective task builds on the failing candidate's commit.
+	if c, _ := b.CandidateByID(f.Data.CandidateID); c.Data.Commit == "" || ct.Data.BaseCommit != c.Data.Commit {
+		t.Fatalf("corrective task base %q, want candidate %s commit %q", ct.Data.BaseCommit, f.Data.CandidateID, c.Data.Commit)
+	}
+	// The failure stays visible while the corrective task is pending.
+	if cs, _ := b.CriterionAcceptance(h.critIDs()[0]); cs.Status != board.StatusFailed || !strings.Contains(cs.Reason, ct.Rec.ID) {
+		t.Fatalf("acceptance during correction: %s %q", cs.Status, cs.Reason)
+	}
 	if ov := h.overview(); ov.Phase != model.PhaseImplementation || ov.Readiness != model.NotReady {
 		t.Fatalf("overview %s %s", ov.Phase, ov.Readiness)
 	}
