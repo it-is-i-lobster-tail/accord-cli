@@ -1,0 +1,245 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://accord.local/schema/projects.schema.json",
+  "title": "Accord per-project defaults (projects.yaml)",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "version"
+  ],
+  "properties": {
+    "version": {
+      "const": 1
+    },
+    "projects": {
+      "type": [
+        "array",
+        "null"
+      ],
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "name",
+          "repo"
+        ],
+        "properties": {
+          "name": {
+            "$ref": "#/$defs/name"
+          },
+          "repo": {
+            "type": "string",
+            "pattern": "^/",
+            "description": "Absolute repository path."
+          },
+          "plan": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/$defs/name"
+              }
+            ]
+          },
+          "notes": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "selector": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "description": "Any selector field; overrides selector.yaml for this project. Rules merge per difficulty.",
+                "properties": {
+                  "mode": {
+                    "oneOf": [
+                      {
+                        "type": "null"
+                      },
+                      {
+                        "$ref": "#/$defs/mode"
+                      }
+                    ]
+                  },
+                  "default_plan": {
+                    "oneOf": [
+                      {
+                        "type": "null"
+                      },
+                      {
+                        "$ref": "#/$defs/name"
+                      }
+                    ]
+                  },
+                  "default_difficulty": {
+                    "oneOf": [
+                      {
+                        "type": "null"
+                      },
+                      {
+                        "$ref": "#/$defs/difficulty"
+                      }
+                    ]
+                  },
+                  "agent": {
+                    "oneOf": [
+                      {
+                        "type": "null"
+                      },
+                      {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "properties": {
+                          "profile": {
+                            "oneOf": [
+                              {
+                                "type": "null"
+                              },
+                              {
+                                "$ref": "#/$defs/profile_pick"
+                              }
+                            ]
+                          },
+                          "instructions": {
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          }
+                        }
+                      }
+                    ]
+                  },
+                  "confirm": {
+                    "oneOf": [
+                      {
+                        "type": "null"
+                      },
+                      {
+                        "$ref": "#/$defs/confirm"
+                      }
+                    ]
+                  },
+                  "agent_levels": {
+                    "type": [
+                      "boolean",
+                      "null"
+                    ]
+                  },
+                  "may_skip_optional": {
+                    "type": [
+                      "boolean",
+                      "null"
+                    ]
+                  },
+                  "rules": {
+                    "$ref": "#/$defs/rules"
+                  }
+                }
+              }
+            ]
+          }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "name": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9_-]*$",
+      "maxLength": 64
+    },
+    "mode": {
+      "enum": [
+        "agent",
+        "fixed",
+        "ask"
+      ]
+    },
+    "confirm": {
+      "enum": [
+        "never",
+        "always",
+        "large"
+      ]
+    },
+    "difficulty": {
+      "enum": [
+        "trivial",
+        "small",
+        "medium",
+        "large"
+      ]
+    },
+    "profile_pick": {
+      "oneOf": [
+        {
+          "type": "string",
+          "minLength": 1
+        },
+        {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "minItems": 1,
+          "uniqueItems": true
+        }
+      ]
+    },
+    "rule": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "plan": {
+          "oneOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/name"
+            }
+          ]
+        },
+        "skip": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "$ref": "#/$defs/name"
+          }
+        }
+      }
+    },
+    "rules": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "trivial": {
+          "$ref": "#/$defs/rule"
+        },
+        "small": {
+          "$ref": "#/$defs/rule"
+        },
+        "medium": {
+          "$ref": "#/$defs/rule"
+        },
+        "large": {
+          "$ref": "#/$defs/rule"
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,56 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://accord.local/schema/selector.schema.json",
+  "title": "Accord selector (selector.yaml)",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["version"],
+  "properties": {
+    "version": {"const": 1},
+    "mode": {"$ref": "#/$defs/mode"},
+    "default_plan": {"$ref": "#/$defs/name"},
+    "default_difficulty": {"$ref": "#/$defs/difficulty"},
+    "agent": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "profile": {"$ref": "#/$defs/profile_pick"},
+        "instructions": {"type": "string"}
+      }
+    },
+    "confirm": {"$ref": "#/$defs/confirm"},
+    "agent_levels": {"type": "boolean"},
+    "may_skip_optional": {"type": "boolean"},
+    "rules": {"$ref": "#/$defs/rules"}
+  },
+  "$defs": {
+    "name": {"type": "string", "pattern": "^[a-z0-9][a-z0-9_-]*$", "maxLength": 64},
+    "mode": {"enum": ["agent", "fixed", "ask"]},
+    "confirm": {"enum": ["never", "always", "large"]},
+    "difficulty": {"enum": ["trivial", "small", "medium", "large"]},
+    "profile_pick": {
+      "oneOf": [
+        {"type": "string", "minLength": 1},
+        {"type": "array", "items": {"type": "string", "minLength": 1}, "minItems": 1, "uniqueItems": true}
+      ]
+    },
+    "rule": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "plan": {"oneOf": [{"type": "null"}, {"$ref": "#/$defs/name"}]},
+        "skip": {"type": ["array", "null"], "items": {"$ref": "#/$defs/name"}}
+      }
+    },
+    "rules": {
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "properties": {
+        "trivial": {"$ref": "#/$defs/rule"},
+        "small": {"$ref": "#/$defs/rule"},
+        "medium": {"$ref": "#/$defs/rule"},
+        "large": {"$ref": "#/$defs/rule"}
+      }
+    }
+  }
+}

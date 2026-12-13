@@ -1,0 +1,78 @@
+# Built-in plan "full": today's complete pipeline.
+#
+# Copy to <data>/config/plans/full.yaml to change it; a user file with the
+# same name replaces the built-in. Profiles name entries of `profiles` in
+# config.json (the defaults are `claude` and `codex`).
+version: 1
+name: full
+description: Research, dual design approval, cross-provider review, integration and system testing.
+use_when: Changes that cross components or whose design is not obvious.
+
+acceptance: evidence
+
+defaults:
+  questions: allowed
+  on_attempts_exhausted: ask_human
+
+agents:
+  researcher:
+    description: Writes the research brief.
+    profile: claude
+  architect:
+    description: Owns the design; checks the work plan.
+    profile: claude
+  challenger:
+    description: Challenges the design baseline, on a different provider from the architect.
+    profile: [claude, codex]
+  planner:
+    description: Breaks the design down into tasks.
+    profile: claude
+  implementer:
+    description: Implements one task at a time.
+    profile: [claude, codex]
+  reviewer:
+    description: Reviews each task candidate, on a different provider from the implementer.
+    profile: [claude, codex]
+  integrator:
+    description: Builds the integration candidate.
+    profile: claude
+  tester:
+    description: Tests the integrated candidate against every criterion, in a fresh session.
+    profile: [claude, codex]
+
+phases:
+  - id: research
+    kind: research
+    agent: researcher
+    optional: true
+  - id: design
+    kind: design
+    agent: architect
+    check:
+      agent: challenger
+      independent_provider: true
+      max_rounds: 4
+      on_no_accord: ask_human
+  - id: breakdown
+    kind: breakdown
+    agent: planner
+    check:
+      agent: architect
+      max_rounds: 3
+      on_no_accord: ask_human
+  - id: implement
+    kind: implement
+    agent: implementer
+    check:
+      agent: reviewer
+      independent_provider: true
+      max_rounds: 4
+      on_no_accord: ask_human
+  - id: integrate
+    kind: integrate
+    agent: integrator
+  - id: verify
+    kind: verify
+    agent: tester
+    max_correction_rounds: 3
+    on_no_accord: ask_human
