@@ -75,7 +75,7 @@ agents:                     # named agents; phases refer to them by name
     profile: [codex-high, claude-high]
   ...
 
-phases:                     # ordered; ids unique; each kind at most once
+phases:                     # ordered; ids unique; each built-in kind at most once
   - id: research
     kind: research
     agent: researcher
@@ -118,7 +118,8 @@ phases:                     # ordered; ids unique; each kind at most once
 ### Phase kinds
 
 The kind fixes what a phase produces and which Accord tools its agents use.
-Everything else is configuration.
+Everything else is configuration. These six are built in; a plan can define
+more (see Custom phase kinds).
 
 | kind | author produces | check verdict on | if the phase is absent |
 |---|---|---|---|
@@ -147,6 +148,66 @@ Everything else is configuration.
 - A blocking finding is routed to the earliest *present* phase it affects.
   If that phase is not in the resolved plan it goes to the next present one.
 - An agreement never overrides a failing check, in any plan.
+
+### Custom phase kinds
+
+Accord ships the six kinds above. A plan can define more under `kinds` and
+use them in `phases` like any other kind:
+
+```yaml
+kinds:
+  threat-model:
+    description: Threat model for the change.
+    produces: document          # document | changes
+    instructions: |             # what the author must do
+      List assets, entry points and trust boundaries. Rate each threat.
+    check_instructions: |       # what the checker must judge (when the phase has a check)
+      Reject if a trust boundary in the design has no threat listed.
+    network: false
+  docs:
+    description: User-facing documentation for the change.
+    produces: changes
+    instructions: Update README and guides to match the implemented behaviour.
+
+phases:
+  - {id: design, kind: design, agent: architect, check: {agent: challenger}}
+  - id: threats
+    kind: threat-model
+    agent: security
+    check: {agent: architect, max_rounds: 2, on_no_accord: ask_human}
+    human: {approve: true}
+  - {id: implement, kind: implement, agent: implementer, check: {agent: reviewer}}
+  - {id: docs, kind: docs, agent: writer, check: {agent: reviewer}}
+  - {id: verify, kind: verify, agent: tester}
+```
+
+| `produces` | the author | the check judges | downstream |
+|---|---|---|---|
+| `document` | works in a read-only checkout and submits one document (title, summary, body) with `accord_submit_output` | that document revision | handed to later phases as `handoff` item `<phase id>`; included by default in every later phase |
+| `changes` | works in a writable worktree like an implementer; the service observes the commit | the commit, like a task review | merged into the integration candidate with the task commits; must come before `integrate` and `verify` |
+
+- Everything a built-in phase has applies unchanged: `agent`, `check` with
+  round limit and `on_no_accord`, `human.approve`, `tools`, `skills`,
+  `handoff`, `optional`, skipping by the selector, findings routed to it.
+- Order: phases run in the order listed. A custom phase starts when every
+  earlier phase in the resolved plan is done, and the next phase waits for
+  it. The six built-in kinds must still keep their relative order; a custom
+  kind may sit anywhere between them (a `changes` kind only before
+  `integrate`). A custom kind may be used by more than one phase.
+- A new accepted revision of a `document` (after a finding reopened the
+  phase) is handed to later phases that have not finished; finished phases
+  are not redone on its account. A blocking finding is how a later phase is
+  sent back.
+- Agents of a custom phase get check-in, findings, questions and the one
+  submit tool for what the kind produces. A custom kind cannot grant other
+  Accord tools: it can never record evidence, approve, change criteria or
+  accept exceptions.
+- Kind names follow the name rule and may not reuse a built-in name. Kinds
+  are defined per plan; a kind wanted in several plans is repeated in each.
+- The board shows each custom phase with its document or commit, verdicts
+  and approvals, under Design (documents before `implement`) or Work.
+- The web editor has a Kinds section in the plan form; the kind menu of a
+  phase lists built-in and custom kinds.
 
 ### Acceptance
 
@@ -353,9 +414,3 @@ the server; the page moves it to session storage and clears the address bar);
   URL that is logged or stored), same Host and Origin checks as the MCP
   endpoint. No external assets: it works offline.
 - It edits configuration only. Objectives are still driven from the apps.
-
-## Open
-
-Whether a plan may define phase kinds beyond the six built-in ones is not
-decided. Nothing here depends on the answer: kinds are data in the resolved
-plan, and the engine reads phases by kind.
