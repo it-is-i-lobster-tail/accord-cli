@@ -38,6 +38,18 @@ struct Invocation {
     work_dir: PathBuf,
     #[serde(default)]
     prompt: String,
+    #[serde(default)]
+    system_prompt: String,
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    effort: Option<String>,
+    #[serde(default)]
+    allow_network: bool,
+    #[serde(default)]
+    tools: Vec<String>,
+    #[serde(default)]
+    tools_deny: Vec<String>,
 }
 
 struct Crit {
@@ -211,6 +223,13 @@ impl Worker {
             session: inv.session_id.clone().unwrap_or_default(),
             resume: inv.resume,
             workdir: inv.work_dir.display().to_string(),
+            model: inv.model.clone().unwrap_or_default(),
+            effort: inv.effort.clone().unwrap_or_default(),
+            prompt: inv.prompt.clone(),
+            system_prompt: inv.system_prompt.clone(),
+            allow_network: inv.allow_network,
+            allow_tools: inv.tools.clone(),
+            deny_tools: inv.tools_deny.clone(),
             task_id: task_id.clone(),
             task_key: task_key.clone(),
             ..TraceLine::default()

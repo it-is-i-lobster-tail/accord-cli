@@ -13,5 +13,8 @@ mod harness;
 mod kv;
 mod mcp;
 mod misc;
+mod plans;
 mod question;
 mod review;
+mod selector;
+mod support;

@@ -264,6 +264,27 @@ pub struct TraceLine {
     /// implement: the prompt carried review feedback.
     #[serde(default)]
     pub feedback: bool,
+    /// The model of the profile the worker was launched with.
+    #[serde(default)]
+    pub model: String,
+    /// The effort of that profile.
+    #[serde(default)]
+    pub effort: String,
+    /// The user prompt the worker was launched with.
+    #[serde(default)]
+    pub prompt: String,
+    /// The system prompt the worker was launched with.
+    #[serde(default)]
+    pub system_prompt: String,
+    /// Network access granted to the launch.
+    #[serde(default)]
+    pub allow_network: bool,
+    /// Provider tools the launch added (the invocation's `tools`).
+    #[serde(default)]
+    pub allow_tools: Vec<String>,
+    /// Tools the launch removed (the invocation's `tools_deny`).
+    #[serde(default)]
+    pub deny_tools: Vec<String>,
     /// The tool names the worker saw in `tools/list`.
     #[serde(default)]
     pub tools: Vec<String>,
