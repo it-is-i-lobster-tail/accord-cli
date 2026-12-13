@@ -44,7 +44,7 @@ type Limits struct {
 	MaxAttemptsPerJob     int      `json:"max_attempts_per_job"`
 	MaxConcurrentJobs     int      `json:"max_concurrent_jobs"`
 	MaxConcurrentProvider int      `json:"max_concurrent_per_provider"`
-	MaxObjectiveAttempts  int      `json:"max_objective_attempts"`  // total effort bound
+	MaxObjectiveAttempts  int      `json:"max_objective_attempts"` // total effort bound
 	MaxObjectiveCostUSD   float64  `json:"max_objective_cost_usd"` // 0 = unlimited
 	JobTimeout            Duration `json:"job_timeout"`
 	LeaseDuration         Duration `json:"lease_duration"`

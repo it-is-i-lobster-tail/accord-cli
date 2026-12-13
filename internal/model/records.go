@@ -14,11 +14,11 @@ type Kind string
 const (
 	KindObjective Kind = "objective"
 	KindCriterion Kind = "criterion"
-	KindBrief     Kind = "brief"     // research brief (key "brief", one per objective)
-	KindSection   Kind = "section"   // design section, keyed by Section key
-	KindBaseline  Kind = "baseline"  // a complete design baseline: exact section + criterion revisions
-	KindPlan      Kind = "plan"      // a task plan: exact task revisions against a baseline
-	KindApproval  Kind = "approval"  // approve/challenge bound to an exact revision or candidate commit
+	KindBrief     Kind = "brief"    // research brief (key "brief", one per objective)
+	KindSection   Kind = "section"  // design section, keyed by Section key
+	KindBaseline  Kind = "baseline" // a complete design baseline: exact section + criterion revisions
+	KindPlan      Kind = "plan"     // a task plan: exact task revisions against a baseline
+	KindApproval  Kind = "approval" // approve/challenge bound to an exact revision or candidate commit
 	KindTask      Kind = "task"
 	KindFinding   Kind = "finding"
 	KindEvidence  Kind = "evidence"
@@ -40,7 +40,7 @@ var IDPrefix = map[Kind]string{
 type Record struct {
 	ID          string          `json:"id"`
 	Kind        Kind            `json:"kind"`
-	ObjectiveID string          `json:"objective_id"` // for an objective record, its own ID
+	ObjectiveID string          `json:"objective_id"`  // for an objective record, its own ID
 	Key         string          `json:"key,omitempty"` // optional natural key, unique per (objective, kind)
 	Rev         int             `json:"rev"`
 	State       string          `json:"state"`
@@ -368,14 +368,14 @@ type TaskCommit struct {
 }
 
 type Candidate struct {
-	Commit       string        `json:"commit"`
-	Branch       string        `json:"branch"`
-	Tasks        []TaskCommit  `json:"tasks"`
-	BuildCommand string        `json:"build_command"`
-	Environment  string        `json:"environment"`
-	BuildResult  string        `json:"build_result"` // pass | fail
-	BuildLog     *ArtifactRef  `json:"build_log,omitempty"`
-	Notes        string        `json:"notes,omitempty"`
+	Commit       string       `json:"commit"`
+	Branch       string       `json:"branch"`
+	Tasks        []TaskCommit `json:"tasks"`
+	BuildCommand string       `json:"build_command"`
+	Environment  string       `json:"environment"`
+	BuildResult  string       `json:"build_result"` // pass | fail
+	BuildLog     *ArtifactRef `json:"build_log,omitempty"`
+	Notes        string       `json:"notes,omitempty"`
 }
 
 const (

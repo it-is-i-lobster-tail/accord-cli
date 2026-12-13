@@ -134,18 +134,18 @@ const (
 // fixed when the attempt starts, so the result report is idempotent and
 // recovery can ask "was this attempt's report accepted?".
 type Attempt struct {
-	ID             string    `json:"id"`
-	JobID          string    `json:"job_id"`
-	N              int       `json:"n"`
-	State          string    `json:"state"`
-	Owner          string    `json:"owner"` // service instance ID that holds the lease
-	SessionID      string    `json:"session_id,omitempty"`
-	RequestID      string    `json:"request_id"`
-	LeaseExpiresAt time.Time `json:"lease_expires_at"`
-	StartedAt      time.Time `json:"started_at"`
-	EndedAt        time.Time `json:"ended_at,omitempty"`
-	Error          string    `json:"error,omitempty"`
-	CostUSD        float64   `json:"cost_usd"`
+	ID             string       `json:"id"`
+	JobID          string       `json:"job_id"`
+	N              int          `json:"n"`
+	State          string       `json:"state"`
+	Owner          string       `json:"owner"` // service instance ID that holds the lease
+	SessionID      string       `json:"session_id,omitempty"`
+	RequestID      string       `json:"request_id"`
+	LeaseExpiresAt time.Time    `json:"lease_expires_at"`
+	StartedAt      time.Time    `json:"started_at"`
+	EndedAt        time.Time    `json:"ended_at,omitzero"`
+	Error          string       `json:"error,omitempty"`
+	CostUSD        float64      `json:"cost_usd"`
 	Log            *ArtifactRef `json:"log,omitempty"` // raw worker output, stored as an artifact
 }
 
@@ -165,21 +165,21 @@ type Event struct {
 
 // Event types.
 const (
-	EvRecordCreated    = "record.created"
-	EvRecordUpdated    = "record.updated"
-	EvApprovalReopened = "approval.reopened"
-	EvReportAccepted   = "report.accepted"
-	EvPhaseChanged     = "objective.phase"
-	EvStatusChanged    = "objective.status"
-	EvAssignmentMade   = "assignment.created"
-	EvJobQueued        = "job.queued"
-	EvJobStarted       = "job.started"
-	EvJobSucceeded     = "job.succeeded"
-	EvJobFailed        = "job.failed"
-	EvJobCancelled     = "job.cancelled"
-	EvAttemptUncertain = "attempt.uncertain"
+	EvRecordCreated     = "record.created"
+	EvRecordUpdated     = "record.updated"
+	EvApprovalReopened  = "approval.reopened"
+	EvReportAccepted    = "report.accepted"
+	EvPhaseChanged      = "objective.phase"
+	EvStatusChanged     = "objective.status"
+	EvAssignmentMade    = "assignment.created"
+	EvJobQueued         = "job.queued"
+	EvJobStarted        = "job.started"
+	EvJobSucceeded      = "job.succeeded"
+	EvJobFailed         = "job.failed"
+	EvJobCancelled      = "job.cancelled"
+	EvAttemptUncertain  = "attempt.uncertain"
 	EvAttemptReconciled = "attempt.reconciled"
-	EvEscalated        = "escalated"
-	EvServiceStarted   = "service.started"
-	EvServiceResumed   = "service.resumed" // woke from sleep
+	EvEscalated         = "escalated"
+	EvServiceStarted    = "service.started"
+	EvServiceResumed    = "service.resumed" // woke from sleep
 )

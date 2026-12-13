@@ -232,7 +232,7 @@ type CandidateRecord struct {
 }
 
 type EvidenceRecord struct {
-	CriterionID string              `json:"criterion_id"`
+	CriterionID string `json:"criterion_id"`
 	// CriterionRev and CandidateID default to the current ones; if given they
 	// must be current (stale evidence is rejected at write time).
 	CriterionRev int                 `json:"criterion_rev,omitempty"`
@@ -376,9 +376,9 @@ type BackupResult struct {
 
 // Error codes. Errors cross the socket as {code, message, details}.
 const (
-	CodeInvalid        = "invalid"          // malformed request or payload
-	CodeUnauthorized   = "unauthorized"     // bad assignment/token
-	CodeForbidden      = "forbidden"        // persona may not perform this op
+	CodeInvalid        = "invalid"      // malformed request or payload
+	CodeUnauthorized   = "unauthorized" // bad assignment/token
+	CodeForbidden      = "forbidden"    // persona may not perform this op
 	CodeNotFound       = "not_found"
 	CodeConflict       = "conflict"         // expected revision mismatch; reconcile and resubmit with a NEW request ID
 	CodeRequestIDReuse = "request_id_reuse" // same request ID, different content
