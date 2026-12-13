@@ -1,0 +1,21 @@
+[package]
+name = "accord-core"
+description = "Accord's shared vocabulary: records, execution rows, events, config, ops, permissions, errors and service types."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+time.workspace = true
+sha2.workspace = true
+hex.workspace = true
+rand.workspace = true
+tempfile.workspace = true
+serde_ignored = "0.1"
+
+[dev-dependencies]
+tempfile.workspace = true
