@@ -28,12 +28,19 @@
 //! finding and resolving nothing — until that terminal report (or until
 //! the job is no longer queued or running).
 //!
-//! Bounds (design rounds, plan rounds, review cycles, correction rounds)
-//! escalate to the user with `continue` / `stop` options; each `continue`
-//! grants another full bound.
+//! Everything above runs from the objective's resolved plan (see
+//! [`accord_plan::ResolvedPlan`]): which phases exist, who authors and who
+//! checks, round limits, and what happens when a check finds no accord
+//! (`on_no_accord`: ask the user — continue, accept the latest result,
+//! stop, or free-text guidance —, fail, or accept). Absent phases are
+//! covered by the service: no check → the coordinator approves ("no check
+//! in plan"); no breakdown → one task covering every criterion; no
+//! integrate → a mechanical merge.
 
 mod findings;
 mod jobs;
+pub(crate) mod planning;
+pub(crate) mod steps;
 
 use accord_board::Board;
 use accord_core::record::{
@@ -48,6 +55,8 @@ use crate::report::attempt_log;
 use crate::wtx::{COORDINATOR, Wtx};
 
 pub(crate) use jobs::grants;
+pub use planning::{OPT_ACCEPT_PROPOSAL, OPT_PLAN_PREFIX};
+pub use steps::{ACCEPTED_NO_ACCORD, MERGE_CONFLICT, NO_CHECK, OPT_ACCEPT_LATEST};
 
 /// Answer option: grant another bound.
 pub const OPT_CONTINUE: &str = "continue";
@@ -65,23 +74,6 @@ pub(crate) fn sticky(state: ObjectiveState) -> bool {
         state,
         ObjectiveState::Paused | ObjectiveState::Cancelled | ObjectiveState::Failed
     )
-}
-
-pub(crate) fn bound_options(what: &str, n: i64) -> Vec<QuestionOption> {
-    vec![
-        QuestionOption {
-            key: OPT_CONTINUE.into(),
-            label: format!("Grant another {n} {what}"),
-            consequences: format!("Work continues; the limit is raised by {n} {what}."),
-        },
-        QuestionOption {
-            key: OPT_STOP.into(),
-            label: "Stop and cancel the objective".into(),
-            consequences:
-                "The objective is cancelled; queued work is cancelled and nothing further runs."
-                    .into(),
-        },
-    ]
 }
 
 pub(crate) fn retry_options() -> Vec<QuestionOption> {
@@ -121,12 +113,30 @@ pub(crate) fn answer_text(q: &Question) -> String {
     parts.join(" — ")
 }
 
-pub(crate) fn has_approved_baseline(b: &Board) -> bool {
-    b.approved_baseline().is_some()
-}
-
-pub(crate) fn has_approved_plan(b: &Board) -> bool {
-    b.approved_plan().is_some()
+/// Orders tasks so that dependencies come first (stable otherwise).
+pub(crate) fn order_by_deps<'t>(tasks: &[&'t accord_board::Task]) -> Vec<&'t accord_board::Task> {
+    let mut out: Vec<&accord_board::Task> = Vec::with_capacity(tasks.len());
+    let mut left: Vec<&accord_board::Task> = tasks.to_vec();
+    while !left.is_empty() {
+        let before = left.len();
+        let mut rest = Vec::new();
+        for t in left {
+            let ready = t.data.deps.iter().all(|d| {
+                out.iter().any(|o| o.rec.id == *d) || !tasks.iter().any(|x| x.rec.id == *d)
+            });
+            if ready {
+                out.push(t);
+            } else {
+                rest.push(t);
+            }
+        }
+        if rest.len() == before {
+            out.extend(rest);
+            break;
+        }
+        left = rest;
+    }
+    out
 }
 
 impl Wtx<'_, '_> {
@@ -232,6 +242,9 @@ impl Wtx<'_, '_> {
                 let ids: Vec<&str> = open.iter().map(|q| q.rec.id.as_str()).collect();
                 state = ObjectiveState::WaitingInput;
                 reason = format!("waiting for your answer to {}", ids.join(", "));
+            } else if self.stuck_after_accept(&b) {
+                state = ObjectiveState::Blocked;
+                reason = "correction rounds ran out and the plan accepts the latest result, but required criteria still fail; agreement never overrides a failing check — accept an exception or re-plan".to_owned();
             } else if !self.blocked.is_empty() {
                 state = ObjectiveState::Blocked;
                 reason = self.blocked.clone();
@@ -403,13 +416,15 @@ impl Wtx<'_, '_> {
         let actor = self.actor_string();
         match q.escalation {
             None => self.revisit_asker(q)?,
-            Some(Escalation::ReviewCycles) => {
-                if let Ok(t) = self.tx.get_record(&q.subject_id)
-                    && t.state == TaskState::Escalated.as_str()
-                {
-                    self.set_state(&t.id, TaskState::Implementing.as_str(), &actor)?;
-                }
-            }
+            Some(
+                Escalation::DesignRounds
+                | Escalation::PlanRounds
+                | Escalation::ReviewCycles
+                | Escalation::CorrectionRounds,
+            ) => self.on_no_accord_answer(q)?,
+            Some(Escalation::PlanSelection) => self.on_plan_selection(q, &actor)?,
+            Some(Escalation::PhaseApproval) => self.on_phase_approval(q, qid)?,
+            Some(Escalation::Acceptance) => self.on_acceptance(q, qid)?,
             Some(Escalation::TaskBlocked) => {
                 if let Ok(t) = self.tx.get_record(&q.subject_id)
                     && t.state == TaskState::Blocked.as_str()
@@ -441,21 +456,21 @@ impl Wtx<'_, '_> {
                 }
             }
             Some(Escalation::ManualModel) => {
-                let Some((per, subject)) = q.subject_id.split_once('/') else {
+                let Some((per, subject, agent)) =
+                    crate::persona::parse_manual_subject(&q.subject_id)
+                else {
                     return Err(accord_core::Error::internal(format!(
                         "malformed manual_model subject {:?}",
                         q.subject_id
                     )));
                 };
-                let per: Persona = per.parse().map_err(|_| {
-                    accord_core::Error::internal(format!(
-                        "malformed manual_model subject {:?}",
-                        q.subject_id
-                    ))
+                let b = self.board()?;
+                let role = self.role_by_persona(&b, per, &agent).ok_or_else(|| {
+                    accord_core::Error::gate(format!("the plan no longer has the {agent} ({per})"))
                 })?;
-                self.create_assignment(per, subject, &key)?;
+                let ex = self.exclusion(&b, &role, &subject);
+                self.create_assignment(&role, &subject, &key, &ex)?;
             }
-            Some(_) => {}
         }
         Ok(())
     }
@@ -473,7 +488,7 @@ impl Wtx<'_, '_> {
         let b = self.board()?;
         match per.parse::<Persona>() {
             Ok(Persona::Architect) => {
-                if has_approved_baseline(&b) {
+                if b.approved_baseline().is_some() {
                     return Ok(());
                 }
                 if let Some(lb) = b.latest_baseline()
@@ -483,7 +498,7 @@ impl Wtx<'_, '_> {
                 }
             }
             Ok(Persona::Planner) => {
-                if has_approved_plan(&b) {
+                if b.approved_plan().is_some() {
                     return Ok(());
                 }
                 if let Some(lp) = b.latest_plan()
@@ -509,21 +524,23 @@ impl Wtx<'_, '_> {
 
     /// Raises the user question for escalated and blocked tasks.
     pub(crate) fn task_questions(&mut self, b: &Board) -> Result<bool> {
-        let cfg = self.config()?;
         for t in b.live_tasks() {
             let q = match t.state {
-                TaskState::Escalated => Question {
-                    title: format!("Task {:?} reached its review-cycle limit", t.data.title),
-                    context: format!(
-                        "Task {} has been challenged in review {} times. The latest dissent is in the decisions view.",
-                        t.rec.id, t.data.review_cycles
-                    ),
-                    options: bound_options("review cycles", cfg.limits.max_review_cycles),
-                    recommendation: "Read the reviewer's latest challenge; continue if the remaining disagreement looks resolvable.".into(),
-                    escalation: Some(Escalation::ReviewCycles),
-                    subject_id: t.rec.id.clone(),
-                    ..Default::default()
-                },
+                TaskState::Escalated => {
+                    let Some(phase) = b.plan_phase(accord_plan::PhaseKind::Implement).cloned()
+                    else {
+                        continue;
+                    };
+                    let what = steps::NoAccord::Review {
+                        task_id: t.rec.id.clone(),
+                        cycles: t.data.review_cycles,
+                        limit: b.round_limit(accord_plan::PhaseKind::Implement),
+                    };
+                    match self.no_accord(b, &phase, what)? {
+                        steps::Step::Changed => return Ok(true),
+                        _ => continue,
+                    }
+                }
                 TaskState::Blocked => Question {
                     title: format!("Task {:?} is blocked", t.data.title),
                     context: format!(
@@ -573,6 +590,7 @@ impl Wtx<'_, '_> {
                 q.answer = Some(Answer {
                     option_key: OPT_RETRY.into(),
                     text: text.into(),
+                    ..Default::default()
                 });
                 self.update(&r.id, QuestionState::Answered.as_str(), &q, COORDINATOR)?;
             }

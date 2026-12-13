@@ -13,6 +13,7 @@ use accord_core::record::{
     Verdict,
 };
 use accord_core::{JobKind, Persona, Record};
+use accord_plan::HandoffItem;
 use accord_provider::Access;
 
 use crate::context::JobContext;
@@ -31,8 +32,9 @@ pub(crate) fn build(jc: &JobContext<'_>) -> (String, String) {
         JobKind::Review => review(jc),
         JobKind::Integrate => integrate(jc),
         JobKind::Verify => verify(jc),
+        JobKind::Select => select(jc),
     };
-    (system_prompt(jc.persona, jc.job.kind), prompt)
+    (system_prompt(jc), prompt)
 }
 
 // ------------------------------------------------------------------ system prompts
@@ -74,6 +76,11 @@ fn persona_role(p: Persona) -> &'static str {
             "You are the system tester. You verify the integrated candidate against the acceptance \
              criteria with fresh eyes, by actually exercising it, and record evidence per criterion."
         }
+        Persona::Selector => {
+            "You are the selector. Before any other work starts, you judge how difficult the objective is \
+             for this repository, so that Accord runs a plan that fits: judge by blast radius and uncertainty, not by \
+             line count."
+        }
         Persona::User | Persona::Coordinator => "",
     }
 }
@@ -112,6 +119,10 @@ fn persona_must_not(p: Persona) -> &'static [&'static str] {
             "Do not fix code: report failures as findings.",
             "Do not mark a criterion as passing unless you observed it pass.",
         ],
+        Persona::Selector => &[
+            "Do not create, modify or delete files.",
+            "Do not start on the objective itself: only judge its difficulty.",
+        ],
         Persona::User | Persona::Coordinator => &[],
     }
 }
@@ -126,7 +137,7 @@ fn tool_line(b: &mut String, t: &ToolSpec) {
 }
 
 /// How the worker reports: the Accord MCP tools, in order.
-fn reporting_contract(kind: JobKind) -> String {
+fn reporting_contract(kind: JobKind, questions_forbidden: bool) -> String {
     let mut b = String::new();
     let _ = writeln!(
         b,
@@ -141,9 +152,17 @@ fn reporting_contract(kind: JobKind) -> String {
         tools::CHECKIN.signature(),
         tools::CHECKIN.purpose
     );
-    b.push_str("2. At any time you may call:\n");
-    for t in &tools::ANYTIME {
-        tool_line(&mut b, t);
+    let anytime: Vec<&ToolSpec> = tools::anytime_tools(kind)
+        .iter()
+        .filter(|t| !(questions_forbidden && t.name == tools::ASK_QUESTION.name))
+        .collect();
+    if anytime.is_empty() {
+        b.push_str("2. There are no other tools for this job.\n");
+    } else {
+        b.push_str("2. At any time you may call:\n");
+        for t in anytime {
+            tool_line(&mut b, t);
+        }
     }
     let steps = tools::step_tools(kind);
     let terminal = tools::terminal_tools(kind);
@@ -178,7 +197,8 @@ fn reporting_contract(kind: JobKind) -> String {
     b
 }
 
-fn system_prompt(p: Persona, kind: JobKind) -> String {
+fn system_prompt(jc: &JobContext<'_>) -> String {
+    let (p, kind, x) = (jc.persona, jc.job.kind, &jc.extras);
     let mut b = String::new();
     b.push_str(
         "You work inside Accord, a service that drives a disciplined software-engineering loop \
@@ -186,6 +206,20 @@ fn system_prompt(p: Persona, kind: JobKind) -> String {
          You run non-interactively: nobody can answer you during this run.\n\n",
     );
     b.push_str(persona_role(p));
+    if !x.agent.is_empty() && x.agent != p.as_str() {
+        let _ = write!(
+            b,
+            " In this objective's plan you are the agent \"{}\".",
+            x.agent
+        );
+    }
+    if !x.instructions.trim().is_empty() {
+        let _ = write!(
+            b,
+            "\n\nInstructions from the plan:\n{}",
+            x.instructions.trim()
+        );
+    }
     b.push_str("\n\nYou must not:\n");
     for s in persona_must_not(p) {
         let _ = writeln!(b, "- {s}");
@@ -201,17 +235,43 @@ fn system_prompt(p: Persona, kind: JobKind) -> String {
          - Classify every finding by route: \"code\" (a defect in code), \"interface\" (the design or an interface is wrong), \"assumption\" (a research assumption is wrong), \"product\" (needs a product decision by the user); and by severity: \"blocking\" (prevents a required criterion from being met) or \"non_blocking\".\n\
          - Agreement never overrides a failing check: never approve something you observed failing.\n",
     );
+    if x.questions_forbidden {
+        b.push_str("- The plan forbids questions to the user in this phase: make a reasonable decision yourself and state your assumptions in your result.\n");
+    }
+    if !x.skills.is_empty() {
+        b.push_str(
+            "\n## Skills\n\nThe plan gives you these skills; follow them where they apply.\n",
+        );
+        for (name, body) in &x.skills {
+            let _ = write!(b, "\n### {name}\n\n{}\n", body.trim());
+        }
+    }
     let _ = write!(b, "\n{TRUST_BOUNDARY}\n\n");
-    b.push_str(&reporting_contract(kind));
+    b.push_str(&reporting_contract(kind, x.questions_forbidden));
     b
 }
 
 // ------------------------------------------------------------------ context rendering
 
+/// The prompt under construction, with the phase's handoff: when the plan
+/// lists handoff items only those are placed in the prompt (items listed
+/// but not part of the kind's default are appended at the end).
 #[derive(Default)]
-struct P(String);
+struct P(String, Option<Vec<HandoffItem>>, Vec<HandoffItem>);
 
 impl P {
+    fn new(jc: &JobContext<'_>) -> P {
+        P(String::new(), jc.extras.handoff.clone(), Vec::new())
+    }
+
+    /// Whether `it` goes into the prompt (and notes that it was handled).
+    fn want(&mut self, it: HandoffItem) -> bool {
+        if !self.2.contains(&it) {
+            self.2.push(it);
+        }
+        self.1.as_ref().is_none_or(|l| l.contains(&it))
+    }
+
     fn task(&mut self, text: &str) {
         let _ = writeln!(self.0, "# Your task\n\n{text}");
     }
@@ -224,6 +284,9 @@ impl P {
     }
 
     fn objective(&mut self, jc: &JobContext<'_>) {
+        if !self.want(HandoffItem::Objective) {
+            return;
+        }
         let (r, od) = (jc.obj_rec(), jc.obj());
         self.section("Objective");
         self.line(format!("ID: {} (rev {})", r.id, r.rev));
@@ -234,6 +297,9 @@ impl P {
     }
 
     fn criteria(&mut self, crits: &[(Record, Criterion)]) {
+        if !self.want(HandoffItem::Criteria) {
+            return;
+        }
         self.section("Acceptance criteria");
         if crits.is_empty() {
             self.line("(none)");
@@ -248,6 +314,9 @@ impl P {
     }
 
     fn brief(&mut self, jc: &JobContext<'_>) {
+        if !self.want(HandoffItem::Brief) {
+            return;
+        }
         let Some(br) = jc
             .board
             .briefs()
@@ -268,6 +337,9 @@ impl P {
     }
 
     fn sections(&mut self, title: &str, secs: &[(Record, Section)]) {
+        if !self.want(HandoffItem::Design) {
+            return;
+        }
         self.section(title);
         if secs.is_empty() {
             self.line("(none)");
@@ -306,7 +378,7 @@ impl P {
     }
 
     fn findings(&mut self, title: &str, fs: &[&accord_board::Finding]) {
-        if fs.is_empty() {
+        if !self.want(HandoffItem::Findings) || fs.is_empty() {
             return;
         }
         self.section(title);
@@ -328,6 +400,9 @@ impl P {
     /// for its own task. The tester (fresh eyes) gets only objective-wide
     /// worker/product answers. Process escalations never reach workers.
     fn user_answers(&mut self, jc: &JobContext<'_>, task_id: &str, crits: &[String], tester: bool) {
+        if !self.want(HandoffItem::Answers) {
+            return;
+        }
         let mut lines = Vec::new();
         for q in jc.board.questions() {
             let Some(ans) = &q.data.answer else { continue };
@@ -432,7 +507,131 @@ impl P {
         }
     }
 
+    /// Handoff items the plan lists that the kind does not place by
+    /// default (an item that does not exist in the objective is omitted).
+    fn handoff_extras(&mut self, jc: &JobContext<'_>) {
+        let Some(list) = self.1.clone() else {
+            return;
+        };
+        for it in list {
+            if self.2.contains(&it) {
+                continue;
+            }
+            match it {
+                HandoffItem::Objective => self.objective(jc),
+                HandoffItem::Criteria => self.criteria(&jc.active_criteria()),
+                HandoffItem::Brief => self.brief(jc),
+                HandoffItem::Design => {
+                    if let Some(bl) = jc.board.approved_baseline() {
+                        let secs = jc.baseline_sections(bl);
+                        self.sections(
+                            &format!(
+                                "Approved design baseline {} (rev {})",
+                                bl.rec.id, bl.rec.rev
+                            ),
+                            &secs,
+                        );
+                    }
+                }
+                HandoffItem::Decisions => self.decisions(jc),
+                HandoffItem::WorkPlan => self.work_plan(jc),
+                HandoffItem::Findings => {
+                    let fs: Vec<&accord_board::Finding> = jc
+                        .board
+                        .findings()
+                        .iter()
+                        .filter(|f| matches!(f.state, FindingState::Open | FindingState::Routed))
+                        .collect();
+                    self.findings("Open findings", &fs);
+                }
+                HandoffItem::Evidence => self.evidence(jc),
+                HandoffItem::Answers => {
+                    let ids = jc.active_criterion_ids();
+                    self.user_answers(jc, "", &ids, false);
+                }
+                HandoffItem::Task | HandoffItem::Diff => {}
+            }
+            self.want(it);
+        }
+    }
+
+    fn decisions(&mut self, jc: &JobContext<'_>) {
+        self.want(HandoffItem::Decisions);
+        let decs = jc.board.decisions();
+        let verdicts: Vec<&accord_board::Approval> = jc
+            .board
+            .approvals()
+            .iter()
+            .filter(|a| a.state == accord_core::record::ApprovalState::Recorded)
+            .collect();
+        if decs.is_empty() && verdicts.is_empty() {
+            return;
+        }
+        self.section("Recorded decisions");
+        for d in decs {
+            self.line(format!(
+                "- plan {} at difficulty {} ({}): {}",
+                d.data.plan, d.data.difficulty, d.data.source, d.data.rationale
+            ));
+        }
+        for a in verdicts {
+            self.line(format!(
+                "- {} {} {} rev {}: {}",
+                a.data.persona,
+                a.data.verdict,
+                a.data.target.id,
+                a.data.target.rev,
+                a.data.rationale
+            ));
+        }
+    }
+
+    fn work_plan(&mut self, jc: &JobContext<'_>) {
+        self.want(HandoffItem::WorkPlan);
+        let Some(p) = jc.board.approved_plan() else {
+            return;
+        };
+        self.section(&format!(
+            "Approved work plan {} (round {})",
+            p.rec.id, p.data.round
+        ));
+        for r in &p.data.tasks {
+            if let Some(t) = jc.board.task_by_id(&r.id) {
+                self.line(format!(
+                    "- {} key {} ({}): {}",
+                    t.rec.id, t.rec.key, t.state, t.data.title
+                ));
+            }
+        }
+    }
+
+    fn evidence(&mut self, jc: &JobContext<'_>) {
+        self.want(HandoffItem::Evidence);
+        let Some(c) = jc.board.current_candidate() else {
+            return;
+        };
+        let mut lines = Vec::new();
+        for cr in jc.board.active_criteria() {
+            for e in jc.board.evidence_for(&cr.rec.id) {
+                if e.data.candidate_id == c.rec.id {
+                    lines.push(format!(
+                        "- {}: {} ({})",
+                        cr.rec.id, e.data.result, e.data.procedure
+                    ));
+                }
+            }
+        }
+        if lines.is_empty() {
+            return;
+        }
+        self.section(&format!("Verification evidence on candidate {}", c.rec.id));
+        for l in lines {
+            self.line(l);
+        }
+    }
+
     fn finish(mut self, jc: &JobContext<'_>) -> String {
+        self.handoff_extras(jc);
         self.workspace(jc);
         self.extras(jc);
         self.0
@@ -460,7 +659,7 @@ fn open_findings<'b>(jc: &'b JobContext<'_>, route: Route) -> Vec<&'b accord_boa
 // ------------------------------------------------------------------ per kind
 
 fn research(jc: &JobContext<'_>) -> String {
-    let mut b = P::default();
+    let mut b = P::new(jc);
     b.task(&format!(
         "Research what is needed to achieve the objective below in this repository. Inspect the code, its \
          conventions, and how it is built and tested; consult external documentation where useful (you have network \
@@ -489,7 +688,7 @@ fn research(jc: &JobContext<'_>) -> String {
 }
 
 fn design(jc: &JobContext<'_>) -> String {
-    let mut b = P::default();
+    let mut b = P::new(jc);
     b.task(&format!(
         "Write or revise the design and submit it with `{}`. Pass in `sections` every section you create or change \
          (complete body), and in `remove_sections` the keys of sections to remove; sections you omit stay as they are. \
@@ -534,7 +733,7 @@ fn design(jc: &JobContext<'_>) -> String {
 }
 
 fn challenge(jc: &JobContext<'_>) -> String {
-    let mut b = P::default();
+    let mut b = P::new(jc);
     let Some(bl) = &jc.baseline else {
         return String::new();
     };
@@ -562,7 +761,7 @@ fn challenge(jc: &JobContext<'_>) -> String {
 }
 
 fn plan(jc: &JobContext<'_>) -> String {
-    let mut b = P::default();
+    let mut b = P::new(jc);
     b.task(&format!(
         "Break the approved design baseline into tasks and submit the complete plan with `{}`. Each task must be small \
          enough for one implementer and independently reviewable, list the criterion IDs it serves (every required \
@@ -592,7 +791,7 @@ fn plan(jc: &JobContext<'_>) -> String {
             )
         })
         .collect();
-    if !prev.is_empty() {
+    if !prev.is_empty() && b.want(HandoffItem::WorkPlan) {
         b.section("Tasks from earlier approved plans");
         for t in prev {
             b.line(format!(
@@ -614,7 +813,7 @@ fn plan(jc: &JobContext<'_>) -> String {
 }
 
 fn plan_check(jc: &JobContext<'_>) -> String {
-    let mut b = P::default();
+    let mut b = P::new(jc);
     let Some(pl) = &jc.plan else {
         return String::new();
     };
@@ -656,7 +855,7 @@ fn plan_check(jc: &JobContext<'_>) -> String {
 }
 
 fn implement(jc: &JobContext<'_>) -> String {
-    let mut b = P::default();
+    let mut b = P::new(jc);
     let Some(t) = &jc.task else {
         return String::new();
     };
@@ -674,11 +873,19 @@ fn implement(jc: &JobContext<'_>) -> String {
         tools::BLOCK_TASK.name
     ));
     b.objective(jc);
-    b.section("Task");
-    b.task_detail(t);
+    if b.want(HandoffItem::Task) {
+        b.section("Task");
+        b.task_detail(t);
+    }
     b.task_criteria(jc, t);
     if let Some(bl) = &jc.baseline {
         b.sections("Design (approved baseline)", &jc.baseline_sections(bl));
+    }
+    if !jc.ws.conflicts.is_empty() {
+        b.section("Merge conflicts");
+        for c in &jc.ws.conflicts {
+            b.line(format!("CONFLICT: {c}"));
+        }
     }
     b.user_answers(jc, &t.rec.id, &t.data.criteria, false);
     b.challenges(
@@ -726,7 +933,7 @@ fn implement(jc: &JobContext<'_>) -> String {
 }
 
 fn review(jc: &JobContext<'_>) -> String {
-    let mut b = P::default();
+    let mut b = P::new(jc);
     let Some(t) = &jc.task else {
         return String::new();
     };
@@ -742,17 +949,21 @@ fn review(jc: &JobContext<'_>) -> String {
         tools::SUBMIT_VERDICT.name
     ));
     b.objective(jc);
-    b.section("Task");
-    b.task_detail(t);
+    if b.want(HandoffItem::Task) {
+        b.section("Task");
+        b.task_detail(t);
+    }
     b.task_criteria(jc, t);
     if let Some(bl) = &jc.baseline {
         b.sections("Design (approved baseline)", &jc.baseline_sections(bl));
     }
-    b.section("Change under review");
-    b.line(format!(
-        "Base commit: {}\nCandidate commit: {}\n\n```\n{}\n```",
-        jc.ws.base, jc.ws.commit, jc.ws.diff_stat
-    ));
+    if b.want(HandoffItem::Diff) {
+        b.section("Change under review");
+        b.line(format!(
+            "Base commit: {}\nCandidate commit: {}\n\n```\n{}\n```",
+            jc.ws.base, jc.ws.commit, jc.ws.diff_stat
+        ));
+    }
     if !t.data.summary.is_empty() {
         b.section("Implementer's summary");
         b.line(&t.data.summary);
@@ -763,7 +974,7 @@ fn review(jc: &JobContext<'_>) -> String {
 
 fn integrate(jc: &JobContext<'_>) -> String {
     let ws = &jc.ws;
-    let mut b = P::default();
+    let mut b = P::new(jc);
     let mut text = format!(
         "Accord has merged the approved task commits into integration branch {} (based on {}) in dependency order. \
          Build the result and run its test suite, then record the candidate with `{}` (build command, result and \
@@ -814,7 +1025,7 @@ fn integrate(jc: &JobContext<'_>) -> String {
 /// results. The tester verifies with fresh eyes. The user's objective-wide
 /// product answers are requirements, so they are included.
 fn verify(jc: &JobContext<'_>) -> String {
-    let mut b = P::default();
+    let mut b = P::new(jc);
     let Some(c) = &jc.candidate else {
         return String::new();
     };
@@ -872,5 +1083,60 @@ fn verify(jc: &JobContext<'_>) -> String {
         ));
     }
     b.user_answers(jc, "", &[], true);
+    b.finish(jc)
+}
+
+/// The selector judges the objective's difficulty, read-only.
+fn select(jc: &JobContext<'_>) -> String {
+    let mut b = P::new(jc);
+    b.task(&format!(
+        "Judge how difficult the objective below is for this repository and report it with `{}`: a difficulty \
+         (trivial, small, medium or large), a rationale of a few sentences, and optionally phases to skip (only \
+         phases listed as optional for the plan your difficulty maps to). Read the repository (read-only) as far as \
+         you need: blast radius and uncertainty matter, line count does not. Accord's rules, not you, map the \
+         difficulty to a plan; the table below shows what each difficulty would run.",
+        tools::SELECT_PLAN.name
+    ));
+    b.objective(jc);
+    b.criteria(&jc.active_criteria());
+    if let Some(input) = &jc.job.input
+        && let Some(opts) = input.get("options").and_then(|v| v.as_array())
+    {
+        b.section("What each difficulty runs");
+        for o in opts {
+            let s = |k: &str| {
+                o.get(k)
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default()
+                    .to_owned()
+            };
+            let list = |k: &str| {
+                o.get(k)
+                    .and_then(|v| v.as_array())
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|x| x.as_str())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    })
+                    .unwrap_or_default()
+            };
+            let mut line = format!(
+                "- {}: plan {} — {}",
+                s("difficulty"),
+                s("plan"),
+                s("description")
+            );
+            let optional = list("optional_phases");
+            if !optional.is_empty() {
+                let _ = write!(line, " (optional phases you may skip: {optional})");
+            }
+            b.line(line);
+        }
+    }
+    if !jc.extras.instructions.trim().is_empty() {
+        b.section("Selector instructions");
+        b.line(jc.extras.instructions.trim());
+    }
     b.finish(jc)
 }

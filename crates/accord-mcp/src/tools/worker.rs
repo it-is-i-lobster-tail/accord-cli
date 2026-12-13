@@ -10,7 +10,8 @@ use std::collections::BTreeMap;
 
 use accord_core::ops::{
     ApprovalSubmit, BaselinePropose, CandidateRecord, EvidenceRecord, FindingOpen, PlanPropose,
-    PlanTask, QuestionAsk, Reason, SectionPut, SectionRemove, TaskSubmit, VerifyComplete,
+    PlanSelect, PlanTask, QuestionAsk, Reason, SectionPut, SectionRemove, TaskSubmit,
+    VerifyComplete,
 };
 use accord_core::record::{
     ArtifactRef, Brief, CriterionState, Kind, QuestionOption, Ref, SectionState, Source,
@@ -40,6 +41,7 @@ pub fn terminal_tools(kind: JobKind) -> &'static [&'static str] {
         JobKind::Implement => &["accord_submit_task", "accord_block_task"],
         JobKind::Integrate => &["accord_record_candidate"],
         JobKind::Verify => &["accord_complete_verification"],
+        JobKind::Select => &["accord_select_plan"],
     }
 }
 
@@ -490,6 +492,31 @@ pub(crate) fn specs() -> Vec<Spec> {
             ),
             complete_verification
         ),
+        spec!(
+            "accord_select_plan",
+            "Report the objective's difficulty",
+            &[Op::PlanSelect],
+            WRITE,
+            "Selector: report how difficult the objective is for this repository (trivial, small, medium or large), why, and optionally phases to skip (only phases job.input.options lists as optional for the plan your difficulty maps to). Accord's rules map the difficulty to a plan. This finishes your job.",
+            || object(
+                vec![
+                    (
+                        "difficulty",
+                        enumeration(
+                            "trivial, small, medium or large.",
+                            &["trivial", "small", "medium", "large"]
+                        )
+                    ),
+                    ("rationale", string("Why: blast radius and uncertainty.")),
+                    (
+                        "skip_phases",
+                        strings("Optional phase ids to skip (may be empty).")
+                    ),
+                ],
+                &["difficulty", "rationale"],
+            ),
+            select_plan
+        ),
     ]
 }
 
@@ -588,6 +615,7 @@ fn checkin_kinds(kind: JobKind) -> &'static [Kind] {
             K::Finding,
             K::Question,
         ],
+        JobKind::Select => &[K::Objective, K::Criterion],
     }
 }
 
@@ -619,6 +647,9 @@ fn instructions(kind: JobKind) -> &'static str {
         }
         JobKind::Verify => {
             "You are the tester. For every criterion in job.input.criteria, check it against the candidate (job.subject_id) in your fresh worktree and call accord_record_evidence (pass or fail, with the procedure). Then call accord_complete_verification."
+        }
+        JobKind::Select => {
+            "You are the selector. Read the objective, its criteria and the repository (read-only) and judge its difficulty by blast radius and uncertainty; job.input.options shows what each difficulty runs. Report with accord_select_plan."
         }
     }
 }
@@ -1075,6 +1106,23 @@ fn block_task(ctx: &Ctx<'_>, a: &Args) -> Result<Value, ToolError> {
         ctx,
         a,
         vec![change(Op::TaskBlock, &task, &p)?],
+        BTreeMap::new(),
+    )?;
+    accepted(&r, true, STOP)
+}
+
+fn select_plan(ctx: &Ctx<'_>, a: &Args) -> Result<Value, ToolError> {
+    let m = me(ctx.who)?;
+    let objective = m.objective_id.to_owned();
+    let p = PlanSelect {
+        difficulty: a.trimmed("difficulty"),
+        rationale: a.trimmed("rationale"),
+        skip_phases: a.list("skip_phases"),
+    };
+    let r = report(
+        ctx,
+        a,
+        vec![change(Op::PlanSelect, &objective, &p)?],
         BTreeMap::new(),
     )?;
     accepted(&r, true, STOP)

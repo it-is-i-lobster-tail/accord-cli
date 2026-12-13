@@ -10,6 +10,7 @@ publish.workspace = true
 accord-core = { path = "../accord-core" }
 accord-store = { path = "../accord-store" }
 accord-board = { path = "../accord-board" }
+accord-plan = { path = "../accord-plan" }
 accord-engine = { path = "../accord-engine" }
 accord-provider = { path = "../accord-provider" }
 accord-worktree = { path = "../accord-worktree" }

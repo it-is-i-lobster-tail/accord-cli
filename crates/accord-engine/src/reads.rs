@@ -39,7 +39,7 @@ pub(crate) fn view(inner: &Inner, who: &Identity, req: ViewRequest) -> Result<Va
         let agent = resolve(tx, who)?;
         own_objective(agent.as_ref(), &req.objective_id)?;
         require_objective(tx, &req.objective_id)?;
-        let b = load_board(tx, &inner.cfg, &req.objective_id, true)?;
+        let b = load_board(tx, inner, &req.objective_id, true)?;
         b.view(req.view).to_value()
     })
 }

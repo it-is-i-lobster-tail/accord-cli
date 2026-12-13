@@ -59,5 +59,6 @@ pub use ops::{Change, ChangeData, Op, Receipt, ReportRequest};
 pub use record::{Kind, Record, RecordData, Ref, Revision};
 pub use strenum::ParseEnumError;
 pub use traits::{
-    Clock, FixedInspector, ObservedCommit, SystemClock, TestClock, WorkspaceInspector,
+    Clock, FixedInspector, IntegrationOutcome, IntegrationRequest, ObservedCommit, SystemClock,
+    TestClock, WorkspaceInspector,
 };

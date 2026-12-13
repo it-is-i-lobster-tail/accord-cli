@@ -392,6 +392,7 @@ fn migrate(conn: &Connection) -> Result<()> {
         ("jobs", "attempt_base", "INTEGER NOT NULL DEFAULT 0"),
         ("jobs", "abandoned", "INTEGER NOT NULL DEFAULT 0"),
         ("attempts", "token_hash", "TEXT NOT NULL DEFAULT ''"),
+        ("assignments", "agent", "TEXT NOT NULL DEFAULT ''"),
     ] {
         let n: i64 = conn.query_row(
             "SELECT COUNT(*) FROM pragma_table_info(?1) WHERE name = ?2",

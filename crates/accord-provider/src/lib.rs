@@ -99,6 +99,14 @@ pub struct Invocation {
     pub allow_shell: Vec<String>,
     /// Denied prefixes; adapters additionally deny [`HARD_DENY_SHELL`].
     pub deny_shell: Vec<String>,
+    /// Provider tools the plan adds (Claude Code: appended to the
+    /// allowed tools; Codex, which has no per-tool allowlist: stated in the
+    /// prompt).
+    pub tools: Vec<String>,
+    /// Tools the plan takes away (Claude Code: disallowed; Codex: stated in
+    /// the prompt). Also used for Accord MCP tools the role may not call,
+    /// as `mcp__<server>__<tool>`.
+    pub tools_deny: Vec<String>,
     pub extra_args: Vec<String>,
     /// Added to the scrubbed environment; never serialized or logged.
     pub env: BTreeMap<String, String>,
@@ -366,6 +374,25 @@ pub(crate) fn shell_rules_text(inv: &Invocation) -> String {
     b.push_str(&format!("- Never run: {}\n", deny_prefixes(inv).join("; ")));
     if !inv.allow_network {
         b.push_str("- No network access.\n");
+    }
+    b
+}
+
+/// The plan's tool additions and denials as prompt text (for providers
+/// without a per-tool allowlist); empty when there are none.
+pub(crate) fn tool_policy_text(inv: &Invocation) -> String {
+    let mut b = String::new();
+    if !inv.tools.is_empty() {
+        b.push_str(&format!(
+            "- The plan grants you these tools: {}\n",
+            inv.tools.join("; ")
+        ));
+    }
+    if !inv.tools_deny.is_empty() {
+        b.push_str(&format!(
+            "- Do not use these tools: {}\n",
+            inv.tools_deny.join("; ")
+        ));
     }
     b
 }

@@ -88,8 +88,10 @@ push/publish/deploy.
 |---|---|---|
 | `accord-core` | lib | records, exec rows (assignment, job, attempt), events, config + data-dir files, ops + payloads, `permitted()`, `terminal_ops()`, error codes, service request/response types, ids, `Clock`, `WorkspaceInspector` |
 | `accord-store` | lib | SQLite (rusqlite, bundled): one writer connection (`BEGIN IMMEDIATE`) + read pool, triggers, artifacts, backup |
-| `accord-board` | lib | currency, acceptance, readiness, phase, views |
-| `accord-engine` | lib | the `Engine` façade and the modules above |
+| `accord-board` | lib | currency, acceptance, readiness, phase, views; plan-aware judgments (round limits, approval subjects, user gates) |
+| `accord-engine` | lib | the `Engine` façade and the modules above; `PlanSource` (plan configuration: built-in or the `accord-config` repository) |
+| `accord-plan` | lib | plan/selector/project schema, validation, built-in plans, `decide` and resolution |
+| `accord-config` | lib | the `<data>/config` Git repository of plans, selector, projects and skills |
 | `accord-worktree` | lib | git operations |
 | `accord-provider` | lib | provider adapters, process handling (scrubbed env, process group kill, redacted log tee) |
 | `accord-sched` | lib | `Scheduler` |
@@ -238,8 +240,9 @@ agent's consumer is always its assignment ID, scoped to its objective.
 | `accord_evidence` | — | `accord artifact get` |
 | `accord_put_artifact` | — | `accord artifact put` |
 | `accord_backup` | — (user only) | `accord backup [dir]` |
-| `accord_start_objective` | `objective.create` | `accord objective create` |
-| `accord_answer_question` | `question.answer` | `accord answer` |
+| `accord_start_objective` (optional `plan`, `difficulty`, `skip_phases`) | `objective.create` | `accord objective create\|start [--plan] [--difficulty] [--skip]` |
+| `accord_set_plan` | `objective.set_plan` | `accord objective plan <obj> [--plan] [--difficulty] [--skip\|--no-skip] [--reason]` |
+| `accord_answer_question` (plan choice: `plan`, `difficulty`, `skip_phases` for `plan_selection`) | `question.answer` | `accord answer` |
 | `accord_add_criterion` / `_update_` / `_remove_` | `criterion.*` | `accord criterion add/update/remove` |
 | `accord_decide` | `approval.submit` | `accord decide` |
 | `accord_accept_exception` / `accord_revoke_exception` | `exception.accept` / `.revoke` | `accord exception accept/revoke` |
@@ -257,6 +260,7 @@ needs, cursor, instructions, `terminal_tools`), `accord_board`,
 
 | job kind | persona | step tools | terminal tool (op) |
 |---|---|---|---|
+| select | selector (read-only; no other Accord tools) | — | `accord_select_plan` (`plan.select`) |
 | research | researcher | — | `accord_submit_brief` (`brief.put`) |
 | design | architect | — | `accord_propose_design` (`section.put`/`section.remove`… + `baseline.propose`, one report) |
 | challenge | challenger | — | `accord_submit_verdict` (`approval.submit` on the baseline) |
@@ -266,6 +270,9 @@ needs, cursor, instructions, `terminal_tools`), `accord_board`,
 | review | reviewer | — | `accord_submit_verdict` (`approval.submit` on the task at its candidate commit) |
 | integrate | integrator | — | `accord_record_candidate` (`candidate.record`) |
 | verify | tester | `accord_record_evidence` (`evidence.record`, one per criterion) | `accord_complete_verification` (`verify.complete`) |
+
+`accord_ask_question` is withheld (MCP list, engine, provider deny list
+and prompt) when the job's phase has `questions: forbidden`.
 
 Worker tools take no record IDs, commits or request IDs: the target is the
 job's subject (verdicts pin its current rev; review verdicts its
@@ -277,7 +284,9 @@ then block the task). Errors carry a hint (re-check in, fix arguments, stop).
 
 | op | who | rule |
 |---|---|---|
-| `objective.create` | user | title; ≥ 1 criterion with text; valid overrides; `repo_path` inside a git work tree (stored as its top level); base branch = given (must resolve to a commit) or the current branch (detached HEAD is an error). Creates objective (`active`, phase research) + criteria |
+| `objective.create` | user | title; ≥ 1 criterion with text; valid overrides; `repo_path` inside a git work tree (stored as its top level); base branch = given (must resolve to a commit) or the current branch (detached HEAD is an error); an explicit plan/difficulty/skips must resolve (unknown plan → `not_found`, illegal skip or difficulty → `invalid`). Creates objective + criteria and decides the plan (see Plans) |
+| `objective.set_plan` | user | objective not completed/cancelled; ≥ 1 of plan, difficulty, skip_phases (missing fields keep the current plan's; skips are kept only for the same plan); resolves like an explicit choice, records a decision, cancels jobs and releases assignments the new plan does not have, keeps results of phases still present |
+| `plan.select` | selector (select job) | the objective waits for its selector job; rationale; difficulty valid; skips only optional phases the selector may skip |
 | `objective.update` | user | non-blank title if given; valid overrides |
 | `objective.pause` | user | from active, waiting_input or blocked |
 | `objective.resume` | user | from paused or failed → active |
@@ -307,6 +316,48 @@ then block the task). Errors carry a hint (re-check in, fix arguments, stop).
 
 No op lets an agent add, change or remove criteria, answer questions, accept
 exceptions or dismiss/resolve findings.
+
+## Plans
+
+Every objective runs from its **resolved plan** (`docs/PLANS.md`), stored on
+the objective record (`plan`: the `accord_plan::ResolvedPlan` plus the
+configuration commit) when it is decided and never re-read from YAML.
+Objectives without one (created before plans) run the built-in `full` at
+`medium`. `Engine::set_plan_source` installs the configuration (`accordd`:
+the `accord-config` repository; default: built-in plans, no selector, i.e.
+`full`/`medium`).
+
+- **Decision** (`objective.create`, `objective.set_plan`): `accord_plan::decide`
+  → *resolved* (applied; a `decision` record keeps plan, difficulty, source,
+  rationale), *needs selector job* (phase `selecting`; one `select` job,
+  persona selector, read-only, reports `plan.select`; the rules map its
+  difficulty), or *needs user* (`plan_selection` question: accept the
+  proposal, `plan:<name>`, or a plan/difficulty/skips answer). No phase job
+  is created before the plan is resolved.
+- **Absent phases**: no research → no brief required; no design → plans pin
+  no baseline; no breakdown → the coordinator writes one task over every
+  active criterion and approves the work plan ("no breakdown in plan"); no
+  integrate → the service merges approved task commits
+  (`WorkspaceInspector::integrate`) into a coordinator candidate, a conflict
+  makes a `build_failed` candidate plus a blocking code finding ("Merge
+  conflict…") whose task restarts on the partial merge; no verify → no
+  evidence (acceptance `user` or `none`).
+- **Checks**: no `check` → the coordinator approves ("no check in plan");
+  `max_rounds` from the plan (else the config limit); `independent_provider`
+  per check. `on_no_accord`: `ask_human` (continue / accept latest / stop /
+  free-text guidance), `fail` (objective failed), `accept` (latest result
+  approved by the coordinator; open objections become non-blocking findings;
+  for correction rounds the findings are accepted and a still-failing
+  required criterion leaves the objective `blocked`).
+- **User gates**: `human.approve` → a `phase_approval` question once the
+  phase's result is approved (reject + text reopens the phase with the text
+  as guidance); `acceptance: user` → an `acceptance` question when every
+  phase is done; `acceptance: none` completes when the last phase is done.
+- **Findings** go to the earliest present phase at or after the one they
+  affect (code → implement, interface → design, assumption → research);
+  beyond implement → the user.
+- `on_attempts_exhausted: fail` fails the objective when a job fails for
+  good instead of raising `job_failed`.
 
 ## Workflow (`advance`)
 
@@ -398,8 +449,11 @@ kind and subject):
 
 | escalation | options | effect of the answer |
 |---|---|---|
-| `design_rounds`, `plan_rounds`, `correction_rounds` | continue, stop | continue grants another full bound; stop cancels the objective |
-| `review_cycles` | continue, stop | continue: task escalated → implementing (another bound) |
+| `design_rounds`, `plan_rounds`, `correction_rounds` | continue, accept, stop (or text) | continue or text grants another full bound (text reaches the author); accept takes the latest result (objections → non-blocking findings; correction rounds → an exception); stop cancels the objective |
+| `review_cycles` | continue, accept, stop (or text) | continue: task escalated → implementing (another bound); accept approves the task as the user |
+| `plan_selection` | accept, `plan:<name>` (or plan/difficulty/skips) | the plan is resolved and the phases start |
+| `phase_approval` | approve, reject (or text = reject) | approve: the next phase starts; reject: the phase reopens |
+| `acceptance` | accept, reject (or text = reject) | accept: completed; reject: work reopens with the text |
 | `task_blocked` | continue (guidance text), stop | task → implementing, blocker cleared, answer passed to the implementer |
 | `job_failed`, `no_progress` | retry, stop | retry: job re-queued with a fresh attempt budget |
 | `product_finding` | none (text) | finding resolved with the answer |
@@ -417,26 +471,32 @@ prompt.
 
 ## Role assignment and model selection
 
-- Config: `roles[persona] = {selection, profiles[{profile, weight}]}`,
-  `profiles[name] = {provider, model, effort, args}`, `providers[name] =
-  {kind: claude|codex|script, binary, args, env}`. Objective overrides replace
-  a role wholesale and non-zero limit fields (not the service-wide
-  concurrency limits).
-- Selection: `fixed` (first profile), `random` / `weighted` (deterministic
-  choice seeded by sha256 of `objective/persona/subject`), `manual`
-  (`manual_model` question).
-- Provider independence (unless `allow_same_provider`): challenger ≠
-  architect's provider, reviewer ≠ the task implementer's. Enforced when the
-  assignment is created (candidates filtered) and again at `approval.submit`.
-  No eligible profile → objective `blocked`.
+- The plan names the agent of each phase (author, and checker of its
+  `check`); the agent's `profile` (reduced by difficulty when it is a map)
+  picks entries of `profiles[name] = {provider, model, effort, args}`,
+  `providers[name] = {kind: claude|codex|script, binary, args, env}`:
+  one profile → fixed; a list → deterministic choice seeded by sha256 of
+  `objective/persona/subject`; `ask` → `manual_model` question. The
+  assignment records the plan's agent name. The selector job uses the
+  selector's `agent.profile`.
+- Provider independence (unless `allow_same_provider`, and only where the
+  plan's check says `independent_provider`): challenger ≠ architect's
+  provider, reviewer ≠ the task implementer's (enforced when the assignment
+  is created — candidates filtered — and again at `approval.submit`); plan
+  checker ≠ planner's (at assignment). No eligible profile → objective `blocked`.
 - Assignment subjects: the objective (researcher, architect, challenger,
   planner, integrator), the task (implementer, reviewer), the candidate
   (tester). An active assignment is reused across rounds and retries (same
   provider session); the tester gets a fresh assignment for every new verify
   job. Implementer and reviewer are assigned together when a task starts.
-- Defaults: researcher, architect, planner, integrator fixed `claude`;
-  challenger, implementer, reviewer, tester random over `claude`/`codex`
+- Built-in `full`: researcher, architect, planner, integrator `claude`;
+  challenger, implementer, reviewer, tester a pick from `claude`/`codex`
   (with the independence filter).
+- Prompts and invocations carry the plan's agent instructions, skills
+  (`<config>/skills/<name>/SKILL.md` under "Skills"; a missing file fails
+  the job), the phase's `handoff` (what context the prompt includes),
+  `tools` (Claude allowed tools; stated for Codex), `tools_deny` (denials
+  win) and `network`.
 
 ## Acceptance and readiness (`accord-board`)
 
@@ -584,11 +644,11 @@ persona may push, publish or deploy; credentials never appear in prompts.
 
 `config.json` in the data directory, merged over the defaults (`accord config
 show` prints the result; `accord config validate` checks it). Unknown fields
-are rejected. Map entries (`providers`, `profiles`, `roles`,
+are rejected. Map entries (`providers`, `profiles`,
 `verification_envs`) replace the default entry with the same key; a single
 default entry cannot be deleted (`null` clears a whole map). `limits` and
 `retention` fields override individually. Validation: ≥ 1 provider; profiles
-name existing providers; every agent persona has a role whose profiles exist;
+name existing providers; (a legacy `roles` key is ignored: plans assign agents);
 limits positive; a `default` verification environment.
 
 | key | default |
@@ -611,8 +671,8 @@ refreshes its age. The scan and deletion run in one write transaction.
 | `verification_envs.default` | `{description, setup[], env{}}` |
 | `allow_same_provider` | false |
 
-Per-objective overrides (`objective.create` / `objective.update`): `roles`,
-non-zero `limits`, `verification_env` (name). `limits.max_concurrent_jobs`
+Per-objective overrides (`objective.create` / `objective.update`):
+non-zero `limits` (a plan's own round limits win), `verification_env` (name). `limits.max_concurrent_jobs`
 and `limits.max_concurrent_per_provider` are service-wide: only
 `config.json` sets them, and an override that sets either is rejected. Durations use Go syntax
 (`2s`, `45m`). `accordd` flags: `--home`, `--bind`, `--allow-host`,

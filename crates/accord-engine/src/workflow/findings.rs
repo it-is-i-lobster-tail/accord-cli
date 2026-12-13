@@ -8,8 +8,31 @@ use accord_core::record::{
 use accord_core::{EventType, Result};
 use std::collections::HashSet;
 
-use super::{answer_text, bound_options, grants};
+use accord_plan::PhaseKind;
+
+use super::steps::{MERGE_CONFLICT, NoAccord, Step};
+use super::{answer_text, grants};
 use crate::wtx::{COORDINATOR, Wtx};
+
+/// The phase kind a finding of `route` affects (`None`: the user decides).
+fn affected(route: Route) -> Option<PhaseKind> {
+    match route {
+        Route::Code => Some(PhaseKind::Implement),
+        Route::Interface => Some(PhaseKind::Design),
+        Route::Assumption => Some(PhaseKind::Research),
+        Route::Product => None,
+    }
+}
+
+/// Where a blocking finding goes: the earliest phase present at or after
+/// the one it affects (`None`: to the user).
+pub(crate) fn route_target(b: &Board, route: Route) -> Option<PhaseKind> {
+    let kind = affected(route)?;
+    let plan = b.plan()?;
+    plan.next_present_at_or_after(kind)
+        .map(|p| p.kind)
+        .filter(|k| *k <= PhaseKind::Implement)
+}
 
 /// The commit a corrective task builds on: the commit of the candidate the
 /// finding was found on, else the newest built / build_failed candidate's,
@@ -151,7 +174,6 @@ impl Wtx<'_, '_> {
     /// `deferred` (opened by an attempt that has not delivered its terminal
     /// report). Non-blocking findings stay open for the user.
     pub(crate) fn route_findings(&mut self, b: &Board, deferred: &HashSet<String>) -> Result<bool> {
-        let cfg = self.config()?;
         for f in b.findings() {
             if f.state != FindingState::Open || f.data.severity != Severity::Blocking {
                 continue;
@@ -160,37 +182,38 @@ impl Wtx<'_, '_> {
                 continue;
             }
             let mut d = f.data.clone();
-            match d.route {
-                Route::Code => {
+            let target = route_target(b, d.route);
+            match target {
+                Some(PhaseKind::Implement) => {
                     let mut rounds: Vec<&str> = b
                         .findings()
                         .iter()
                         .filter(|g| {
-                            g.data.route == Route::Code && !g.data.corrective_task_id.is_empty()
+                            g.data.route == Route::Code
+                                && !g.data.corrective_task_id.is_empty()
+                                && !g.data.title.starts_with(MERGE_CONFLICT)
                         })
                         .map(|g| correction_round(&g.data, &g.rec.id))
                         .collect();
                     rounds.sort_unstable();
                     rounds.dedup();
-                    let limit = cfg.limits.max_correction_rounds
-                        * (1 + grants(b, Escalation::CorrectionRounds, &self.obj_id));
+                    let per = b.correction_limit();
+                    let limit = per * (1 + grants(b, Escalation::CorrectionRounds, &self.obj_id));
                     let n = i64::try_from(rounds.len()).unwrap_or(i64::MAX);
                     if !rounds.contains(&correction_round(&d, &f.rec.id)) && n >= limit {
-                        let q = Question {
-                            title: "Correction rounds exhausted".into(),
-                            context: format!(
-                                "Verification has sent work back for correction {} times; finding {} ({:?}) needs another round.",
-                                rounds.len(),
-                                f.rec.id,
-                                d.title
-                            ),
-                            options: bound_options("correction rounds", cfg.limits.max_correction_rounds),
-                            recommendation: "Look at the failing criteria in the acceptance view; continue if the failures look fixable, or accept an exception.".into(),
-                            escalation: Some(Escalation::CorrectionRounds),
-                            subject_id: self.obj_id.clone(),
-                            ..Default::default()
+                        let phase = b
+                            .plan_phase(PhaseKind::Verify)
+                            .or_else(|| b.plan_phase(PhaseKind::Implement))
+                            .cloned();
+                        let Some(phase) = phase else {
+                            continue;
                         };
-                        if self.escalate(b, q)? {
+                        let what = NoAccord::Correction {
+                            finding_id: f.rec.id.clone(),
+                            rounds: rounds.len(),
+                            limit: per,
+                        };
+                        if self.no_accord(b, &phase, what)? == Step::Changed {
                             return Ok(true);
                         }
                         continue;
@@ -245,16 +268,29 @@ impl Wtx<'_, '_> {
                     )?;
                     d.corrective_task_id = tr.id;
                 }
-                Route::Interface => self.supersede_design(b)?,
-                Route::Assumption => {
+                Some(PhaseKind::Design) => self.supersede_design(b)?,
+                Some(PhaseKind::Breakdown) => {
+                    for p in b.plans() {
+                        if p.state != accord_core::record::PlanState::Superseded {
+                            self.set_state(
+                                &p.rec.id,
+                                accord_core::record::PlanState::Superseded.as_str(),
+                                COORDINATOR,
+                            )?;
+                        }
+                    }
+                }
+                Some(PhaseKind::Research) => {
                     if let Some(br) = b.brief()
                         && br.state == BriefState::Current
                     {
                         self.set_state(&br.rec.id, BriefState::Invalidated.as_str(), COORDINATOR)?;
                     }
-                    self.supersede_design(b)?;
+                    if b.has_phase(PhaseKind::Design) {
+                        self.supersede_design(b)?;
+                    }
                 }
-                Route::Product => {
+                _ => {
                     let q = Question {
                         title: format!("Product decision needed: {}", d.title),
                         context: format!(
@@ -313,8 +349,15 @@ impl Wtx<'_, '_> {
                 continue;
             }
             let mut d = f.data.clone();
-            let res = match d.route {
-                Route::Code => {
+            let target = if d.route == Route::Code && !d.corrective_task_id.is_empty() {
+                Some(PhaseKind::Implement)
+            } else if !d.question_id.is_empty() {
+                None
+            } else {
+                route_target(b, d.route)
+            };
+            let res = match target {
+                Some(PhaseKind::Implement) => {
                     let Some(ct) = b.task_by_id(&d.corrective_task_id) else {
                         continue;
                     };
@@ -351,7 +394,7 @@ impl Wtx<'_, '_> {
                     }
                     res
                 }
-                Route::Interface | Route::Assumption => {
+                Some(PhaseKind::Design) => {
                     let Some(ab) = b.approved_baseline() else {
                         continue;
                     };
@@ -363,7 +406,32 @@ impl Wtx<'_, '_> {
                         ab.rec.id, ab.data.round
                     )
                 }
-                Route::Product => {
+                Some(PhaseKind::Breakdown) => {
+                    let Some(ap) = b.approved_plan() else {
+                        continue;
+                    };
+                    if ap.rec.created_at <= f.rec.created_at {
+                        continue;
+                    }
+                    format!(
+                        "Work plan {} (round {}) was approved after this finding",
+                        ap.rec.id, ap.data.round
+                    )
+                }
+                Some(PhaseKind::Research) => {
+                    let Some(br) = b.brief() else {
+                        continue;
+                    };
+                    if br.state != BriefState::Current || br.rec.updated_at <= f.rec.updated_at {
+                        continue;
+                    }
+                    format!(
+                        "The brief was renewed after this finding (rev {})",
+                        br.rec.rev
+                    )
+                }
+                Some(_) => continue,
+                None => {
                     let Some(q) = b.question_by_id(&d.question_id) else {
                         continue;
                     };

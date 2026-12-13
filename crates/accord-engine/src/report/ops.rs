@@ -3,8 +3,8 @@
 
 use accord_core::ops::{
     ApprovalSubmit, BaselinePropose, CandidateRecord, EvidenceRecord, FindingOpen, JobRetry,
-    ObjectiveCreate, ObjectiveUpdate, PlanPropose, QuestionAsk, Reason, SectionPut, SectionRemove,
-    TaskSubmit, VerifyComplete,
+    ObjectiveCreate, ObjectiveSetPlan, ObjectiveUpdate, PlanPropose, PlanSelect, QuestionAsk,
+    Reason, SectionPut, SectionRemove, TaskSubmit, VerifyComplete,
 };
 use accord_core::record::{
     Answer, Approval, ApprovalState, BaselineState, Brief, BriefState, Criterion, CriterionState,
@@ -482,6 +482,13 @@ pub(crate) fn apply(w: &mut Wtx<'_, '_>, i: usize, ch: &Change) -> Result<()> {
             require_no_id(ch)?;
             let p: QuestionAsk = ch.decode()?;
             let b = w.board()?;
+            if let Some(a) = &w.agent
+                && crate::permission::questions_forbidden(b.plan(), a.job.kind)
+            {
+                return Err(Error::forbidden(
+                    "the plan forbids questions in this phase; decide yourself and state your assumptions",
+                ));
+            }
             let q = validation::question_ask(&b, &p, &actor)?;
             let id = w.change_id(Kind::Question, i, 0);
             w.create(
@@ -496,11 +503,22 @@ pub(crate) fn apply(w: &mut Wtx<'_, '_>, i: usize, ch: &Change) -> Result<()> {
         }
         Op::QuestionAnswer => {
             let r = w.target(ch, Kind::Question)?;
-            let ans: Answer = ch.decode()?;
+            let mut ans: Answer = ch.decode()?;
             let b = w.board()?;
             let Some(q) = b.question_by_id(&r.id) else {
                 return Err(Error::not_found(format!("question {} not found", r.id)));
             };
+            // Guidance text alone rejects a result the user was asked to
+            // approve or accept.
+            if ans.option_key.is_empty()
+                && !ans.text.trim().is_empty()
+                && matches!(
+                    q.data.escalation,
+                    Some(Escalation::PhaseApproval | Escalation::Acceptance)
+                )
+            {
+                accord_board::OPT_REJECT.clone_into(&mut ans.option_key);
+            }
             validation::question_answer(q, &ans)?;
             let mut d = q.data.clone();
             d.answer = Some(ans);
@@ -591,6 +609,22 @@ pub(crate) fn apply(w: &mut Wtx<'_, '_>, i: usize, ch: &Change) -> Result<()> {
             let _: VerifyComplete = ch.decode()?;
             Ok(())
         }
+        Op::PlanSelect => {
+            w.objective_target(ch)?;
+            let p: PlanSelect = ch.decode()?;
+            w.plan_select(&p.difficulty, &p.rationale, &p.skip_phases, &actor)
+        }
+        Op::ObjectiveSetPlan => {
+            w.objective_target(ch)?;
+            let p: ObjectiveSetPlan = ch.decode()?;
+            let (r, _) = w.objective()?;
+            match r.state_as::<Objective>()? {
+                s @ (ObjectiveState::Completed | ObjectiveState::Cancelled) => Err(Error::gate(
+                    format!("objective is {s}; its plan can no longer change"),
+                )),
+                _ => w.set_plan(&p, &actor),
+            }
+        }
     }
 }
 
@@ -610,6 +644,8 @@ fn objective_create(w: &mut Wtx<'_, '_>, i: usize, ch: &Change, actor: &str) -> 
         status_reason: String::new(),
         readiness: Readiness::NotReady,
         overrides: p.overrides.clone(),
+        plan: None,
+        selection: None,
     };
     w.create(
         &id,
@@ -630,5 +666,13 @@ fn objective_create(w: &mut Wtx<'_, '_>, i: usize, ch: &Change, actor: &str) -> 
             actor,
         )?;
     }
-    Ok(())
+    let explicit = accord_plan::ExplicitSelection {
+        plan: p.plan.clone().filter(|s| !s.trim().is_empty()),
+        difficulty: match p.difficulty.as_deref().map(str::trim) {
+            Some(d) if !d.is_empty() => Some(crate::workflow::planning::parse_difficulty(d)?),
+            _ => None,
+        },
+        skip_phases: p.skip_phases.clone(),
+    };
+    w.choose_plan(&explicit, actor)
 }

@@ -63,19 +63,18 @@ mod tests {
         let check = |id: &str| s.phase_by_id(id).unwrap().check.clone().unwrap();
         assert_eq!(check("design").agent, "challenger");
         assert!(check("design").independent_provider);
-        assert_eq!(check("design").max_rounds, Some(4));
+        assert_eq!(check("design").max_rounds, None);
         assert_eq!(check("breakdown").agent, "architect");
         assert!(!check("breakdown").independent_provider);
-        assert_eq!(check("breakdown").max_rounds, Some(3));
+        assert_eq!(check("breakdown").max_rounds, None);
         assert_eq!(check("implement").agent, "reviewer");
         assert!(check("implement").independent_provider);
-        assert_eq!(check("implement").max_rounds, Some(4));
-        assert_eq!(
-            s.phase_by_id("verify").unwrap().max_correction_rounds,
-            Some(3)
-        );
+        assert_eq!(check("implement").max_rounds, None);
+        // `full` leaves its limits to config.json (whose defaults are
+        // below), so per-objective limit overrides keep working.
+        assert_eq!(s.phase_by_id("verify").unwrap().max_correction_rounds, None);
         assert!(s.phase_by_id("research").unwrap().optional);
-        // Same limits as accord-core's defaults.
+        // The limits `full` runs with by default: accord-core's defaults.
         let l = accord_core::Config::default().limits;
         assert_eq!(
             (

@@ -181,6 +181,7 @@ pub(crate) fn codex_prompt(inv: &Invocation) -> String {
         b.push_str("\n\n");
     }
     b.push_str(&shell_rules_text(inv));
+    b.push_str(&crate::tool_policy_text(inv));
     b.push_str("\n---\n\n");
     b.push_str(&inv.prompt);
     b

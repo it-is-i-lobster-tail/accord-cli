@@ -4,8 +4,7 @@
 use std::time::Duration;
 
 use accord_core::Config;
-use accord_core::config::RoleConfig;
-use accord_core::exec::AGENT_PERSONAS;
+
 use accord_e2e::scenario::{Gate, ImplRound, PlanTask, job};
 use serde_json::Value;
 
@@ -117,9 +116,10 @@ fn cancel_objective_mid_job() {
 fn single_provider(allow_same: bool) -> impl FnOnce(&mut Config) {
     move |c| {
         c.providers.remove("codex");
-        c.profiles.remove("codex");
-        for p in AGENT_PERSONAS {
-            c.roles.insert(p, RoleConfig::fixed("claude"));
+        // The built-in plans name the profile "codex"; it now runs on
+        // the only provider (as every role did with roles set to claude).
+        if let Some(p) = c.profiles.get("claude").cloned() {
+            c.profiles.insert("codex".into(), p);
         }
         c.allow_same_provider = allow_same;
     }

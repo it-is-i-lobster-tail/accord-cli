@@ -4,7 +4,7 @@
 
 use std::collections::BTreeMap;
 
-use accord_core::config::{ConfigOverrides, Limits, RoleConfig, Selection, WeightedProfile};
+use accord_core::config::{ConfigOverrides, Limits};
 use accord_core::exec::*;
 use accord_core::ops::*;
 use accord_core::record::*;
@@ -137,6 +137,7 @@ fn kinds_prefixes_and_states() {
         (Kind::Question, "question", "q"),
         (Kind::Candidate, "candidate", "cand"),
         (Kind::Exception, "exception", "exc"),
+        (Kind::Decision, "decision", "dec"),
     ];
     assert_eq!(Kind::ALL.len(), want.len());
     for (k, s, p) in want {
@@ -200,16 +201,19 @@ fn kinds_prefixes_and_states() {
         ["built", "build_failed", "superseded"]
     );
     assert_eq!(ExceptionState::STRS, ["accepted", "revoked"]);
+    assert_eq!(DecisionState::STRS, ["recorded"]);
     assert_eq!(states_of(Kind::Task), TaskState::STRS);
     assert_eq!(
         Phase::STRS,
         [
+            "selecting",
             "research",
             "design",
             "planning",
             "implementation",
             "integration",
             "verification",
+            "acceptance",
             "done"
         ]
     );
@@ -234,7 +238,10 @@ fn kinds_prefixes_and_states() {
             "manual_model",
             "job_failed",
             "no_progress",
-            "task_blocked"
+            "task_blocked",
+            "plan_selection",
+            "phase_approval",
+            "acceptance"
         ]
     );
 }
@@ -250,6 +257,8 @@ fn objective_payload() {
         status_reason: String::new(),
         readiness: Readiness::NotReady,
         overrides: None,
+        plan: None,
+        selection: None,
     };
     wire(
         &o,
@@ -261,16 +270,6 @@ fn objective_payload() {
         readiness: Readiness::ReadyWithExceptions,
         phase: Phase::Done,
         overrides: Some(ConfigOverrides {
-            roles: BTreeMap::from([(
-                Persona::Implementer,
-                RoleConfig {
-                    selection: Selection::Weighted,
-                    profiles: vec![WeightedProfile {
-                        profile: "codex".into(),
-                        weight: 2.5,
-                    }],
-                },
-            )]),
             limits: Some(Limits {
                 max_review_cycles: 1,
                 job_timeout: Duration::from_mins(1),
@@ -286,7 +285,6 @@ fn objective_payload() {
         "phase": "done", "status_reason": "no_independent_provider",
         "readiness": "ready_with_accepted_exceptions",
         "overrides": {
-            "roles": {"implementer": {"selection": "weighted", "profiles": [{"profile": "codex", "weight": 2.5}]}},
             "limits": {
                 "max_design_rounds": 0, "max_plan_rounds": 0, "max_review_cycles": 1,
                 "max_correction_rounds": 0, "max_attempts_per_job": 0, "max_concurrent_jobs": 0,
@@ -317,6 +315,8 @@ fn objective_payload() {
                 }),
                 ..Default::default()
             }),
+            plan: None,
+            selection: None,
         },
     );
 }
@@ -597,6 +597,7 @@ fn question_payload() {
         answer: Some(Answer {
             option_key: "a".into(),
             text: "go".into(),
+            ..Default::default()
         }),
     };
     wire(
@@ -689,7 +690,8 @@ fn personas_actor_identity() {
             "implementer",
             "reviewer",
             "integrator",
-            "tester"
+            "tester",
+            "selector"
         ]
     );
     assert_eq!(
@@ -748,6 +750,7 @@ fn job_kinds() {
         (JobKind::Review, "review", Persona::Reviewer),
         (JobKind::Integrate, "integrate", Persona::Integrator),
         (JobKind::Verify, "verify", Persona::Tester),
+        (JobKind::Select, "select", Persona::Selector),
     ];
     assert_eq!(JobKind::ALL.len(), want.len());
     for (k, s, p) in want {
@@ -772,6 +775,7 @@ fn assignment_row() {
         objective_id: "obj_1".into(),
         persona: Persona::Implementer,
         subject_id: "task_1".into(),
+        agent: String::new(),
         profile: "claude".into(),
         provider: "claude".into(),
         model: "opus".into(),
@@ -995,6 +999,7 @@ fn op_cases() -> Vec<(Op, Value, ChangeData)> {
                     verification_env: "ci".into(),
                     ..Default::default()
                 }),
+                ..Default::default()
             }),
         ),
         (
@@ -1214,6 +1219,7 @@ fn op_cases() -> Vec<(Op, Value, ChangeData)> {
             ChangeData::QuestionAnswer(Answer {
                 option_key: "a".into(),
                 text: String::new(),
+                ..Default::default()
             }),
         ),
         (
@@ -1244,6 +1250,24 @@ fn op_cases() -> Vec<(Op, Value, ChangeData)> {
             json!({"summary": "all criteria checked"}),
             ChangeData::VerifyComplete(VerifyComplete {
                 summary: "all criteria checked".into(),
+            }),
+        ),
+        (
+            Op::PlanSelect,
+            json!({"difficulty": "small", "rationale": "one file", "skip_phases": ["research"]}),
+            ChangeData::PlanSelect(PlanSelect {
+                difficulty: "small".into(),
+                rationale: "one file".into(),
+                skip_phases: vec!["research".into()],
+            }),
+        ),
+        (
+            Op::ObjectiveSetPlan,
+            json!({"plan": "quick", "reason": "simpler"}),
+            ChangeData::ObjectiveSetPlan(ObjectiveSetPlan {
+                plan: Some("quick".into()),
+                reason: "simpler".into(),
+                ..Default::default()
             }),
         ),
     ]
@@ -1279,6 +1303,8 @@ fn op_names() {
         "exception.revoke",
         "job.retry",
         "verify.complete",
+        "plan.select",
+        "objective.set_plan",
     ];
     assert_eq!(Op::STRS, want);
     for (op, s) in Op::ALL.iter().zip(want) {

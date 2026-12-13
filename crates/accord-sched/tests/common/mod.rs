@@ -451,6 +451,14 @@ pub fn default_changes(
             )]
         }
         JobKind::Verify => verify_changes(job, &[]),
+        JobKind::Select => vec![ch(
+            Op::PlanSelect,
+            &accord_core::ops::PlanSelect {
+                difficulty: "medium".into(),
+                rationale: "fake selector".into(),
+                skip_phases: Vec::new(),
+            },
+        )],
     })
 }
 
@@ -567,6 +575,7 @@ pub struct Fx {
     pub sched: Arc<Scheduler>,
     pub hooks: Arc<Hooks>,
     pub provs: HashMap<String, Arc<FakeProvider>>,
+    pub plans: std::sync::Mutex<Option<Arc<accord_engine::StaticPlanSource>>>,
 }
 
 impl Fx {
@@ -625,6 +634,7 @@ impl Fx {
             sched,
             hooks,
             provs,
+            plans: std::sync::Mutex::new(None),
         }
     }
 
@@ -666,6 +676,52 @@ impl Fx {
 
     /// Creates an objective (two required criteria).
     pub fn create(&self, overrides: Option<ConfigOverrides>) -> String {
+        self.create_with(overrides, None)
+    }
+
+    /// Adds a user plan to the engine's plan source (validated against the
+    /// fixture config); `edit` turns the built-in `full` YAML into it.
+    pub fn add_plan(&self, name: &str, edit: impl Fn(&str) -> String) {
+        let src = self.plan_source();
+        let yaml = edit(accord_plan::builtin::FULL).replace("name: full", &format!("name: {name}"));
+        let cfg = self.cfg.clone();
+        src.update(|snap| {
+            let ctx = accord_plan::ConfigContext {
+                config: &cfg,
+                config_dir: None,
+            };
+            let entry = accord_plan::PlanEntry::from_yaml(
+                name,
+                accord_plan::PlanOrigin::User {
+                    path: format!("{name}.yaml").into(),
+                    overrides_builtin: false,
+                },
+                yaml.clone(),
+                &ctx,
+            );
+            assert!(entry.is_valid(), "plan {name}: {:?}", entry.problems);
+            snap.library.insert(entry);
+        });
+    }
+
+    /// The fixture's static plan source (installed on first use).
+    pub fn plan_source(&self) -> Arc<accord_engine::StaticPlanSource> {
+        let mut g = self.plans.lock().unwrap();
+        if let Some(p) = g.as_ref() {
+            return p.clone();
+        }
+        let p = Arc::new(accord_engine::StaticPlanSource::builtin(&self.cfg));
+        self.eng.set_plan_source(p.clone());
+        *g = Some(p.clone());
+        p
+    }
+
+    /// Creates an objective that runs `plan` (two required criteria).
+    pub fn create_plan(&self, plan: &str) -> String {
+        self.create_with(None, Some(plan))
+    }
+
+    fn create_with(&self, overrides: Option<ConfigOverrides>, plan: Option<&str>) -> String {
         let p = ObjectiveCreate {
             title: "Add greeting".into(),
             description: "Make the tool greet.".into(),
@@ -684,6 +740,8 @@ impl Fx {
                 },
             ],
             overrides,
+            plan: plan.map(str::to_owned),
+            ..Default::default()
         };
         let r = self
             .eng

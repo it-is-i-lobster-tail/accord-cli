@@ -307,6 +307,11 @@ impl Service {
             data_dir: data_dir.clone(),
         })
         .map_err(setup("engine"))?;
+        // PLAN SOURCE: objectives choose their plan from the configuration
+        // repository under <data>/config (plans, selector, projects, skills).
+        let plan_repo = accord_config::ConfigRepo::open(&data_dir, engine.config(), clock.clone())
+            .map_err(|e| DaemonError::Setup(format!("open configuration repository: {e}")))?;
+        engine.set_plan_source(Arc::new(plan_repo));
 
         let backend = Arc::new(EngineBackend::new(engine.clone(), VERSION));
         // Cancelled with `shutdown`, or by us if start-up fails after the

@@ -27,6 +27,7 @@
 mod claim;
 mod context;
 mod executor;
+mod planned;
 mod prompts;
 mod recovery;
 pub mod tools;

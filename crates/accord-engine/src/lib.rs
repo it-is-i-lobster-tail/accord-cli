@@ -38,6 +38,7 @@
 pub mod events;
 pub mod permission;
 pub mod persona;
+pub mod plan;
 mod reads;
 pub mod report;
 pub mod runtime;
@@ -66,6 +67,7 @@ use time::OffsetDateTime;
 use tokio::sync::broadcast;
 
 pub use events::Committed;
+pub use plan::{PlanSnapshot, PlanSource, StaticPlanSource};
 pub use runtime::{AttemptOutcome, OutcomeKind};
 
 /// The StatusReason of an objective blocked because provider independence
@@ -117,6 +119,10 @@ pub(crate) struct Inner {
     pub(crate) started: OffsetDateTime,
     pub(crate) sched_info: Mutex<Option<SchedulerInfo>>,
     pub(crate) dispatch: broadcast::Sender<Committed>,
+    /// Where plans, the selector and projects come from.
+    pub(crate) plan_source: RwLock<Arc<dyn PlanSource>>,
+    /// The plan of objectives created before plans (built-in default).
+    pub(crate) legacy_plan: accord_plan::ResolvedPlan,
 }
 
 /// Capacity of the post-commit broadcast channel.
@@ -167,6 +173,13 @@ impl Inner {
         Ok(v)
     }
 
+    pub(crate) fn plan_source(&self) -> Arc<dyn PlanSource> {
+        self.plan_source
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
     pub(crate) fn inspector(&self) -> Option<Arc<dyn WorkspaceInspector>> {
         self.inspector
             .read()
@@ -180,9 +193,12 @@ impl Engine {
     pub fn new(o: EngineOptions) -> Result<Engine> {
         let (tx, _) = broadcast::channel(DISPATCH_CAPACITY);
         let started = o.clock.now();
+        let cfg = with_defaults(o.config);
+        let plan_source: Arc<dyn PlanSource> = Arc::new(StaticPlanSource::builtin(&cfg));
+        let legacy_plan = accord_board::builtin_default_plan()?;
         let inner = Inner {
             store: o.store,
-            cfg: with_defaults(o.config),
+            cfg,
             version: o.version,
             instance: o.instance,
             clock: o.clock,
@@ -192,6 +208,8 @@ impl Engine {
             started,
             sched_info: Mutex::new(None),
             dispatch: tx,
+            plan_source: RwLock::new(plan_source),
+            legacy_plan,
         };
         let payload = payload_obj(&[
             ("version", Value::String(inner.version.clone())),
@@ -241,6 +259,22 @@ impl Engine {
             .unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(f));
     }
 
+    /// Replaces where plans, the selector and projects come from (the
+    /// service installs its configuration repository). Objectives keep the
+    /// plan they were resolved with.
+    pub fn set_plan_source(&self, source: Arc<dyn PlanSource>) {
+        *self
+            .inner
+            .plan_source
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = source;
+    }
+
+    /// The current plan configuration.
+    pub fn plan_snapshot(&self) -> Result<PlanSnapshot> {
+        self.inner.plan_source().loaded()
+    }
+
     /// Replaces the workspace inspector (`None` trusts worker commits).
     pub fn set_inspector(&self, inspector: Option<Arc<dyn WorkspaceInspector>>) {
         *self
@@ -275,13 +309,25 @@ impl Engine {
             Identity::Attempt {
                 persona, job_id, ..
             } => {
-                let kind = self
+                let found = self
                     .inner
                     .store
-                    .read(|tx| -> Result<_> { Ok(tx.get_job(job_id)?.kind) })
+                    .read(|tx| -> Result<_> {
+                        let j = tx.get_job(job_id)?;
+                        // A job outside any objective runs without a plan.
+                        let plan = match tx.get_record(&j.objective_id) {
+                            Ok(r) => {
+                                let od = r.decode::<accord_core::record::Objective>()?;
+                                plan::objective_plan(&od, &self.inner.legacy_plan)?
+                            }
+                            Err(e) if e.is_not_found() => None,
+                            Err(e) => return Err(e.into()),
+                        };
+                        Ok((j.kind, plan))
+                    })
                     .ok();
-                match kind {
-                    Some(k) => permission::allowed_ops_for(*persona, Some(k)),
+                match found {
+                    Some((k, plan)) => permission::allowed_ops_in_plan(plan.as_ref(), *persona, k),
                     None => Vec::new(),
                 }
             }
@@ -417,7 +463,7 @@ impl Engine {
     pub fn board(&self, objective_id: &str) -> Result<accord_board::Board> {
         self.inner
             .store
-            .read(|tx| wtx::load_board(tx, &self.inner.cfg, objective_id, true))
+            .read(|tx| wtx::load_board(tx, &self.inner, objective_id, true))
     }
 
     /// The service config with the objective's overrides.

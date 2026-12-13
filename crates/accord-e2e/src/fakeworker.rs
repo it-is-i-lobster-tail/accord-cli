@@ -625,11 +625,31 @@ impl Worker {
             scenario::job::REVIEW => self.review().await,
             scenario::job::INTEGRATE => self.integrate().await,
             scenario::job::VERIFY => self.verify().await,
+            scenario::job::SELECT => self.select().await,
             other => Err(format!("unknown job {other:?}")),
         }
     }
 
     // ------------------------------------------------------------ jobs
+
+    async fn select(&mut self) -> Res<()> {
+        let d = if self.sc.select_difficulty.is_empty() {
+            "medium".to_owned()
+        } else {
+            self.sc.select_difficulty.clone()
+        };
+        self.trace.result = format!("difficulty={d}");
+        self.terminal(
+            "accord_select_plan",
+            json!({
+                "difficulty": d,
+                "rationale": "Judged by the fake selector from the scenario.",
+                "skip_phases": self.sc.select_skip,
+            }),
+        )
+        .await?;
+        Ok(())
+    }
 
     async fn research(&mut self) -> Res<()> {
         let files = self.git_ls_files();

@@ -271,7 +271,7 @@ pub(crate) fn specs() -> Vec<Spec> {
             "Start an objective",
             &[Op::ObjectiveCreate],
             WRITE,
-            "Start a new objective: Accord's agents research, design (architect + independent challenger), plan, implement with independent review, integrate and verify it against the acceptance criteria in the given local Git repository. Confirm the title, repository path and criteria with the user first. Criteria should be concrete and checkable; at least one is required. Returns the new objective_id.",
+            "Start a new objective: Accord's agents work on it in the given local Git repository following a plan (by default the full plan: research, design with an independent challenger, breakdown, implement with independent review, integrate, verify against the acceptance criteria). Confirm the title, repository path and criteria with the user first. Criteria should be concrete and checkable; at least one is required. plan, difficulty and skip_phases choose the plan explicitly: you may choose them from your own project context (for example your project's instructions saying which plan this project uses), or from accord_list_plans (each plan's description and use_when) and accord_get_project (the project's defaults and notes). Given any of them, no selector runs. Otherwise Accord chooses: the project's default plan in projects.yaml, else selector.yaml (a fixed default, a selector agent that judges the difficulty, or a question to the user), else the built-in default (plan full, difficulty medium). Returns the new objective_id.",
             || object(
                 mutation(
                     vec![
@@ -298,6 +298,21 @@ pub(crate) fn specs() -> Vec<Spec> {
                             "criteria",
                             array_min("Acceptance criteria.", criterion_schema(), 1)
                         ),
+                        (
+                            "plan",
+                            string("Plan name (accord_list_plans); omit to let Accord choose.")
+                        ),
+                        (
+                            "difficulty",
+                            enumeration(
+                                "trivial, small, medium or large (chooses agent levels and, with the selector's rules, the plan).",
+                                &["trivial", "small", "medium", "large"]
+                            )
+                        ),
+                        (
+                            "skip_phases",
+                            strings("Ids of optional phases of the plan to skip.")
+                        ),
                     ],
                     false,
                 ),
@@ -320,12 +335,54 @@ pub(crate) fn specs() -> Vec<Spec> {
                             "text",
                             string("Free-text answer or extra guidance for the agents.")
                         ),
+                        (
+                            "plan",
+                            string("plan_selection questions only: the plan to run instead.")
+                        ),
+                        (
+                            "difficulty",
+                            enumeration(
+                                "plan_selection questions only: the difficulty.",
+                                &["trivial", "small", "medium", "large"]
+                            )
+                        ),
+                        (
+                            "skip_phases",
+                            strings("plan_selection questions only: optional phases to skip.")
+                        ),
                     ],
                     true,
                 ),
                 &["question_id"],
             ),
             answer
+        ),
+        spec!(
+            "accord_set_plan",
+            "Change an objective's plan",
+            &[Op::ObjectiveSetPlan],
+            DESTRUCTIVE,
+            "Re-plan a running objective: give a plan, a difficulty and/or optional phases to skip (omitted fields keep the current plan's). Results of phases still in the plan are kept; queued and running work of removed phases is cancelled. Recorded as a decision. Confirm with the user first.",
+            || object(
+                mutation(
+                    vec![
+                        ("objective_id", string("Objective ID.")),
+                        ("plan", string("Plan name (accord_list_plans).")),
+                        (
+                            "difficulty",
+                            enumeration(
+                                "trivial, small, medium or large.",
+                                &["trivial", "small", "medium", "large"]
+                            )
+                        ),
+                        ("skip_phases", strings("Ids of optional phases to skip.")),
+                        ("reason", string("Why (kept on the decision record).")),
+                    ],
+                    false,
+                ),
+                &["objective_id"],
+            ),
+            set_plan
         ),
         spec!(
             "accord_add_criterion",
@@ -1055,6 +1112,21 @@ fn start_objective(ctx: &Ctx<'_>, a: &Args) -> Result<Value, ToolError> {
         base_branch: a.trimmed("base_branch"),
         criteria,
         overrides: None,
+        plan: a
+            .opt("plan")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
+        difficulty: a
+            .opt("difficulty")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
+        skip_phases: a
+            .0
+            .get("skip_phases")
+            .is_some_and(|v| !v.is_null())
+            .then(|| a.list("skip_phases")),
     };
     let req = ReportRequest {
         changes: vec![change(Op::ObjectiveCreate, "", None, value(&p)?)],
@@ -1084,8 +1156,20 @@ fn answer(ctx: &Ctx<'_>, a: &Args) -> Result<Value, ToolError> {
     let ans = Answer {
         option_key: a.trimmed("option_key"),
         text: a.s("text"),
+        plan: a.trimmed("plan"),
+        difficulty: a.trimmed("difficulty"),
+        skip_phases: a
+            .0
+            .get("skip_phases")
+            .is_some_and(|v| !v.is_null())
+            .then(|| a.list("skip_phases")),
     };
-    if ans.option_key.is_empty() && ans.text.trim().is_empty() {
+    if ans.option_key.is_empty()
+        && ans.text.trim().is_empty()
+        && ans.plan.is_empty()
+        && ans.difficulty.is_empty()
+        && ans.skip_phases.is_none()
+    {
         return Err(bad_args("give option_key, text, or both"));
     }
     let rec = current(ctx, &a.s("question_id"))?;
@@ -1303,6 +1387,35 @@ fn control(ctx: &Ctx<'_>, a: &Args) -> Result<Value, ToolError> {
     let req = ReportRequest {
         objective_id: obj,
         changes: vec![ch],
+        ..Default::default()
+    };
+    user_report(ctx, a, req)
+}
+
+fn set_plan(ctx: &Ctx<'_>, a: &Args) -> Result<Value, ToolError> {
+    let obj = a.trimmed("objective_id");
+    let opt = |k: &str| {
+        a.opt(k)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    };
+    let p = accord_core::ops::ObjectiveSetPlan {
+        plan: opt("plan"),
+        difficulty: opt("difficulty"),
+        skip_phases: a
+            .0
+            .get("skip_phases")
+            .is_some_and(|v| !v.is_null())
+            .then(|| a.list("skip_phases")),
+        reason: a.trimmed("reason"),
+    };
+    if p.plan.is_none() && p.difficulty.is_none() && p.skip_phases.is_none() {
+        return Err(bad_args("give plan, difficulty or skip_phases"));
+    }
+    let req = ReportRequest {
+        objective_id: obj.clone(),
+        changes: vec![change(Op::ObjectiveSetPlan, &obj, None, value(&p)?)],
         ..Default::default()
     };
     user_report(ctx, a, req)

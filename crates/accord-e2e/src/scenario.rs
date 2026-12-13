@@ -22,6 +22,7 @@ pub mod job {
     pub const REVIEW: &str = "review";
     pub const INTEGRATE: &str = "integrate";
     pub const VERIFY: &str = "verify";
+    pub const SELECT: &str = "select";
 }
 
 /// Misbehaviours a [`Crash`] entry can ask for.
@@ -197,6 +198,12 @@ pub struct Scenario {
     pub gates: Vec<Gate>,
     #[serde(default)]
     pub crashes: Vec<Crash>,
+    /// The selector's difficulty (default medium).
+    #[serde(default)]
+    pub select_difficulty: String,
+    /// Optional phases the selector asks to skip.
+    #[serde(default)]
+    pub select_skip: Vec<String>,
 }
 
 impl Scenario {

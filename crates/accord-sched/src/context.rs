@@ -35,6 +35,9 @@ pub(crate) struct JobContext<'a> {
     pub(crate) feedback: String,
     pub(crate) lookup: Lookup<'a>,
     pub(crate) ws: Workspace,
+    /// What the objective's plan adds (agent, instructions, skills,
+    /// handoff, tools).
+    pub(crate) extras: crate::planned::PlanExtras,
 }
 
 impl JobContext<'_> {
@@ -163,7 +166,7 @@ pub(crate) fn resolve_subjects(b: &Board, job: &Job, asg: &Assignment) -> Result
             s.baseline = Some(bl.clone());
         }
         JobKind::Plan => {
-            if s.baseline.is_none() {
+            if s.baseline.is_none() && b.binds_baseline() {
                 return Err(Error::gate("no approved baseline to plan from"));
             }
         }
@@ -234,6 +237,16 @@ pub(crate) fn resolve_subjects(b: &Board, job: &Job, asg: &Assignment) -> Result
                 )));
             }
             s.candidate = Some(c.clone());
+        }
+        JobKind::Select => {
+            let waiting = b.objective_data().selection.as_ref().is_some_and(|s| {
+                s.stage == accord_core::record::SelectionStage::SelectorJob && s.round == job.round
+            });
+            if !waiting {
+                return Err(Error::gate(
+                    "the objective is no longer waiting for the selector",
+                ));
+            }
         }
         JobKind::Research | JobKind::Design | JobKind::Integrate => {}
     }

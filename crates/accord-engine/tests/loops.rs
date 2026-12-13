@@ -104,7 +104,13 @@ fn design_rounds_escalation() {
         assert_eq!(st, ObjectiveState::WaitingInput);
         assert!(od.status_reason.contains(&qs[0].rec.id));
         assert!(h.queued().is_empty());
-        assert_eq!(qs[0].data.options.len(), 2);
+        // PLANS.md: continue (N more rounds), accept the latest, stop.
+        assert_eq!(qs[0].data.options.len(), 3);
+        let keys: Vec<&str> = qs[0].data.options.iter().map(|o| o.key.as_str()).collect();
+        assert!(
+            keys.contains(&OPT_CONTINUE) && keys.contains(&OPT_STOP),
+            "{keys:?}"
+        );
         assert!(!qs[0].data.recommendation.is_empty());
         let qid = qs[0].rec.id.clone();
         h.answer(&qid, answer_opt(answer));

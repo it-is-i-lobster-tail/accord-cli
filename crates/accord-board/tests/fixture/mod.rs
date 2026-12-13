@@ -56,6 +56,8 @@ impl Fx {
                 status_reason: String::new(),
                 readiness: Readiness::NotReady,
                 overrides: None,
+                plan: None,
+                selection: None,
             }),
             created_at: clock,
             updated_at: clock,
@@ -174,6 +176,7 @@ impl Fx {
             attempts: self.attempts.clone(),
             cursor: 42,
             limits: Config::default().limits,
+            plan: Some(accord_board::builtin_default_plan().unwrap_or_else(|e| panic!("{e}"))),
         }
     }
 
@@ -519,6 +522,7 @@ pub fn assignment(
         objective_id: OBJ_ID.into(),
         persona,
         subject_id: subject.into(),
+        agent: String::new(),
         profile: provider.into(),
         provider: provider.into(),
         model: model_name.into(),

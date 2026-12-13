@@ -10,6 +10,8 @@ publish.workspace = true
 accord-core = { path = "../accord-core" }
 accord-store = { path = "../accord-store" }
 accord-board = { path = "../accord-board" }
+accord-plan = { path = "../accord-plan" }
+accord-config = { path = "../accord-config" }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

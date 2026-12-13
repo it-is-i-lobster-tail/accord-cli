@@ -233,7 +233,7 @@ impl<'a, 't> Wtx<'a, 't> {
 
     /// The current objective's board, from inside the transaction.
     pub(crate) fn board(&self) -> Result<Board> {
-        load_board(self.rtx(), &self.eng.cfg, &self.obj_id, false)
+        load_board(self.rtx(), self.eng, &self.obj_id, false)
     }
 
     /// The objective record and its data.
@@ -283,7 +283,7 @@ impl<'a, 't> Wtx<'a, 't> {
 /// Builds the board of `objective_id` from `tx`.
 pub(crate) fn load_board(
     tx: &ReadTx<'_>,
-    cfg: &Config,
+    eng: &Inner,
     objective_id: &str,
     with_attempts: bool,
 ) -> Result<Board> {
@@ -304,7 +304,8 @@ pub(crate) fn load_board(
     }
     let cursor = tx.max_seq()?;
     let od = obj.decode::<Objective>()?;
-    let limits = cfg.resolve(od.overrides.as_ref()).limits;
+    let limits = eng.cfg.resolve(od.overrides.as_ref()).limits;
+    let plan = crate::plan::objective_plan(&od, &eng.legacy_plan)?;
     Board::load(State {
         objective: obj,
         records,
@@ -313,5 +314,6 @@ pub(crate) fn load_board(
         attempts,
         cursor,
         limits,
+        plan,
     })
 }

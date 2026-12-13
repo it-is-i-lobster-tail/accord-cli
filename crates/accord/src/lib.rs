@@ -301,6 +301,7 @@ pub enum Cmd {
 #[derive(Debug, Subcommand)]
 pub enum ObjectiveCmd {
     /// Start an objective.
+    #[command(visible_alias = "start")]
     Create {
         /// Title.
         #[arg(long)]
@@ -318,6 +319,40 @@ pub enum ObjectiveCmd {
         /// non-required, "unit:"/"manual:"/"system:" for the check level.
         #[arg(long = "criterion", required = true)]
         criteria: Vec<String>,
+        /// Plan to run (`accord plan list`); default: Accord chooses
+        /// (project default, selector, else `full`).
+        #[arg(long)]
+        plan: Option<String>,
+        /// Difficulty: trivial, small, medium or large.
+        #[arg(long)]
+        difficulty: Option<String>,
+        /// Optional phase of the plan to skip (repeatable).
+        #[arg(long = "skip")]
+        skip: Vec<String>,
+        /// Idempotency key.
+        #[arg(long)]
+        request_id: Option<String>,
+    },
+    /// Change a running objective's plan (omitted options keep the current
+    /// plan's); results of phases still in the plan are kept.
+    Plan {
+        /// Objective ID.
+        id: String,
+        /// Plan to run.
+        #[arg(long)]
+        plan: Option<String>,
+        /// Difficulty: trivial, small, medium or large.
+        #[arg(long)]
+        difficulty: Option<String>,
+        /// Optional phase to skip (repeatable).
+        #[arg(long = "skip")]
+        skip: Vec<String>,
+        /// Skip no phase (clears the current skips).
+        #[arg(long, conflicts_with = "skip")]
+        no_skip: bool,
+        /// Why (kept on the decision record).
+        #[arg(long)]
+        reason: Option<String>,
         /// Idempotency key.
         #[arg(long)]
         request_id: Option<String>,
@@ -1005,6 +1040,9 @@ impl App {
                 repo,
                 base_branch,
                 criteria,
+                plan,
+                difficulty,
+                skip,
                 request_id,
             } => {
                 let repo = std::path::absolute(&repo)?;
@@ -1016,8 +1054,32 @@ impl App {
                     "criteria": crits,
                 });
                 opt(&mut a, "base_branch", base_branch);
+                opt(&mut a, "plan", plan);
+                opt(&mut a, "difficulty", difficulty);
+                if !skip.is_empty() {
+                    a["skip_phases"] = json!(skip);
+                }
                 opt(&mut a, "request_id", request_id);
                 self.print_call("accord_start_objective", a).await
+            }
+            ObjectiveCmd::Plan {
+                id,
+                plan,
+                difficulty,
+                skip,
+                no_skip,
+                reason,
+                request_id,
+            } => {
+                let mut a = json!({"objective_id": id});
+                opt(&mut a, "plan", plan);
+                opt(&mut a, "difficulty", difficulty);
+                if !skip.is_empty() || no_skip {
+                    a["skip_phases"] = json!(skip);
+                }
+                opt(&mut a, "reason", reason);
+                opt(&mut a, "request_id", request_id);
+                self.print_call("accord_set_plan", a).await
             }
             ObjectiveCmd::List => {
                 let v = self.call("accord_list_objectives", json!({})).await?;

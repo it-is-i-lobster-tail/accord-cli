@@ -239,8 +239,15 @@ impl Board {
             return false;
         }
         let list = self.current_approvals(&bl.rec.id);
-        has_persona(&list, &[Persona::Architect, Persona::User])
-            && has_persona(&list, &[Persona::Challenger, Persona::User])
+        // The coordinator approves in a role the plan leaves without an
+        // agent ("no check in plan") or when it accepts a result.
+        has_persona(
+            &list,
+            &[Persona::Architect, Persona::User, Persona::Coordinator],
+        ) && has_persona(
+            &list,
+            &[Persona::Challenger, Persona::User, Persona::Coordinator],
+        )
     }
 
     // ------------------------------------------------------------ plan
@@ -264,18 +271,21 @@ impl Board {
         if p.state == PlanState::Superseded {
             return Err("plan is superseded".to_owned());
         }
-        let pin = &p.data.baseline;
-        let Some(bl) = self.baseline_by_id(&pin.id) else {
-            return Err(format!("baseline {} does not exist", pin.id));
-        };
-        if pin.rev < 1 || pin.rev > bl.rec.rev {
-            return Err(format!(
-                "plan pins baseline rev {}, baseline is at rev {}",
-                pin.rev, bl.rec.rev
-            ));
+        // Without a design phase tasks are not bound to a baseline.
+        if self.binds_baseline() {
+            let pin = &p.data.baseline;
+            let Some(bl) = self.baseline_by_id(&pin.id) else {
+                return Err(format!("baseline {} does not exist", pin.id));
+            };
+            if pin.rev < 1 || pin.rev > bl.rec.rev {
+                return Err(format!(
+                    "plan pins baseline rev {}, baseline is at rev {}",
+                    pin.rev, bl.rec.rev
+                ));
+            }
+            self.baseline_currency(bl)
+                .map_err(|why| format!("its baseline is not current: {why}"))?;
         }
-        self.baseline_currency(bl)
-            .map_err(|why| format!("its baseline is not current: {why}"))?;
         let mut pinned: HashSet<&str> = HashSet::new();
         for r in &p.data.tasks {
             if !pinned.insert(r.id.as_str()) {
@@ -309,18 +319,29 @@ impl Board {
     /// and has a current approve-verdict approval from the architect or the
     /// user.
     pub fn approved_plan(&self) -> Option<&Plan> {
-        let ab = self.approved_baseline()?;
+        let ab = if self.binds_baseline() {
+            Some(self.approved_baseline()?.rec.id.as_str())
+        } else {
+            None
+        };
         by_round_desc(&self.plans, |x| x.data.round, |x| &x.rec)
             .into_iter()
             .find(|p| {
                 p.state == PlanState::Approved
-                    && p.data.baseline.id == ab.rec.id
+                    && ab.is_none_or(|id| p.data.baseline.id == id)
                     && self.plan_current(p)
                     && has_persona(
                         &self.current_approvals(&p.rec.id),
-                        &[Persona::Architect, Persona::User],
+                        &[Persona::Architect, Persona::User, Persona::Coordinator],
                     )
             })
+    }
+
+    /// Whether plans pin a design baseline: the plan has a design phase
+    /// (always while selecting, so nothing is judged without one).
+    pub fn binds_baseline(&self) -> bool {
+        self.plan()
+            .is_none_or(|p| p.has(accord_plan::PhaseKind::Design))
     }
 
     // ------------------------------------------------------------ task
@@ -333,8 +354,10 @@ impl Board {
             return false;
         }
         self.current_approvals(&t.rec.id).iter().any(|a| {
-            matches!(a.data.persona, Persona::Reviewer | Persona::User)
-                && a.data.candidate_commit == t.data.candidate_commit
+            matches!(
+                a.data.persona,
+                Persona::Reviewer | Persona::User | Persona::Coordinator
+            ) && a.data.candidate_commit == t.data.candidate_commit
         })
     }
 

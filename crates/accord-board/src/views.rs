@@ -181,6 +181,9 @@ pub struct JobItem {
     pub attempts: String,
     /// The assignment's persona (else the kind's).
     pub persona: Persona,
+    /// The plan's agent name the assignment runs as.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub agent: String,
     /// Assignment.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub assignment_id: String,
@@ -318,6 +321,7 @@ impl Board {
             round: j.round,
             attempts: format!("{}/{}", j.attempts_used(), j.max_attempts),
             persona: asg.map_or(j.kind.persona(), |a| a.persona),
+            agent: asg.map(|a| a.agent.clone()).unwrap_or_default(),
             assignment_id: j.assignment_id.clone(),
             provider: asg.map(|a| a.provider.clone()).unwrap_or_default(),
             model: asg.map(|a| a.model.clone()).unwrap_or_default(),
@@ -384,8 +388,60 @@ pub struct OverviewView {
     pub gaps: Vec<Gap>,
     /// One sentence on what happens next.
     pub next: String,
+    /// The resolved plan (`None` while it is being selected).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plan: Option<Box<PlanSummary>>,
+    /// Plan selections and overrides, oldest first.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub plan_decisions: Vec<PlanDecisionItem>,
     /// Snapshot cursor.
     pub cursor: i64,
+}
+
+/// The objective's resolved plan, as the overview shows it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PlanSummary {
+    /// Plan name.
+    pub name: String,
+    /// Content hash.
+    pub hash: String,
+    /// Difficulty.
+    pub difficulty: String,
+    /// Who chose it.
+    pub source: String,
+    /// The project whose defaults applied.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub project: String,
+    /// Acceptance.
+    pub acceptance: String,
+    /// Phase ids that run, in order.
+    pub phases: Vec<String>,
+    /// Phase ids skipped.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub skipped: Vec<String>,
+    /// Configuration commit it was resolved from.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub config_commit: String,
+}
+
+/// A plan selection or override.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PlanDecisionItem {
+    /// Decision record ID.
+    pub id: String,
+    /// Plan.
+    pub plan: String,
+    /// Difficulty.
+    pub difficulty: String,
+    /// Who chose.
+    pub source: String,
+    /// Why.
+    pub rationale: String,
+    /// Phase ids skipped.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub skipped: Vec<String>,
+    /// When, RFC 3339.
+    pub at: String,
 }
 
 impl Board {
@@ -433,8 +489,42 @@ impl Board {
             budget: self.budget(),
             gaps,
             next: self.next(phase, ready),
+            plan: self.plan_summary().map(Box::new),
+            plan_decisions: self
+                .decisions
+                .iter()
+                .map(|d| PlanDecisionItem {
+                    id: d.rec.id.clone(),
+                    plan: d.data.plan.clone(),
+                    difficulty: d.data.difficulty.clone(),
+                    source: d.data.source.clone(),
+                    rationale: d.data.rationale.clone(),
+                    skipped: d.data.skipped.clone(),
+                    at: whole_seconds(format_rfc3339(d.rec.created_at)),
+                })
+                .collect(),
             cursor: self.cursor,
         }
+    }
+
+    fn plan_summary(&self) -> Option<PlanSummary> {
+        let p = self.plan()?;
+        Some(PlanSummary {
+            name: p.plan.clone(),
+            hash: p.hash.clone(),
+            difficulty: p.difficulty.as_str().to_owned(),
+            source: p.source.as_str().to_owned(),
+            project: p.project.clone().unwrap_or_default(),
+            acceptance: p.acceptance.as_str().to_owned(),
+            phases: p.phases.iter().map(|x| x.id.clone()).collect(),
+            skipped: p.skipped.clone(),
+            config_commit: self
+                .obj
+                .plan
+                .as_ref()
+                .map(|x| x.config_commit.clone())
+                .unwrap_or_default(),
+        })
     }
 
     /// The best available accounting: the larger of the assignment totals and
@@ -491,30 +581,41 @@ impl Board {
                 titles.join(", ")
             );
         }
-        let lim = &self.limits;
+        let design_rounds = self.round_limit(accord_plan::PhaseKind::Design);
+        let plan_rounds = self.round_limit(accord_plan::PhaseKind::Breakdown);
         match phase {
+            Phase::Selecting => match &self.obj.selection {
+                Some(sel) if sel.stage == accord_core::record::SelectionStage::User => {
+                    "The plan waits for your choice.".to_owned()
+                }
+                _ => "The selector is judging the objective's difficulty to choose its plan."
+                    .to_owned(),
+            },
+            Phase::Acceptance => {
+                "Every phase is done; the result waits for you to accept it.".to_owned()
+            }
             Phase::Research => "A researcher is preparing the research brief.".to_owned(),
             Phase::Design => match self.latest_baseline() {
                 None => format!(
                     "The architect is drafting the design (round 1/{}).",
-                    lim.max_design_rounds
+                    design_rounds
                 ),
                 Some(lb) if lb.state == BaselineState::Proposed => format!(
                     "The challenger is reviewing baseline {} rev {} (round {}/{}).",
-                    lb.rec.id, lb.rec.rev, lb.data.round, lim.max_design_rounds
+                    lb.rec.id, lb.rec.rev, lb.data.round, design_rounds
                 ),
                 Some(lb) => format!(
                     "The architect is revising the design after baseline {} was {} (next round {}/{}).",
                     lb.rec.id,
                     lb.state,
                     lb.data.round + 1,
-                    lim.max_design_rounds
+                    design_rounds
                 ),
             },
             Phase::Planning => match self.latest_plan() {
                 None => format!(
                     "The planner is breaking the design into tasks (round 1/{}).",
-                    lim.max_plan_rounds
+                    plan_rounds
                 ),
                 Some(lp) if lp.state == PlanState::Proposed => format!(
                     "The architect is checking plan {} rev {}.",
@@ -543,8 +644,12 @@ impl Board {
                 )
             }
             Phase::Integration => {
-                "All tasks are approved; the integrator is building a runnable candidate."
-                    .to_owned()
+                if self.has_phase(accord_plan::PhaseKind::Integrate) {
+                    "All tasks are approved; the integrator is building a runnable candidate."
+                        .to_owned()
+                } else {
+                    "All tasks are approved; the service merges them into a candidate.".to_owned()
+                }
             }
             Phase::Verification => {
                 let mut failed: Vec<String> = Vec::new();
@@ -759,7 +864,11 @@ impl Board {
                 BaselineItem {
                     id: bl.rec.id.clone(),
                     rev: bl.rec.rev,
-                    round: format!("{}/{}", bl.data.round, self.limits.max_design_rounds),
+                    round: format!(
+                        "{}/{}",
+                        bl.data.round,
+                        self.round_limit(accord_plan::PhaseKind::Design)
+                    ),
                     state: bl.state,
                     current: cur.is_ok(),
                     not_current_reason: cur.err().unwrap_or_default(),
@@ -977,6 +1086,9 @@ pub struct PlanItem {
 pub struct WorkerItem {
     /// Assignment ID.
     pub assignment_id: String,
+    /// The plan's agent name.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub agent: String,
     /// Provider.
     pub provider: String,
     /// Model.
@@ -1117,6 +1229,7 @@ impl Board {
         }
         best.map(|a| WorkerItem {
             assignment_id: a.id.clone(),
+            agent: a.agent.clone(),
             provider: a.provider.clone(),
             model: a.model.clone(),
         })
@@ -1170,7 +1283,11 @@ impl Board {
         let plan = self.latest_plan().map(|lp| PlanItem {
             id: lp.rec.id.clone(),
             rev: lp.rec.rev,
-            round: format!("{}/{}", lp.data.round, self.limits.max_plan_rounds),
+            round: format!(
+                "{}/{}",
+                lp.data.round,
+                self.round_limit(accord_plan::PhaseKind::Breakdown)
+            ),
             state: lp.state,
             baseline: lp.data.baseline.clone(),
             tasks: lp.data.tasks.clone(),
@@ -1202,7 +1319,8 @@ impl Board {
                     candidate_commit: t.data.candidate_commit.clone(),
                     review_cycles: format!(
                         "{}/{}",
-                        t.data.review_cycles, self.limits.max_review_cycles
+                        t.data.review_cycles,
+                        self.round_limit(accord_plan::PhaseKind::Implement)
                     ),
                     corrects_finding: t.data.corrects_finding.clone(),
                     summary: truncate(&t.data.summary, 240),

@@ -78,10 +78,10 @@ fn full_resolves_like_today() {
         ResolvedProfile::OneOf(vec!["claude".into(), "codex".into()])
     );
     assert!(c.independent_provider);
-    assert_eq!(c.max_rounds, Some(4));
+    assert_eq!(c.max_rounds, None);
     assert_eq!(c.on_no_accord, OnNoAccord::AskHuman);
     let verify = r.phase(PhaseKind::Verify).unwrap();
-    assert_eq!(verify.max_correction_rounds, Some(3));
+    assert_eq!(verify.max_correction_rounds, None);
     assert_eq!(verify.on_no_accord, Some(OnNoAccord::AskHuman));
     assert_eq!(r.phase(PhaseKind::Implement).unwrap().on_no_accord, None);
     assert_eq!(verify.questions, Questions::Allowed);
@@ -354,7 +354,8 @@ fn hash_is_stable_and_canonical() {
     assert_eq!(a, c);
     assert_eq!(a.content_hash(), c.content_hash());
     // A real change does.
-    let d = PlanSpec::from_yaml(&full.replace("max_rounds: 4", "max_rounds: 5")).unwrap();
+    let d = PlanSpec::from_yaml(&full.replace("on_no_accord: ask_human", "on_no_accord: fail"))
+        .unwrap();
     assert_ne!(a.content_hash(), d.content_hash());
     // Every built-in hashes differently.
     let hashes: std::collections::BTreeSet<_> = builtin::BUILTIN_PLANS

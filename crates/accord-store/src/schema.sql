@@ -91,7 +91,8 @@ CREATE TABLE IF NOT EXISTS assignments (
   state        TEXT NOT NULL,
   attempts     INTEGER NOT NULL DEFAULT 0,
   cost_usd     REAL NOT NULL DEFAULT 0,
-  created_at   TEXT NOT NULL
+  created_at   TEXT NOT NULL,
+  agent        TEXT NOT NULL DEFAULT ''  -- the plan's agent name
 ) STRICT;
 CREATE INDEX IF NOT EXISTS assignments_obj ON assignments(objective_id, persona, subject_id);
 

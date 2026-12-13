@@ -1,7 +1,9 @@
 # Built-in plan "full": today's complete pipeline.
 #
 # Copy to <data>/config/plans/full.yaml to change it; a user file with the
-# same name replaces the built-in. Profiles name entries of `profiles` in
+# same name replaces the built-in. Its round limits are not set here, so
+# the limits in config.json apply (defaults: design 4, breakdown 3,
+# implement 4, verify corrections 3), as they did before plans. Profiles name entries of `profiles` in
 # config.json (the defaults are `claude` and `codex`).
 version: 1
 name: full
@@ -51,14 +53,12 @@ phases:
     check:
       agent: challenger
       independent_provider: true
-      max_rounds: 4
       on_no_accord: ask_human
   - id: breakdown
     kind: breakdown
     agent: planner
     check:
       agent: architect
-      max_rounds: 3
       on_no_accord: ask_human
   - id: implement
     kind: implement
@@ -66,7 +66,6 @@ phases:
     check:
       agent: reviewer
       independent_provider: true
-      max_rounds: 4
       on_no_accord: ask_human
   - id: integrate
     kind: integrate
@@ -74,5 +73,4 @@ phases:
   - id: verify
     kind: verify
     agent: tester
-    max_correction_rounds: 3
     on_no_accord: ask_human

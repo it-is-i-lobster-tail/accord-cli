@@ -140,6 +140,10 @@ pub fn allowed_ops_for(persona: Persona, kind: Option<JobKind>) -> Vec<Op> {
                 return Vec::new();
             };
             let mut out = terminal_ops(kind).to_vec();
+            if kind == JobKind::Select {
+                // The selector only judges the difficulty.
+                return out;
+            }
             if kind == JobKind::Verify {
                 out.push(Op::EvidenceRecord);
             }
@@ -148,6 +152,26 @@ pub fn allowed_ops_for(persona: Persona, kind: Option<JobKind>) -> Vec<Op> {
             out
         }
     }
+}
+
+/// [`allowed_ops_for`] narrowed by the objective's plan: a phase with
+/// `questions: forbidden` takes `question.ask` away from its agents.
+pub fn allowed_ops_in_plan(
+    plan: Option<&accord_plan::ResolvedPlan>,
+    persona: Persona,
+    kind: JobKind,
+) -> Vec<Op> {
+    let mut out = allowed_ops_for(persona, Some(kind));
+    if questions_forbidden(plan, kind) {
+        out.retain(|op| *op != Op::QuestionAsk);
+    }
+    out
+}
+
+/// Whether the plan forbids questions to agents of `kind`'s phase.
+pub fn questions_forbidden(plan: Option<&accord_plan::ResolvedPlan>, kind: JobKind) -> bool {
+    plan.and_then(|p| crate::plan::job_phase(p, kind))
+        .is_some_and(|ph| ph.questions == accord_plan::Questions::Forbidden)
 }
 
 /// Ops an attempt of `kind` may submit as part of a report although they are
@@ -233,10 +257,11 @@ pub(crate) fn active_assignment<'b>(
 /// Who judges what (`approval.submit`), by target kind:
 ///
 /// * baseline — the challenger (on a provider other than the architect's
-///   unless `allow_same_provider`) or the user;
+///   when the design check requires an independent provider, unless
+///   `allow_same_provider`) or the user;
 /// * plan — the architect or the user;
 /// * task — the task's own reviewer assignment (on a provider other than the
-///   implementer's) or the user;
+///   implementer's when the implement check requires one) or the user;
 /// * candidate — the user only.
 pub(crate) fn check_approval(
     b: &Board,
@@ -246,6 +271,12 @@ pub(crate) fn check_approval(
     target_kind: Kind,
     target_id: &str,
 ) -> Result<()> {
+    let independent = |k: accord_plan::PhaseKind| {
+        !cfg.allow_same_provider
+            && b.plan_phase(k)
+                .and_then(|p| p.check.as_ref())
+                .is_none_or(|c| c.independent_provider)
+    };
     match target_kind {
         Kind::Baseline => {
             if persona != Persona::Challenger && persona != Persona::User {
@@ -254,7 +285,7 @@ pub(crate) fn check_approval(
                 ));
             }
             if persona == Persona::Challenger
-                && !cfg.allow_same_provider
+                && independent(accord_plan::PhaseKind::Design)
                 && let Some(asg) = asg
             {
                 for a in b.approvals_for(target_id) {
@@ -284,7 +315,7 @@ pub(crate) fn check_approval(
                         "only task {target_id}'s reviewer may judge it"
                     )));
                 }
-                if !cfg.allow_same_provider
+                if independent(accord_plan::PhaseKind::Implement)
                     && let (Some(asg), Some(imp)) =
                         (asg, active_assignment(b, Persona::Implementer, target_id))
                     && imp.provider == asg.provider

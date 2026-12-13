@@ -17,7 +17,8 @@
 //!     budget is spent;
 //!   * `Failed` → job failed.
 //!
-//!   A failed job raises a `job_failed` question (retry / stop). On a
+//!   A failed job raises a `job_failed` question (retry / stop), or fails
+//!   the objective when its plan phase says `on_attempts_exhausted: fail`. On a
 //!   cancelled or failed objective a re-queue becomes a cancellation. It is
 //!   idempotent: an attempt that is no longer running/uncertain is left
 //!   alone.
@@ -208,8 +209,19 @@ pub(crate) fn finish_attempt(inner: &Inner, out: AttemptOutcome) -> Result<()> {
                     let (jid, kind) = (j.id.clone(), j.kind);
                     let started = j.attempts - j.attempt_base;
                     w.set_job_state(j, JobState::Failed, &out.error)?;
-                    if !dead {
-                        let b = w.board()?;
+                    let b = w.board()?;
+                    let fail = b
+                        .plan()
+                        .and_then(|p| crate::plan::job_phase(p, kind))
+                        .is_some_and(|ph| {
+                            ph.on_attempts_exhausted == accord_plan::OnAttemptsExhausted::Fail
+                        });
+                    if !dead && fail {
+                        w.fail_objective(&format!(
+                            "job {jid} ({kind}) failed: {why} after {started} attempt(s) (on_attempts_exhausted: fail): {}",
+                            out.error
+                        ))?;
+                    } else if !dead {
                         w.escalate(
                             &b,
                             Question {

@@ -7,10 +7,11 @@ use std::collections::HashMap;
 use accord_core::config::Limits;
 use accord_core::record::{
     self as model, ApprovalState, BaselineState, BriefState, CandidateState, CriterionState,
-    EvidenceState, ExceptionState, FindingState, Kind, ObjectiveState, PlanState, QuestionState,
-    RecordData, SectionState, TaskState,
+    DecisionState, EvidenceState, ExceptionState, FindingState, Kind, ObjectiveState, PlanState,
+    QuestionState, RecordData, SectionState, TaskState,
 };
 use accord_core::{Assignment, Attempt, Error, Job, Record, Result};
+use accord_plan::ResolvedPlan;
 use serde::Serialize;
 
 /// The snapshot a [`Board`] is computed from.
@@ -31,6 +32,9 @@ pub struct State {
     pub cursor: i64,
     /// Resolved limits (for showing rounds x/y).
     pub limits: Limits,
+    /// The objective's resolved plan; `None` while the plan is being
+    /// selected.
+    pub plan: Option<ResolvedPlan>,
 }
 
 macro_rules! wrappers {
@@ -79,6 +83,8 @@ wrappers! {
     Candidate(model::Candidate, CandidateState);
     /// An exception record.
     Exception(model::Exception, ExceptionState);
+    /// A plan selection or override.
+    Decision(model::Decision, DecisionState);
 }
 
 /// The decoded, indexed snapshot of one objective. Construct it with
@@ -101,6 +107,7 @@ pub struct Board {
     pub(crate) questions: Vec<Question>,
     pub(crate) candidates: Vec<Candidate>,
     pub(crate) exceptions: Vec<Exception>,
+    pub(crate) decisions: Vec<Decision>,
 
     /// Record ID → (kind, index within that kind's list). Excludes the
     /// objective.
@@ -114,6 +121,7 @@ pub struct Board {
     pub(crate) attempts_by: HashMap<String, Vec<usize>>,
     pub(crate) cursor: i64,
     pub(crate) limits: Limits,
+    pub(crate) plan: Option<ResolvedPlan>,
 }
 
 fn load_error(message: String) -> Error {
@@ -179,6 +187,7 @@ impl Board {
             attempts,
             cursor,
             limits,
+            plan,
         } = s;
         if o.id.is_empty() || o.kind != Kind::Objective {
             return Err(load_error(format!(
@@ -203,6 +212,7 @@ impl Board {
             questions: Vec::new(),
             candidates: Vec::new(),
             exceptions: Vec::new(),
+            decisions: Vec::new(),
             index: HashMap::new(),
             assignments: Vec::new(),
             assignment_idx: HashMap::new(),
@@ -211,6 +221,7 @@ impl Board {
             attempts_by: HashMap::new(),
             cursor,
             limits,
+            plan,
         };
         let oid = b.objective.id.clone();
         let mut recs = Vec::with_capacity(records.len());
@@ -254,6 +265,7 @@ impl Board {
                 Kind::Question => push!(b.questions, Question, r),
                 Kind::Candidate => push!(b.candidates, Candidate, r),
                 Kind::Exception => push!(b.exceptions, Exception, r),
+                Kind::Decision => push!(b.decisions, Decision, r),
                 Kind::Objective => {
                     return Err(load_error(format!(
                         "record {id} has unknown kind {:?}",
@@ -352,6 +364,7 @@ impl Board {
             Kind::Question => &self.questions[i].rec,
             Kind::Candidate => &self.candidates[i].rec,
             Kind::Exception => &self.exceptions[i].rec,
+            Kind::Decision => &self.decisions[i].rec,
         })
     }
 }
@@ -389,6 +402,7 @@ lists! {
     questions, question_by_id, Question, Question;
     candidates, candidate_by_id, Candidate, Candidate;
     exceptions, exception_by_id, Exception, Exception;
+    decisions, decision_by_id, Decision, Decision;
 }
 
 /// The element with the highest round; ties go to the newest record.

@@ -29,6 +29,7 @@ const USER_TOOLS: &[&str] = &[
     "accord_report_finding",
     "accord_resolve_finding",
     "accord_revoke_exception",
+    "accord_set_plan",
     "accord_snapshot",
     "accord_start_objective",
     "accord_status",

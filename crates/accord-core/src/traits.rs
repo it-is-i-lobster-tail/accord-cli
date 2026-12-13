@@ -106,6 +106,55 @@ pub trait WorkspaceInspector: Send + Sync {
     ///
     /// Returns [`crate::Code::NotFound`] if there is none.
     fn observe_integration(&self, objective_id: &str) -> Result<ObservedCommit>;
+
+    /// Merges approved task commits mechanically, for plans without an
+    /// `integrate` phase: in the integration worktree, from the base
+    /// branch, merging each task commit in order. Stops at the first
+    /// conflict. The default does not support it.
+    fn integrate(&self, req: &IntegrationRequest) -> Result<IntegrationOutcome> {
+        let _ = req;
+        Err(Error::internal(
+            "mechanical integration is not supported by this workspace inspector",
+        ))
+    }
+}
+
+/// What to merge mechanically.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct IntegrationRequest {
+    /// The objective.
+    pub objective_id: String,
+    /// The objective's repository.
+    pub repo_path: String,
+    /// The branch work starts from.
+    pub base_branch: String,
+    /// `(task id, commit)` in merge order (dependencies first).
+    pub tasks: Vec<(String, String)>,
+}
+
+/// The result of a mechanical integration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IntegrationOutcome {
+    /// Every task merged cleanly.
+    Merged {
+        /// The integrated commit.
+        commit: String,
+        /// The integration branch.
+        branch: String,
+    },
+    /// Merging `task_id` conflicted; `commit` integrates the tasks merged
+    /// before it.
+    Conflict {
+        /// The conflicting task.
+        task_id: String,
+        /// The commit of the merges before the conflict (the base commit
+        /// when the first task conflicts).
+        commit: String,
+        /// The integration branch.
+        branch: String,
+        /// The conflicting paths / merge output.
+        detail: String,
+    },
 }
 
 /// A [`WorkspaceInspector`] backed by a table, for tests.
@@ -113,6 +162,7 @@ pub trait WorkspaceInspector: Send + Sync {
 pub struct FixedInspector {
     tasks: Mutex<HashMap<(String, String), ObservedCommit>>,
     integrations: Mutex<HashMap<String, ObservedCommit>>,
+    conflicts: Mutex<Vec<String>>,
 }
 
 impl FixedInspector {
@@ -127,6 +177,22 @@ impl FixedInspector {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .insert((objective_id.to_owned(), task_id.to_owned()), c);
+    }
+
+    /// Makes mechanical integration conflict when it merges `task_id`.
+    pub fn set_conflict(&self, task_id: &str) {
+        self.conflicts
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(task_id.to_owned());
+    }
+
+    /// Stops conflicts set with [`FixedInspector::set_conflict`].
+    pub fn clear_conflicts(&self) {
+        self.conflicts
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
     }
 
     /// Sets what `observe_integration(objective_id)` returns.
@@ -160,6 +226,33 @@ impl WorkspaceInspector for FixedInspector {
                 ))
             })
     }
+
+    /// Merges deterministically: the commit is `sha256` of the merged
+    /// commits; a task set with [`FixedInspector::set_conflict`] conflicts.
+    fn integrate(&self, req: &IntegrationRequest) -> Result<IntegrationOutcome> {
+        let conflicts = self
+            .conflicts
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let branch = format!("accord/{}/integration", req.objective_id);
+        let mut merged: Vec<&str> = vec![req.base_branch.as_str()];
+        for (task, commit) in &req.tasks {
+            if conflicts.contains(task) {
+                return Ok(IntegrationOutcome::Conflict {
+                    task_id: task.clone(),
+                    commit: crate::ids::sha256_hex(merged.join(",")),
+                    branch,
+                    detail: format!("CONFLICT (content): merging task {task} ({commit})"),
+                });
+            }
+            merged.push(commit);
+        }
+        Ok(IntegrationOutcome::Merged {
+            commit: crate::ids::sha256_hex(merged.join(",")),
+            branch,
+        })
+    }
 }
 
 impl<W: WorkspaceInspector + ?Sized> WorkspaceInspector for std::sync::Arc<W> {
@@ -168,5 +261,8 @@ impl<W: WorkspaceInspector + ?Sized> WorkspaceInspector for std::sync::Arc<W> {
     }
     fn observe_integration(&self, objective_id: &str) -> Result<ObservedCommit> {
         (**self).observe_integration(objective_id)
+    }
+    fn integrate(&self, req: &IntegrationRequest) -> Result<IntegrationOutcome> {
+        (**self).integrate(req)
     }
 }

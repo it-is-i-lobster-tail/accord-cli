@@ -3,7 +3,6 @@
 
 mod common;
 
-use accord_core::config::{RoleConfig, Selection, WeightedProfile};
 use accord_core::ops::{JobRetry, PlanTask, QuestionAsk, Reason};
 use accord_core::record::{
     Answer, CheckLevel, Criterion, Escalation, ObjectiveState, Question, QuestionOption, TaskState,
@@ -11,7 +10,7 @@ use accord_core::record::{
 use accord_core::service::PutArtifactRequest;
 use accord_core::{
     Change, Code, Duration, Error, Identity, Job, JobKind, JobState, MAX_ABANDONED_PER_JOB, Op,
-    Persona, ReportRequest,
+    ReportRequest,
 };
 use accord_engine::OutcomeKind;
 use accord_engine::workflow::OPT_RETRY;
@@ -103,6 +102,7 @@ fn agent_question_blocks_task() {
         Answer {
             option_key: "no".into(),
             text: "minimal is fine".into(),
+            ..Default::default()
         },
     );
     let q = h.queued();
@@ -213,19 +213,18 @@ fn task_block_raises_question() {
 
 #[test]
 fn manual_model_selection() {
-    let mut cfg = test_config();
-    cfg.roles.insert(
-        Persona::Researcher,
-        RoleConfig {
-            selection: Selection::Manual,
-            profiles: vec![
-                WeightedProfile::new("claude"),
-                WeightedProfile::new("codex"),
-            ],
-        },
-    );
-    let mut h = Harness::with_config("manual_model_selection", cfg);
-    h.create(vec![]);
+    // The plan's researcher profile is `ask` (formerly roles.researcher
+    // with selection manual over claude and codex).
+    let mut h = Harness::with_config("manual_model_selection", test_config());
+    h.add_full_variant("ask-research", |y| {
+        y.replacen(
+            "description: Writes the research brief.\n    profile: claude",
+            "description: Writes the research brief.\n    profile: ask",
+            1,
+        )
+    });
+    h.create_with(vec![], Some("ask-research"), None, None)
+        .expect("create");
     let qs = h.open_questions();
     assert_eq!(qs.len(), 1);
     assert_eq!(qs[0].data.escalation, Some(Escalation::ManualModel));

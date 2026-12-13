@@ -205,7 +205,10 @@ pub fn brief(br: &Brief) -> Result<()> {
 /// Section and baseline changes are allowed only while the phase is design
 /// (a current brief exists and there is no approved current baseline).
 pub fn gate_design(b: &Board) -> Result<()> {
-    if !b.has_current_brief() {
+    let research = b
+        .plan()
+        .is_none_or(|p| p.has(accord_plan::PhaseKind::Research));
+    if research && !b.has_current_brief() {
         return Err(Error::gate(
             "design changes need a current research brief (phase is research)",
         ));
@@ -327,11 +330,12 @@ pub struct PlanDecision {
 /// within the plan. Earlier tasks with the same key and content are carried
 /// over; the other live non-corrective tasks are cancelled.
 pub fn plan_propose(b: &Board, p: &PlanPropose) -> Result<PlanDecision> {
-    let Some(ab) = b.approved_baseline() else {
+    let ab = b.approved_baseline();
+    if ab.is_none() && b.binds_baseline() {
         return Err(Error::gate(
             "planning requires a current approved design baseline",
         ));
-    };
+    }
     if let Some(ap) = b.approved_plan() {
         return Err(Error::gate(format!(
             "plan {} is already approved and current",
@@ -475,7 +479,7 @@ pub fn plan_propose(b: &Board, p: &PlanPropose) -> Result<PlanDecision> {
         .collect();
     Ok(PlanDecision {
         round,
-        baseline: ab.rec.to_ref(),
+        baseline: ab.map(|a| a.rec.to_ref()).unwrap_or_default(),
         entries,
         cancel,
     })
@@ -705,7 +709,7 @@ pub fn approval_submit(
             } else {
                 let mut d = t.data.clone();
                 d.review_cycles += 1;
-                let bound = cfg.limits.max_review_cycles * (1 + review_grants);
+                let bound = b.round_limit(accord_plan::PhaseKind::Implement) * (1 + review_grants);
                 let st = if d.review_cycles >= bound {
                     TaskState::Escalated
                 } else {
@@ -1119,8 +1123,18 @@ pub fn question_answer(q: &accord_board::Question, ans: &Answer) -> Result<()> {
     if q.state != QuestionState::Open {
         return Err(Error::gate(format!("question {} is {}", q.rec.id, q.state)));
     }
-    if ans.option_key.is_empty() && blank(&ans.text) {
+    let esc = q.data.escalation;
+    let plan_choice = esc == Some(Escalation::PlanSelection)
+        && (!ans.plan.is_empty() || !ans.difficulty.is_empty() || ans.skip_phases.is_some());
+    if ans.option_key.is_empty() && blank(&ans.text) && !plan_choice {
         return Err(Error::invalid("an answer needs an option_key or text"));
+    }
+    if esc != Some(Escalation::PlanSelection)
+        && (!ans.plan.is_empty() || !ans.difficulty.is_empty() || ans.skip_phases.is_some())
+    {
+        return Err(Error::invalid(
+            "plan, difficulty and skip_phases answer plan_selection questions only",
+        ));
     }
     if !ans.option_key.is_empty() {
         if !q.data.options.iter().any(|o| o.key == ans.option_key) {
@@ -1131,8 +1145,18 @@ pub fn question_answer(q: &accord_board::Question, ans: &Answer) -> Result<()> {
         }
     } else if let Some(esc) = q.data.escalation
         && !q.data.options.is_empty()
-        && esc != Escalation::TaskBlocked
-        && esc != Escalation::ProductFinding
+        && !plan_choice
+        && !matches!(
+            esc,
+            Escalation::TaskBlocked
+                | Escalation::ProductFinding
+                | Escalation::DesignRounds
+                | Escalation::PlanRounds
+                | Escalation::ReviewCycles
+                | Escalation::CorrectionRounds
+                | Escalation::PhaseApproval
+                | Escalation::Acceptance
+        )
     {
         return Err(Error::invalid(
             "this escalation needs one of its option keys",

@@ -116,8 +116,24 @@ pub const COMPLETE_VERIFICATION: ToolSpec = ToolSpec {
     purpose: "ends verification after all evidence is recorded",
 };
 
+/// select → `plan.select`.
+pub const SELECT_PLAN: ToolSpec = ToolSpec {
+    name: "accord_select_plan",
+    args: "{difficulty: trivial|small|medium|large, rationale, skip_phases[]}",
+    purpose: "reports how difficult the objective is (skip_phases: optional phases to skip, or empty); the rules map the difficulty to a plan",
+};
+
 /// The tools any worker may call at any time after checking in.
 pub const ANYTIME: [ToolSpec; 2] = [REPORT_FINDING, ASK_QUESTION];
+
+/// The tools a worker of `kind` may call at any time (the selector has
+/// none).
+pub fn anytime_tools(kind: JobKind) -> &'static [ToolSpec] {
+    match kind {
+        JobKind::Select => &[],
+        _ => &ANYTIME,
+    }
+}
 
 /// The terminal tool(s) of a job kind: exactly one of them ends the run.
 pub fn terminal_tools(kind: JobKind) -> &'static [ToolSpec] {
@@ -129,6 +145,7 @@ pub fn terminal_tools(kind: JobKind) -> &'static [ToolSpec] {
         JobKind::Implement => &[SUBMIT_TASK, BLOCK_TASK],
         JobKind::Integrate => &[RECORD_CANDIDATE],
         JobKind::Verify => &[COMPLETE_VERIFICATION],
+        JobKind::Select => &[SELECT_PLAN],
     }
 }
 

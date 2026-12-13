@@ -20,6 +20,7 @@ accord-engine = { path = "../accord-engine" }
 accord-store = { path = "../accord-store" }
 accord-mcp = { path = "../accord-mcp" }
 accord-sched = { path = "../accord-sched" }
+accord-config = { path = "../accord-config" }
 clap = { version = "4.5", features = ["derive"] }
 thiserror.workspace = true
 tokio.workspace = true

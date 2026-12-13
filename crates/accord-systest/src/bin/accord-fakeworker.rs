@@ -266,6 +266,14 @@ async fn main() {
             )
             .await;
         }
+        "select" => {
+            call(
+                &client,
+                "accord_select_plan",
+                json!({"difficulty": "medium", "rationale": "The fake selector always says medium.", "skip_phases": []}),
+            )
+            .await;
+        }
         other => fatal(format!("unknown job kind {other:?}")),
     }
 

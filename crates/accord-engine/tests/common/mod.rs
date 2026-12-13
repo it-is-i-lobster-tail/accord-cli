@@ -81,9 +81,10 @@ pub fn test_config() -> Config {
 pub fn single_provider_config() -> Config {
     let mut cfg = test_config();
     cfg.providers.remove("codex");
-    cfg.profiles.remove("codex");
-    for rc in cfg.roles.values_mut() {
-        rc.profiles = vec![accord_core::config::WeightedProfile::new("claude")];
+    // The built-in plans name the profile "codex"; it now runs on the
+    // only provider (as every role did when roles named claude).
+    if let Some(p) = cfg.profiles.get("claude").cloned() {
+        cfg.profiles.insert("codex".into(), p);
     }
     cfg
 }
@@ -192,6 +193,8 @@ pub struct Harness {
     pub commit_ch: u32,
     pub plan_fn: Option<fn(&Harness) -> Vec<PlanTask>>,
     pub ran: Vec<JobKind>,
+    /// The plan source installed by [`Harness::plan_source`].
+    pub plans: Option<Arc<accord_engine::StaticPlanSource>>,
 }
 
 pub fn git_repo() -> TempDir {
@@ -244,7 +247,93 @@ impl Harness {
             commit_ch: 0,
             plan_fn: None,
             ran: Vec::new(),
+            plans: None,
         }
+    }
+
+    /// The harness's static plan source (installed on first use, kept
+    /// across [`Harness::reopen`]).
+    pub fn plan_source(&mut self) -> Arc<accord_engine::StaticPlanSource> {
+        if let Some(p) = &self.plans {
+            return p.clone();
+        }
+        let p = Arc::new(accord_engine::StaticPlanSource::builtin(&self.cfg));
+        self.eng.set_plan_source(p.clone());
+        self.plans = Some(p.clone());
+        p
+    }
+
+    /// Adds (or replaces) a user plan from YAML, which must be valid
+    /// against the harness config.
+    pub fn add_plan(&mut self, name: &str, yaml: &str) {
+        let cfg = self.cfg.clone();
+        let src = self.plan_source();
+        src.update(|snap| {
+            let ctx = accord_plan::ConfigContext {
+                config: &cfg,
+                config_dir: None,
+            };
+            let entry = accord_plan::PlanEntry::from_yaml(
+                name,
+                accord_plan::PlanOrigin::User {
+                    path: format!("{name}.yaml").into(),
+                    overrides_builtin: accord_plan::builtin::builtin_yaml(name).is_some(),
+                },
+                yaml.to_owned(),
+                &ctx,
+            );
+            assert!(entry.is_valid(), "plan {name}: {:?}", entry.problems);
+            snap.library.insert(entry);
+        });
+    }
+
+    /// Adds a user plan made from the built-in `full` YAML by `edit` (its
+    /// name is set to `name`).
+    pub fn add_full_variant(&mut self, name: &str, edit: impl Fn(&str) -> String) {
+        let yaml =
+            edit(accord_plan::builtin::FULL).replacen("name: full", &format!("name: {name}"), 1);
+        self.add_plan(name, &yaml);
+    }
+
+    /// Replaces the selector (and keeps the library).
+    pub fn set_selector_yaml(&mut self, yaml: &str) {
+        let sel = accord_plan::SelectorSpec::from_yaml(yaml).expect("selector yaml");
+        let src = self.plan_source();
+        src.update(|snap| snap.selector = sel);
+    }
+
+    /// Creates the objective with an explicit plan selection.
+    pub fn create_with(
+        &mut self,
+        crits: Vec<Criterion>,
+        plan: Option<&str>,
+        difficulty: Option<&str>,
+        skip: Option<Vec<String>>,
+    ) -> Result<String, Error> {
+        let crits = if crits.is_empty() {
+            default_criteria()
+        } else {
+            crits
+        };
+        let p = accord_core::ops::ObjectiveCreate {
+            title: "Add CSV export".into(),
+            description: "d".into(),
+            repo_path: self.repo.clone(),
+            base_branch: String::new(),
+            criteria: crits,
+            overrides: None,
+            plan: plan.map(str::to_owned),
+            difficulty: difficulty.map(str::to_owned),
+            skip_phases: skip,
+        };
+        let req = ReportRequest {
+            request_id: self.req_id(),
+            changes: vec![ch(Op::ObjectiveCreate, &p)],
+            ..Default::default()
+        };
+        let r = self.eng.report(&Identity::User, req)?;
+        self.obj = r.objective_id;
+        Ok(self.obj.clone())
     }
 
     /// Drops the engine and store and opens new ones on the same data dir.
@@ -252,6 +341,9 @@ impl Harness {
         let (store, eng) = open(self.dir.path(), &self.cfg, &self.clock, &self.inspector);
         self.eng = eng;
         self.store = store;
+        if let Some(p) = &self.plans {
+            self.eng.set_plan_source(p.clone());
+        }
     }
 
     pub fn now(&self) -> OffsetDateTime {
@@ -295,6 +387,7 @@ impl Harness {
             base_branch: String::new(),
             criteria: crits,
             overrides: None,
+            ..Default::default()
         };
         let req = ReportRequest {
             request_id: self.req_id(),
@@ -626,6 +719,7 @@ impl Harness {
             objective_id: self.obj.clone(),
             persona: per,
             subject_id: subject.into(),
+            agent: String::new(),
             profile: provider.into(),
             provider: provider.into(),
             model: String::new(),
@@ -768,6 +862,14 @@ pub fn challenge_change(h: &Harness, id: &str, commit: &str, why: &str) -> Chang
 
 pub fn default_behavior(h: &mut Harness, j: &Job) -> Vec<Change> {
     match j.kind {
+        JobKind::Select => vec![ch(
+            Op::PlanSelect,
+            &accord_core::ops::PlanSelect {
+                difficulty: "medium".into(),
+                rationale: "fake selector".into(),
+                skip_phases: Vec::new(),
+            },
+        )],
         JobKind::Research => vec![ch(
             Op::BriefPut,
             &Brief {

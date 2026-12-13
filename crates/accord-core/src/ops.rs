@@ -77,6 +77,10 @@ string_enum! {
         JobRetry = "job.retry",
         /// [`VerifyComplete`]: the tester's terminal op (new in the Rust port).
         VerifyComplete = "verify.complete",
+        /// Selector: report the difficulty judgement (terminal for `select`).
+        PlanSelect = "plan.select",
+        /// User: re-plan an objective that is not completed.
+        ObjectiveSetPlan = "objective.set_plan",
     }
 }
 
@@ -123,7 +127,9 @@ pub const fn permitted(op: Op) -> &'static [Persona] {
         | Op::ObjectiveCancel
         | Op::CriterionAdd
         | Op::CriterionUpdate
-        | Op::CriterionRemove => USER,
+        | Op::CriterionRemove
+        | Op::ObjectiveSetPlan => USER,
+        Op::PlanSelect => &[P::Selector],
         Op::BriefPut => &[P::Researcher],
         Op::SectionPut | Op::SectionRemove | Op::BaselinePropose => &[P::Architect],
         Op::PlanPropose => &[P::Planner],
@@ -157,6 +163,7 @@ pub const fn terminal_ops(kind: JobKind) -> &'static [Op] {
         JobKind::Implement => &[Op::TaskSubmit, Op::TaskBlock],
         JobKind::Integrate => &[Op::CandidateRecord],
         JobKind::Verify => &[Op::VerifyComplete],
+        JobKind::Select => &[Op::PlanSelect],
     }
 }
 
@@ -283,6 +290,8 @@ impl Change {
             Op::ExceptionRevoke => D::ExceptionRevoke(self.decode()?),
             Op::JobRetry => D::JobRetry(self.decode()?),
             Op::VerifyComplete => D::VerifyComplete(self.decode()?),
+            Op::PlanSelect => D::PlanSelect(self.decode()?),
+            Op::ObjectiveSetPlan => D::ObjectiveSetPlan(self.decode()?),
         })
     }
 }
@@ -318,6 +327,8 @@ pub enum ChangeData {
     ExceptionRevoke(Reason),
     JobRetry(JobRetry),
     VerifyComplete(VerifyComplete),
+    PlanSelect(PlanSelect),
+    ObjectiveSetPlan(ObjectiveSetPlan),
 }
 
 impl ChangeData {
@@ -352,6 +363,8 @@ impl ChangeData {
             D::ExceptionRevoke(_) => Op::ExceptionRevoke,
             D::JobRetry(_) => Op::JobRetry,
             D::VerifyComplete(_) => Op::VerifyComplete,
+            D::PlanSelect(_) => Op::PlanSelect,
+            D::ObjectiveSetPlan(_) => Op::ObjectiveSetPlan,
         }
     }
 
@@ -390,6 +403,8 @@ impl ChangeData {
             D::ExceptionAccept(p) => enc(p),
             D::JobRetry(p) => enc(p),
             D::VerifyComplete(p) => enc(p),
+            D::PlanSelect(p) => enc(p),
+            D::ObjectiveSetPlan(p) => enc(p),
         }
     }
 }
@@ -417,8 +432,49 @@ pub struct ObjectiveCreate {
     /// Per-objective config overrides.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub overrides: Option<ConfigOverrides>,
+    /// The plan to run (else the project's, the selector's or the
+    /// built-in default).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan: Option<String>,
+    /// The difficulty (`trivial`, `small`, `medium`, `large`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub difficulty: Option<String>,
+    /// Phase ids to skip (`Some(vec![])`: skip nothing).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skip_phases: Option<Vec<String>>,
 }
 
+/// `objective.set_plan` payload: re-plans an objective. Missing fields come
+/// from the project's and the selector's defaults and rules.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ObjectiveSetPlan {
+    /// The plan.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan: Option<String>,
+    /// The difficulty.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub difficulty: Option<String>,
+    /// Phase ids to skip.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skip_phases: Option<Vec<String>>,
+    /// Why (recorded on the decision).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub reason: String,
+}
+
+/// `plan.select` payload: the selector agent's judgement.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct PlanSelect {
+    /// `trivial`, `small`, `medium` or `large`.
+    #[serde(default)]
+    pub difficulty: String,
+    /// Why.
+    #[serde(default)]
+    pub rationale: String,
+    /// Optional phase ids to skip.
+    #[serde(default, deserialize_with = "null_default")]
+    pub skip_phases: Vec<String>,
+}
 /// `objective.update`: absent fields are unchanged.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct ObjectiveUpdate {

@@ -14,7 +14,7 @@ use crate::{
 
 // ---------------------------------------------------------------- assignments
 
-const ASSIGNMENT_COLS: &str = "id, objective_id, persona, subject_id, profile, provider, model, effort, session_id, state, attempts, cost_usd, created_at";
+const ASSIGNMENT_COLS: &str = "id, objective_id, persona, subject_id, profile, provider, model, effort, session_id, state, attempts, cost_usd, created_at, agent";
 
 fn scan_assignment(r: &Row<'_>) -> Result<Assignment> {
     Ok(Assignment {
@@ -31,6 +31,7 @@ fn scan_assignment(r: &Row<'_>) -> Result<Assignment> {
         attempts: r.get(10)?,
         cost_usd: r.get(11)?,
         created_at: col_time(r, 12)?,
+        agent: r.get(13)?,
     })
 }
 
@@ -349,7 +350,7 @@ impl WriteTx<'_> {
         };
         let n = self.exec(
             &format!(
-                "INSERT OR IGNORE INTO assignments({ASSIGNMENT_COLS}) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)"
+                "INSERT OR IGNORE INTO assignments({ASSIGNMENT_COLS}) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)"
             ),
             rusqlite::params![
                 a.id,
@@ -364,7 +365,8 @@ impl WriteTx<'_> {
                 a.state.as_str(),
                 a.attempts,
                 a.cost_usd,
-                fmt_time(created)
+                fmt_time(created),
+                a.agent
             ],
         )?;
         if n == 0 {

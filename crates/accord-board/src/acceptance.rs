@@ -3,12 +3,14 @@
 use std::fmt;
 
 use accord_core::record::{
-    CandidateState, CheckLevel, CheckResult, CriterionState, FindingState, Phase, QuestionState,
-    Readiness, Severity, TaskState,
+    CandidateState, CheckLevel, CheckResult, CriterionState, Escalation, FindingState, Phase,
+    QuestionState, Readiness, Severity, TaskState,
 };
+use accord_plan::{Acceptance, PhaseKind};
 use serde::Serialize;
 
 use crate::board::{Board, Candidate, Criterion, Evidence, Finding, Question, Task};
+use crate::plan::phase_of;
 use crate::text::{capitalize, colon, q, short, truncate};
 
 /// The acceptance status of one active criterion. Variants are declared (and
@@ -111,6 +113,13 @@ pub enum GapKind {
     Criterion,
     /// An open/routed blocking finding.
     Finding,
+    /// No current research brief (plans without a design phase).
+    Brief,
+    /// A phase result waits for the user's approval (`human.approve`).
+    Approval,
+    /// Every phase is done; the user has not accepted the result
+    /// (`acceptance: user`).
+    Acceptance,
 }
 
 impl GapKind {
@@ -124,6 +133,9 @@ impl GapKind {
             GapKind::Question => "question",
             GapKind::Criterion => "criterion",
             GapKind::Finding => "finding",
+            GapKind::Brief => "brief",
+            GapKind::Approval => "approval",
+            GapKind::Acceptance => "acceptance",
         }
     }
 
@@ -457,14 +469,59 @@ impl Board {
     ///   gap named by an accepted exception;
     /// * not_ready otherwise.
     ///
-    /// Structural gaps (design, plan, task, candidate, question) can never be
+    /// Gaps follow the resolved plan: only present phases produce structural
+    /// gaps (brief, design, plan, task, candidate); criterion gaps need a
+    /// `verify` phase; `human.approve` adds approval gaps and
+    /// `acceptance: user` an acceptance gap. Structural gaps can never be
     /// excepted. Non-required criteria never produce gaps; removed criteria
     /// are ignored. A failing required criterion is always a gap: no approval
     /// can remove it, only an explicit user exception can cover it (and then
     /// the verdict is ready_with_accepted_exceptions, never ready).
     pub fn readiness(&self) -> (Readiness, Vec<Gap>) {
+        let mut gaps = self.base_gaps();
+        for (phase, subject) in self.pending_approvals() {
+            gaps.push(Gap::new(
+                GapKind::Approval,
+                None,
+                format!("The result of phase {phase} ({subject}) waits for your approval."),
+            ));
+        }
+        if self.acceptance_mode() == Acceptance::User && !self.user_accepted() {
+            gaps.push(Gap::new(
+                GapKind::Acceptance,
+                None,
+                "The plan's acceptance is yours: the result waits for you to accept it.".to_owned(),
+            ));
+        }
+        (verdict(&gaps), gaps)
+    }
+
+    /// Whether verification is done: the plan has a `verify` phase and
+    /// nothing but user gates stands between the objective and completion.
+    pub fn verification_done(&self) -> bool {
+        self.has_phase(PhaseKind::Verify) && verdict(&self.base_gaps()) != Readiness::NotReady
+    }
+
+    /// Every gap except the user gates (approvals, acceptance).
+    fn base_gaps(&self) -> Vec<Gap> {
         let mut gaps: Vec<Gap> = Vec::new();
-        if self.approved_baseline().is_none() {
+        let Some(plan) = self.plan() else {
+            gaps.push(Gap::new(
+                GapKind::Plan,
+                None,
+                "The objective's plan is still being selected.".to_owned(),
+            ));
+            return gaps;
+        };
+        let has = |k: PhaseKind| plan.has(k);
+        if has(PhaseKind::Research) && !has(PhaseKind::Design) && !self.has_current_brief() {
+            gaps.push(Gap::new(
+                GapKind::Brief,
+                None,
+                "No current research brief.".to_owned(),
+            ));
+        }
+        if has(PhaseKind::Design) && self.approved_baseline().is_none() {
             let msg = match self.latest_baseline() {
                 None => "No approved current design baseline.".to_owned(),
                 Some(lb) => match (lb.state, self.baseline_currency(lb)) {
@@ -480,7 +537,8 @@ impl Board {
             };
             gaps.push(Gap::new(GapKind::Design, None, msg));
         }
-        if self.approved_plan().is_none() {
+        let code = has(PhaseKind::Implement);
+        if (code || has(PhaseKind::Breakdown)) && self.approved_plan().is_none() {
             let msg = match self.latest_plan() {
                 None => "No approved current plan.".to_owned(),
                 Some(lp) => format!(
@@ -490,48 +548,55 @@ impl Board {
             };
             gaps.push(Gap::new(GapKind::Plan, None, msg));
         }
-        for t in self.live_tasks() {
-            if !self.task_approved(t) {
+        if code {
+            for t in self.live_tasks() {
+                if !self.task_approved(t) {
+                    gaps.push(Gap::new(
+                        GapKind::Task,
+                        Some(&t.rec.id),
+                        format!(
+                            "Task {} ({}) is {}, not approved at its current commit.",
+                            t.rec.id,
+                            q(&t.data.title),
+                            t.state
+                        ),
+                    ));
+                }
+            }
+            if self.current_candidate().is_none() {
                 gaps.push(Gap::new(
-                    GapKind::Task,
-                    Some(&t.rec.id),
-                    format!(
-                        "Task {} ({}) is {}, not approved at its current commit.",
-                        t.rec.id,
-                        q(&t.data.title),
-                        t.state
-                    ),
+                    GapKind::Candidate,
+                    None,
+                    "No current built candidate integrating every approved task.".to_owned(),
                 ));
             }
         }
-        if self.current_candidate().is_none() {
-            gaps.push(Gap::new(
-                GapKind::Candidate,
-                None,
-                "No current built candidate integrating every approved task.".to_owned(),
-            ));
-        }
         for qn in self.open_questions() {
+            if is_gate_question(qn) {
+                continue;
+            }
             gaps.push(Gap::new(
                 GapKind::Question,
                 Some(&qn.rec.id),
                 format!("Open question {}: {}", qn.rec.id, qn.data.title),
             ));
         }
-        for cs in self.acceptance() {
-            if !cs.required || cs.status == CriterionStatus::Satisfied {
-                continue;
+        if has(PhaseKind::Verify) {
+            for cs in self.acceptance() {
+                if !cs.required || cs.status == CriterionStatus::Satisfied {
+                    continue;
+                }
+                let mut g = Gap::new(
+                    GapKind::Criterion,
+                    Some(&cs.criterion_id),
+                    format!(
+                        "Required criterion {} is {}: {}",
+                        cs.criterion_id, cs.status, cs.reason
+                    ),
+                );
+                g.exception_id = cs.exception_id;
+                gaps.push(g);
             }
-            let mut g = Gap::new(
-                GapKind::Criterion,
-                Some(&cs.criterion_id),
-                format!(
-                    "Required criterion {} is {}: {}",
-                    cs.criterion_id, cs.status, cs.reason
-                ),
-            );
-            g.exception_id = cs.exception_id;
-            gaps.push(g);
         }
         for f in self.blocking_findings() {
             let mut g = Gap::new(
@@ -548,51 +613,71 @@ impl Board {
             g.exception_id = self.exception_covering(&f.rec.id).map(|e| e.rec.id.clone());
             gaps.push(g);
         }
-        let verdict = if gaps.is_empty() {
-            Readiness::Ready
-        } else if gaps
-            .iter()
-            .all(|g| g.exceptable && g.exception_id.is_some())
-        {
-            Readiness::ReadyWithExceptions
-        } else {
-            Readiness::NotReady
-        };
-        (verdict, gaps)
+        gaps
     }
 
-    /// Derives the phase from the records:
+    /// Derives the phase from the records and the resolved plan: the first
+    /// present phase that is not done (result accepted and, with
+    /// `human.approve`, approved by the user):
     ///
-    /// | phase | when |
+    /// | phase | not done while |
     /// |---|---|
     /// | research | no current brief |
     /// | design | no approved baseline |
     /// | planning | no approved plan |
-    /// | implementation | some non-cancelled task is not approved |
-    /// | integration | no current candidate |
-    /// | verification | readiness is not_ready |
-    /// | done | otherwise |
+    /// | implementation | no approved plan, or some live task is not approved |
+    /// | integration | no current built candidate |
+    /// | verification | not ready (ignoring user gates) |
+    ///
+    /// `selecting` while the plan is being chosen; `acceptance` when every
+    /// phase is done and only the user's acceptance is missing; `done` when
+    /// ready; otherwise the last phase.
     pub fn phase(&self) -> Phase {
-        if !self.has_current_brief() {
-            return Phase::Research;
+        let Some(plan) = self.plan() else {
+            return Phase::Selecting;
+        };
+        if let Some(p) = self.open_phase() {
+            return phase_of(p.kind);
         }
-        if self.approved_baseline().is_none() {
-            return Phase::Design;
+        let (ready, gaps) = self.readiness();
+        if ready != Readiness::NotReady {
+            return Phase::Done;
         }
-        if self.approved_plan().is_none() {
-            return Phase::Planning;
+        let rest: Vec<Gap> = gaps
+            .iter()
+            .filter(|g| g.kind != GapKind::Acceptance)
+            .cloned()
+            .collect();
+        if gaps.iter().any(|g| g.kind == GapKind::Acceptance)
+            && verdict(&rest) != Readiness::NotReady
+        {
+            return Phase::Acceptance;
         }
-        if self.live_tasks().iter().any(|t| !self.task_approved(t)) {
-            return Phase::Implementation;
-        }
-        if self.current_candidate().is_none() {
-            return Phase::Integration;
-        }
-        if self.readiness().0 == Readiness::NotReady {
-            return Phase::Verification;
-        }
-        Phase::Done
+        plan.phases.last().map_or(Phase::Done, |p| phase_of(p.kind))
     }
+}
+
+/// The verdict for a list of gaps.
+fn verdict(gaps: &[Gap]) -> Readiness {
+    if gaps.is_empty() {
+        Readiness::Ready
+    } else if gaps
+        .iter()
+        .all(|g| g.exceptable && g.exception_id.is_some())
+    {
+        Readiness::ReadyWithExceptions
+    } else {
+        Readiness::NotReady
+    }
+}
+
+/// Questions that are user gates (plan selection, phase approval,
+/// acceptance): they appear as their own gaps.
+pub(crate) fn is_gate_question(q: &Question) -> bool {
+    matches!(
+        q.data.escalation,
+        Some(Escalation::PlanSelection | Escalation::PhaseApproval | Escalation::Acceptance)
+    )
 }
 
 fn question_blocks_criterion(q: &Question, crit_id: &str, linked: &[&Task]) -> bool {

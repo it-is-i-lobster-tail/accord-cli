@@ -83,6 +83,7 @@ fn assignment(id: &str) -> Assignment {
         objective_id: "obj_1".into(),
         persona: Persona::Implementer,
         subject_id: "task_1".into(),
+        agent: String::new(),
         profile: "p".into(),
         provider: "claude".into(),
         model: String::new(),

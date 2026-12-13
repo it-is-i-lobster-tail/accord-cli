@@ -29,6 +29,8 @@ struct Launch {
     model: String,
     effort: String,
     extra_args: Vec<String>,
+    tools: Vec<String>,
+    tools_deny: Vec<String>,
     job_timeout: std::time::Duration,
     /// The assignment's current session (resume when it equals the
     /// attempt's).
@@ -79,6 +81,11 @@ fn prepare_attempt(
         }
     };
     let feedback = prior_feedback(&board, &c.job, &c.attempt);
+    let config_dir = eng.plan_snapshot().ok().and_then(|s| s.config_dir);
+    let extras = match crate::planned::plan_extras(&board, c.job.kind, config_dir.as_deref()) {
+        Ok(x) => x,
+        Err(e) => return done(OutcomeKind::Failed, "", e),
+    };
     let lookup = |id: &str, rev: i64| -> Option<Revision> {
         eng.query(|tx| Ok(tx.get_revision(id, rev)?)).ok()
     };
@@ -95,10 +102,14 @@ fn prepare_attempt(
         feedback,
         lookup: &lookup,
         ws: Workspace::default(),
+        extras,
     };
     // 2. Workspace.
     match prepare(layout, insp, &jc) {
-        Ok(ws) => jc.ws = ws,
+        Ok(mut ws) => {
+            ws.allow_network |= jc.extras.network;
+            jc.ws = ws;
+        }
         Err(e) => {
             return done(
                 OutcomeKind::Retry,
@@ -144,6 +155,8 @@ fn prepare_attempt(
         model: pick(&profile.model, &jc.asg.model),
         effort: pick(&profile.effort, &jc.asg.effort),
         extra_args: profile.args.clone(),
+        tools: jc.extras.tools.clone(),
+        tools_deny: jc.extras.tools_deny.clone(),
         job_timeout: jc.cfg.limits.job_timeout.to_std(),
         asg_session: jc.asg.session_id.clone(),
         ws: jc.ws,
@@ -236,6 +249,8 @@ impl Scheduler {
             allow_network: l.ws.allow_network,
             allow_shell: l.ws.allow_shell.clone(),
             deny_shell: Vec::new(),
+            tools: l.tools.clone(),
+            tools_deny: l.tools_deny.clone(),
             extra_args: l.extra_args.clone(),
             env: l.ws.env.clone(),
             mcp: McpEndpoint {

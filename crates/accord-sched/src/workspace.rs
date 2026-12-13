@@ -13,7 +13,10 @@ use std::process::Command;
 use std::sync::{Mutex, PoisonError};
 
 use accord_core::record::{Objective, TaskCommit, TaskState};
-use accord_core::{Error, JobKind, ObservedCommit, Persona, Result, WorkspaceInspector};
+use accord_core::{
+    Error, IntegrationOutcome, IntegrationRequest, JobKind, ObservedCommit, Persona, Result,
+    WorkspaceInspector,
+};
 use accord_provider::Access;
 use accord_worktree as wt;
 
@@ -269,6 +272,30 @@ pub(crate) fn prepare(
             } else {
                 repo.ensure_task(&ws.dir, &ws.branch, &base)
                     .map_err(|e| format!("task worktree: {e}"))?;
+                // The service moved the task onto a new base (its commit
+                // conflicted when the service merged the approved tasks):
+                // bring that base into the task branch.
+                let recorded = layout
+                    .read_task_base(obj, tid)
+                    .map_err(|e| format!("read task base: {}", e.message))?;
+                if !recorded.is_empty() && recorded != base {
+                    match wt::merge(
+                        &ws.dir,
+                        std::slice::from_ref(&base),
+                        &author_name(jc.persona, &jc.asg.provider),
+                        AUTHOR_EMAIL,
+                    ) {
+                        Ok(()) => {}
+                        Err(wt::Error::Conflict { files, .. }) => ws.conflicts.push(format!(
+                            "merging the new base {base} into your task branch conflicts in: {}; run `git merge {base}`, resolve the conflicts keeping the intent of both sides, and commit",
+                            files.join(", ")
+                        )),
+                        Err(e) => return Err(format!("merge new base into task worktree: {e}")),
+                    }
+                    layout
+                        .write_task_base(obj, tid, &base)
+                        .map_err(|e| format!("record task base: {}", e.message))?;
+                }
             }
             // The inspector reads the base from this file (it cannot read
             // the store).
@@ -376,7 +403,8 @@ pub(crate) fn prepare(
         | JobKind::Design
         | JobKind::Challenge
         | JobKind::Plan
-        | JobKind::PlanCheck => {
+        | JobKind::PlanCheck
+        | JobKind::Select => {
             ws.dir = layout.obj_dir(obj).join(format!("read-{}", jc.asg.id));
             ws.commit.clone_from(&base_head);
             ws.access = Access::ReadOnly;
@@ -617,6 +645,55 @@ impl WorkspaceInspector for Inspector {
             base: l.read_task_base(objective_id, task_id)?,
             head,
             branch: task_branch(objective_id, task_id),
+        })
+    }
+
+    fn integrate(&self, req: &IntegrationRequest) -> Result<IntegrationOutcome> {
+        let repo = wt::Repo::open(&req.repo_path).map_err(wt_err("open repository"))?;
+        let base_branch = if req.base_branch.is_empty() {
+            repo.current_branch()
+                .ok()
+                .flatten()
+                .unwrap_or_else(|| "HEAD".to_owned())
+        } else {
+            req.base_branch.clone()
+        };
+        let base_head = repo
+            .head(&base_branch)
+            .map_err(wt_err("resolve base branch"))?;
+        let obj = req.objective_id.as_str();
+        let dir = self.0.layout.integration_dir(obj);
+        let branch = integration_branch(obj);
+        repo.ensure_integration(&dir, &branch, &base_head)
+            .map_err(wt_err("integration worktree"))?;
+        for (task_id, commit) in &req.tasks {
+            match wt::merge(
+                &dir,
+                std::slice::from_ref(commit),
+                INTEGRATOR_AUTHOR,
+                AUTHOR_EMAIL,
+            ) {
+                Ok(()) => {}
+                Err(wt::Error::Conflict { files, .. }) => {
+                    let head = wt::head_of(&dir).map_err(wt_err("read integration HEAD"))?;
+                    return Ok(IntegrationOutcome::Conflict {
+                        task_id: task_id.clone(),
+                        commit: head,
+                        branch,
+                        detail: format!("Conflicting files: {}", files.join(", ")),
+                    });
+                }
+                Err(e) => {
+                    return Err(Error::internal(format!(
+                        "merge task {task_id} commit {commit}: {e}"
+                    )));
+                }
+            }
+        }
+        let head = wt::head_of(&dir).map_err(wt_err("read integration HEAD"))?;
+        Ok(IntegrationOutcome::Merged {
+            commit: head,
+            branch,
         })
     }
 

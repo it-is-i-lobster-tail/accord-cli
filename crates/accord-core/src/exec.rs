@@ -37,10 +37,15 @@ string_enum! {
         Integrator = "integrator",
         /// System tester, always a fresh session.
         Tester = "tester",
+        /// Judges an objective's difficulty so the selector can choose its
+        /// plan (`select` jobs).
+        Selector = "selector",
     }
 }
 
-/// The worker personas, in pipeline order (Go `model.AgentPersonas`).
+/// The worker personas of the phase roles, in pipeline order (Go
+/// `model.AgentPersonas`). The selector is an agent persona too but runs no
+/// phase.
 pub const AGENT_PERSONAS: [Persona; 8] = [
     Persona::Researcher,
     Persona::Architect,
@@ -56,6 +61,24 @@ impl Persona {
     /// Whether this is a worker persona (not the user or the coordinator).
     pub const fn is_agent(self) -> bool {
         !matches!(self, Persona::User | Persona::Coordinator)
+    }
+
+    /// The persona of a phase role: the phase kind (`research`, `design`,
+    /// `breakdown`, `implement`, `integrate`, `verify`; `select` for the
+    /// selector) and whether the agent checks the author's result.
+    pub fn of_role(kind: &str, checker: bool) -> Option<Persona> {
+        Some(match (kind, checker) {
+            ("research", false) => Persona::Researcher,
+            ("design", false) | ("breakdown", true) => Persona::Architect,
+            ("design", true) => Persona::Challenger,
+            ("breakdown", false) => Persona::Planner,
+            ("implement", false) => Persona::Implementer,
+            ("implement", true) => Persona::Reviewer,
+            ("integrate", false) => Persona::Integrator,
+            ("verify", false) => Persona::Tester,
+            ("select", false) => Persona::Selector,
+            _ => return None,
+        })
     }
 }
 
@@ -225,6 +248,10 @@ pub struct Assignment {
     pub persona: Persona,
     /// Subject (objective, task or candidate ID).
     pub subject_id: String,
+    /// The plan's agent name this assignment runs as (empty for assignments
+    /// made before plans).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub agent: String,
     /// Model profile name.
     pub profile: String,
     /// Provider name.
@@ -272,6 +299,8 @@ string_enum! {
         Integrate = "integrate",
         /// tester → evidence + findings.
         Verify = "verify",
+        /// selector → difficulty judgement for plan selection.
+        Select = "select",
     }
 }
 
@@ -288,6 +317,7 @@ impl JobKind {
             JobKind::Review => Persona::Reviewer,
             JobKind::Integrate => Persona::Integrator,
             JobKind::Verify => Persona::Tester,
+            JobKind::Select => Persona::Selector,
         }
     }
 

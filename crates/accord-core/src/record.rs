@@ -48,6 +48,8 @@ string_enum! {
         Candidate = "candidate",
         /// A user-accepted named gap.
         Exception = "exception",
+        /// A plan selection or override, with its source and rationale.
+        Decision = "decision",
     }
 }
 
@@ -69,6 +71,7 @@ impl Kind {
             Kind::Question => "q",
             Kind::Candidate => "cand",
             Kind::Exception => "exc",
+            Kind::Decision => "dec",
         }
     }
 
@@ -220,6 +223,8 @@ impl Ref {
 string_enum! {
     /// Where an objective is in the engineering loop.
     pub enum Phase("phase") {
+        /// The plan is being selected (selector job or user question).
+        Selecting = "selecting",
         /// Researcher writes the brief.
         Research = "research",
         /// Architect and challenger agree a baseline.
@@ -232,6 +237,8 @@ string_enum! {
         Integration = "integration",
         /// Tester records evidence.
         Verification = "verification",
+        /// Every phase is done; the plan's acceptance (the user) decides.
+        Acceptance = "acceptance",
         /// Finished.
         Done = "done",
     }
@@ -295,6 +302,82 @@ pub struct Objective {
     /// Merged over the service config for this objective.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub overrides: Option<ConfigOverrides>,
+    /// The resolved plan the objective runs (immutable until the next
+    /// re-plan). `None` with no `selection`: an objective created before
+    /// plans, which runs the built-in default (`full`, medium).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan: Option<ObjectivePlan>,
+    /// A plan selection in progress (selector job or user question).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selection: Option<PlanSelection>,
+}
+
+/// The resolved plan stored on an objective.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ObjectivePlan {
+    /// The `accord_plan::ResolvedPlan`, as JSON.
+    pub resolved: Value,
+    /// The configuration repository commit it was resolved from (empty for
+    /// the built-in configuration).
+    #[serde(default)]
+    pub config_commit: String,
+    /// The decision record that chose it.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub decision_id: String,
+}
+
+string_enum! {
+    /// What a pending plan selection waits for.
+    pub enum SelectionStage("selection stage") {
+        /// A `select` job (the selector agent judges the difficulty).
+        SelectorJob = "selector_job",
+        /// The user (a `plan_selection` question).
+        User = "user",
+    }
+}
+
+/// A plan selection in progress.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PlanSelection {
+    /// What it waits for.
+    pub stage: SelectionStage,
+    /// Why the user is asked (`choose` / `confirm`), for stage `user`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub reason: String,
+    /// The `accord_plan::ExplicitSelection` given at creation, as JSON.
+    #[serde(default)]
+    pub explicit: Value,
+    /// The plan the selector proposes (`accord_plan::ResolvedPlan`), for
+    /// stage `user`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proposal: Option<Value>,
+    /// The selector agent's report (`accord_plan::SelectorReport`), once
+    /// it ran.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub report: Option<Value>,
+    /// The selector agent's rationale, once it ran.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub rationale: String,
+    /// The matching project.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub project: String,
+    /// The selector agent's profile (`accord_plan::ResolvedProfile`), for
+    /// stage `selector_job`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selector_profile: Option<Value>,
+    /// The selector agent's instructions, for stage `selector_job`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub selector_instructions: String,
+    /// What the selector agent chooses between, for stage `selector_job`:
+    /// per difficulty, the plan the rules give and its optional phases.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub options: Option<Value>,
+    /// The configuration commit selection started from.
+    #[serde(default)]
+    pub config_commit: String,
+    /// Selection round (bumped by every restart, e.g. a re-plan).
+    #[serde(default)]
+    pub round: i64,
 }
 
 impl RecordData for Objective {
@@ -842,6 +925,15 @@ string_enum! {
         NoProgress = "no_progress",
         /// An implementer blocked a task; subject = task.
         TaskBlocked = "task_blocked",
+        /// The plan must be chosen or confirmed by the user; subject =
+        /// objective.
+        PlanSelection = "plan_selection",
+        /// A phase's accepted result awaits the user's approval
+        /// (`human.approve`); subject = `<phase id>:<record id>@<rev>`.
+        PhaseApproval = "phase_approval",
+        /// Every phase is done and the user accepts the result
+        /// (`acceptance: user`); subject = the result's signature.
+        Acceptance = "acceptance",
     }
 }
 
@@ -869,6 +961,15 @@ pub struct Answer {
     /// Free text.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub text: String,
+    /// Plan selection answers: the plan to run.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub plan: String,
+    /// Plan selection answers: the difficulty.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub difficulty: String,
+    /// Plan selection answers: phase ids to skip.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skip_phases: Option<Vec<String>>,
 }
 
 /// Escalates a material ambiguity to the user before dependent work.
@@ -1013,6 +1114,53 @@ impl RecordData for Exception {
     type State = ExceptionState;
 }
 
+// ---------------------------------------------------------------- decisions
+
+string_enum! {
+    /// Decision record states.
+    pub enum DecisionState("decision state") {
+        /// Recorded (decisions are history; a later one supersedes it).
+        Recorded = "recorded",
+    }
+}
+
+/// A plan selection or override, recorded so the board shows why an
+/// objective runs the way it does.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct Decision {
+    /// What was decided (`plan`).
+    #[serde(default)]
+    pub subject: String,
+    /// The plan chosen.
+    #[serde(default)]
+    pub plan: String,
+    /// The difficulty.
+    #[serde(default)]
+    pub difficulty: String,
+    /// Who chose (`user`, `project_default`, `selector_agent`, `rule`,
+    /// `default`).
+    #[serde(default)]
+    pub source: String,
+    /// Why.
+    #[serde(default)]
+    pub rationale: String,
+    /// Phase ids skipped.
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "null_default"
+    )]
+    pub skipped: Vec<String>,
+    /// The configuration commit.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub config_commit: String,
+}
+
+impl RecordData for Decision {
+    const KIND: Kind = Kind::Decision;
+    type State = DecisionState;
+}
+
 /// The state strings valid for `kind`, in declaration order.
 pub fn states_of(kind: Kind) -> &'static [&'static str] {
     match kind {
@@ -1029,5 +1177,6 @@ pub fn states_of(kind: Kind) -> &'static [&'static str] {
         Kind::Question => QuestionState::STRS,
         Kind::Candidate => CandidateState::STRS,
         Kind::Exception => ExceptionState::STRS,
+        Kind::Decision => DecisionState::STRS,
     }
 }

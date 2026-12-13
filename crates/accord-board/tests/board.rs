@@ -1096,6 +1096,7 @@ fn all_boards() -> Vec<(&'static str, Board)> {
         d.answer = Some(Answer {
             option_key: "b".into(),
             text: String::new(),
+            ..Default::default()
         })
     });
     f.question("q_2", &[]);

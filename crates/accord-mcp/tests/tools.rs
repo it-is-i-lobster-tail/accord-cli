@@ -49,6 +49,7 @@ const USER_TOOLS: &[&str] = &[
     "accord_report_finding",
     "accord_dismiss_finding",
     "accord_resolve_finding",
+    "accord_set_plan",
     "accord_control",
     "accord_backup",
     "accord_put_artifact",
@@ -86,6 +87,7 @@ fn fake_attempt(env: &Env, obj: &str, kind: JobKind, n: u32) -> (String, Identit
                 objective_id: obj.into(),
                 persona: per,
                 subject_id: format!("subject-{n}"),
+                agent: String::new(),
                 profile: "claude".into(),
                 provider: "claude".into(),
                 model: String::new(),
@@ -830,6 +832,14 @@ async fn play(env: &Env, obj: &str, c: &Claimed, commits: &mut u32) {
         .collect();
     let subject = c.job.subject_id.clone();
     let res = match c.job.kind {
+        JobKind::Select => {
+            Env::call(
+                &w,
+                "accord_select_plan",
+                json!({"difficulty": "medium", "rationale": "fake", "skip_phases": []}),
+            )
+            .await
+        }
         JobKind::Research => {
             Env::call(
                 &w,

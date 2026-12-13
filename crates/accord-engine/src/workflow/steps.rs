@@ -1,0 +1,1044 @@
+//! Plan-driven workflow steps the service takes itself: approvals where a
+//! plan has no check, the work plan where it has no breakdown, mechanical
+//! integration where it has no integrate phase, what happens when a check
+//! finds no accord (`on_no_accord`), and the user gates a plan adds
+//! (`human.approve`, `acceptance: user`).
+
+use accord_board::{Board, OPT_ACCEPT, OPT_APPROVE, OPT_REJECT};
+use accord_core::record::{
+    Approval, ApprovalState, BaselineState, BriefState, CandidateState, Escalation, Exception,
+    ExceptionState, Finding, FindingState, Kind, ObjectiveState, Plan, PlanState, Question,
+    QuestionOption, QuestionState, Ref, Route, Severity, Task, TaskCommit, TaskState, Verdict,
+};
+use accord_core::{IntegrationOutcome, IntegrationRequest, Persona, Record, Result};
+use accord_plan::{OnNoAccord, PhaseKind, ResolvedPhase};
+
+use super::{OPT_CONTINUE, OPT_STOP, answer_text};
+use crate::wtx::{COORDINATOR, Wtx};
+
+/// The rationale of approvals the service records where the plan has no
+/// check.
+pub const NO_CHECK: &str = "no check in plan";
+
+/// Title prefix of the finding a mechanical merge conflict opens.
+pub const MERGE_CONFLICT: &str = "Merge conflict";
+
+/// Resolution prefix of findings accepted when correction rounds ran out
+/// under `on_no_accord: accept`.
+pub const ACCEPTED_NO_ACCORD: &str = "accepted without accord";
+
+/// The option key of accepting the author's latest result.
+pub const OPT_ACCEPT_LATEST: &str = "accept";
+
+/// What a workflow step decided.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Step {
+    /// Records changed: re-derive.
+    Changed,
+    /// Reconcile the wanted jobs (later phases wait).
+    Wait,
+    /// Nothing to do and nothing to reconcile.
+    Stop,
+    /// This phase needs nothing; go on.
+    Next,
+}
+
+/// A check that ran out of rounds.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum NoAccord {
+    Design {
+        done: i64,
+        limit: i64,
+    },
+    Breakdown {
+        done: i64,
+        limit: i64,
+    },
+    Review {
+        task_id: String,
+        cycles: i64,
+        limit: i64,
+    },
+    Correction {
+        finding_id: String,
+        rounds: usize,
+        limit: i64,
+    },
+}
+
+impl NoAccord {
+    fn escalation(&self) -> Escalation {
+        match self {
+            NoAccord::Design { .. } => Escalation::DesignRounds,
+            NoAccord::Breakdown { .. } => Escalation::PlanRounds,
+            NoAccord::Review { .. } => Escalation::ReviewCycles,
+            NoAccord::Correction { .. } => Escalation::CorrectionRounds,
+        }
+    }
+
+    fn what(&self) -> &'static str {
+        match self {
+            NoAccord::Design { .. } => "design rounds",
+            NoAccord::Breakdown { .. } => "plan rounds",
+            NoAccord::Review { .. } => "review cycles",
+            NoAccord::Correction { .. } => "correction rounds",
+        }
+    }
+
+    fn limit(&self) -> i64 {
+        match self {
+            NoAccord::Design { limit, .. }
+            | NoAccord::Breakdown { limit, .. }
+            | NoAccord::Review { limit, .. }
+            | NoAccord::Correction { limit, .. } => *limit,
+        }
+    }
+}
+
+/// The options of a no-accord question: more rounds, accept the latest
+/// result, stop. Free text (no option) is guidance for the author and
+/// grants another round.
+pub(crate) fn no_accord_options(what: &str, n: i64) -> Vec<QuestionOption> {
+    vec![
+        QuestionOption {
+            key: OPT_CONTINUE.into(),
+            label: format!("Grant another {n} {what}"),
+            consequences: format!("Work continues; the limit is raised by {n} {what}."),
+        },
+        QuestionOption {
+            key: OPT_ACCEPT_LATEST.into(),
+            label: "Accept the author's latest result".into(),
+            consequences:
+                "The latest result counts as accepted; open objections are kept as non-blocking findings."
+                    .into(),
+        },
+        QuestionOption {
+            key: OPT_STOP.into(),
+            label: "Stop and cancel the objective".into(),
+            consequences:
+                "The objective is cancelled; queued work is cancelled and nothing further runs."
+                    .into(),
+        },
+    ]
+}
+
+fn approval_options(what: &str) -> Vec<QuestionOption> {
+    vec![
+        QuestionOption {
+            key: OPT_APPROVE.into(),
+            label: format!("Approve {what}"),
+            consequences: "Work moves on to the next phase.".into(),
+        },
+        QuestionOption {
+            key: OPT_REJECT.into(),
+            label: "Reject it".into(),
+            consequences:
+                "The phase is reopened; your answer text is handed to its author as guidance."
+                    .into(),
+        },
+    ]
+}
+
+impl Wtx<'_, '_> {
+    // ------------------------------------------------------------ approvals
+
+    /// Records an approval of `target` (at its current rev) by `per`
+    /// without an assignment: the coordinator where the plan has no check
+    /// or accepts a result, the user through an answer.
+    pub(crate) fn approve_as(
+        &mut self,
+        target: &Record,
+        commit: &str,
+        per: Persona,
+        rationale: &str,
+    ) -> Result<()> {
+        let appr = Approval {
+            target: target.to_ref(),
+            target_kind: target.kind,
+            candidate_commit: commit.to_owned(),
+            verdict: Verdict::Approve,
+            rationale: rationale.to_owned(),
+            conditions: Vec::new(),
+            persona: per,
+            provider: String::new(),
+            assignment_id: String::new(),
+        };
+        let id = self.derived_id(Kind::Approval.id_prefix());
+        let actor = if per == Persona::User {
+            "user"
+        } else {
+            COORDINATOR
+        };
+        self.create(
+            &id,
+            Kind::Approval,
+            "",
+            ApprovalState::Recorded.as_str(),
+            &appr,
+            actor,
+        )?;
+        Ok(())
+    }
+
+    /// Approves a work plan: the plan is approved and its planned tasks
+    /// become pending.
+    pub(crate) fn approve_plan(
+        &mut self,
+        b: &Board,
+        plan: &Record,
+        per: Persona,
+        rationale: &str,
+    ) -> Result<()> {
+        self.approve_as(plan, "", per, rationale)?;
+        self.set_state(&plan.id, PlanState::Approved.as_str(), COORDINATOR)?;
+        if let Some(p) = b.plan_by_id(&plan.id) {
+            for r in &p.data.tasks {
+                if b.task_by_id(&r.id)
+                    .is_some_and(|t| t.state == TaskState::Planned)
+                {
+                    self.set_state(&r.id, TaskState::Pending.as_str(), COORDINATOR)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    // ------------------------------------------------------------ no breakdown
+
+    /// Without a breakdown phase the service writes the work plan: one task
+    /// covering every active criterion, approved by the coordinator. A new
+    /// plan replaces it when criteria change. Returns whether it wrote one.
+    pub(crate) fn auto_plan(&mut self, b: &Board) -> Result<bool> {
+        let crits: Vec<String> = b
+            .active_criteria()
+            .iter()
+            .map(|c| c.rec.id.clone())
+            .collect();
+        if let Some(ap) = b.approved_plan() {
+            let covered = crits
+                .iter()
+                .all(|c| b.live_tasks().iter().any(|t| t.data.criteria.contains(c)));
+            if covered {
+                return Ok(false);
+            }
+            self.set_state(&ap.rec.id, PlanState::Superseded.as_str(), COORDINATOR)?;
+        }
+        let od = b.objective_data();
+        let round = b.latest_plan().map_or(1, |p| p.data.round + 1);
+        // A new design invalidates the work done against the old one.
+        let redesigned = b.binds_baseline()
+            && b.latest_plan().is_some_and(|lp| {
+                b.approved_baseline()
+                    .is_some_and(|bl| bl.rec.id != lp.data.baseline.id)
+            });
+        // Earlier service tasks are replaced (approved work stays in git).
+        let mut kept: Vec<Ref> = Vec::new();
+        for t in b.live_tasks() {
+            if !t.data.corrects_finding.is_empty() {
+                if redesigned {
+                    self.set_state(&t.rec.id, TaskState::Cancelled.as_str(), COORDINATOR)?;
+                }
+                continue;
+            }
+            if redesigned {
+                self.set_state(&t.rec.id, TaskState::Cancelled.as_str(), COORDINATOR)?;
+                continue;
+            }
+            if t.data.criteria.iter().all(|c| crits.contains(c)) && t.state == TaskState::Approved {
+                kept.push(t.rec.to_ref());
+            } else if t.state != TaskState::Approved {
+                self.set_state(&t.rec.id, TaskState::Cancelled.as_str(), COORDINATOR)?;
+            }
+        }
+        let missing: Vec<String> = crits
+            .iter()
+            .filter(|c| {
+                !kept.iter().any(|r| {
+                    b.task_by_id(&r.id)
+                        .is_some_and(|t| t.data.criteria.contains(c))
+                })
+            })
+            .cloned()
+            .collect();
+        if !missing.is_empty() || kept.is_empty() {
+            let task = Task {
+                title: od.title.clone(),
+                description: format!(
+                    "{}\n\n(The plan has no breakdown phase: this one task covers every criterion.)",
+                    od.description
+                ),
+                criteria: if kept.is_empty() {
+                    crits.clone()
+                } else {
+                    missing
+                },
+                tests: "Add or update tests that check every criterion this task covers.".into(),
+                ..Default::default()
+            };
+            let mut key = "work".to_owned();
+            let mut n = 2;
+            while self
+                .tx
+                .get_record_by_key(&self.obj_id, Kind::Task, &key)
+                .is_ok()
+            {
+                key = format!("work-{n}");
+                n += 1;
+            }
+            let id = self.derived_id(Kind::Task.id_prefix());
+            let tr = self.create(
+                &id,
+                Kind::Task,
+                &key,
+                TaskState::Planned.as_str(),
+                &task,
+                COORDINATOR,
+            )?;
+            kept.push(tr.to_ref());
+        }
+        let plan = Plan {
+            round,
+            baseline: b
+                .approved_baseline()
+                .map(|bl| bl.rec.to_ref())
+                .unwrap_or_default(),
+            tasks: kept,
+        };
+        let id = self.derived_id(Kind::Plan.id_prefix());
+        let pr = self.create(
+            &id,
+            Kind::Plan,
+            "",
+            PlanState::Proposed.as_str(),
+            &plan,
+            COORDINATOR,
+        )?;
+        let b2 = self.board()?;
+        self.approve_plan(&b2, &pr, Persona::Coordinator, "no breakdown in plan")?;
+        Ok(true)
+    }
+
+    // ------------------------------------------------------------ no integrate
+
+    /// Without an integrate phase the service merges the approved task
+    /// commits itself and records the candidate. A conflict becomes a
+    /// blocking finding on the conflicting task, which goes back to its
+    /// implementer on top of the commits merged before it.
+    pub(crate) fn mechanical_integration(&mut self, b: &Board) -> Result<Step> {
+        if b.current_candidate().is_some() {
+            return Ok(Step::Next);
+        }
+        let live = b.live_tasks();
+        if live.is_empty() || super::jobs::candidate_matches_live(b) {
+            return Ok(Step::Next);
+        }
+        let Some(insp) = self.eng.inspector() else {
+            self.blocked =
+                "the plan has no integrate phase and the service has no workspace to merge in"
+                    .to_owned();
+            return Ok(Step::Stop);
+        };
+        let ordered = crate::workflow::order_by_deps(&live);
+        let od = b.objective_data().clone();
+        let req = IntegrationRequest {
+            objective_id: self.obj_id.clone(),
+            repo_path: od.repo_path.clone(),
+            base_branch: od.base_branch.clone(),
+            tasks: ordered
+                .iter()
+                .map(|t| (t.rec.id.clone(), t.data.candidate_commit.clone()))
+                .collect(),
+        };
+        let env = accord_core::config::verification_env_name(od.overrides.as_ref()).to_owned();
+        let outcome = match insp.integrate(&req) {
+            Ok(o) => o,
+            Err(e) => {
+                self.blocked = format!("mechanical integration failed: {}", e.message);
+                return Ok(Step::Stop);
+            }
+        };
+        for c in b.candidates() {
+            if c.state != CandidateState::Superseded {
+                self.set_state(&c.rec.id, CandidateState::Superseded.as_str(), COORDINATOR)?;
+            }
+        }
+        let commits = |upto: Option<&str>| -> Vec<TaskCommit> {
+            ordered
+                .iter()
+                .take_while(|t| upto.is_none_or(|id| t.rec.id != id))
+                .map(|t| TaskCommit {
+                    task_id: t.rec.id.clone(),
+                    rev: t.rec.rev,
+                    commit: t.data.candidate_commit.clone(),
+                })
+                .collect()
+        };
+        let id = self.derived_id(Kind::Candidate.id_prefix());
+        match outcome {
+            IntegrationOutcome::Merged { commit, branch } => {
+                let cand = accord_core::record::Candidate {
+                    commit,
+                    branch,
+                    tasks: commits(None),
+                    build_command: String::new(),
+                    environment: env,
+                    build_result: accord_core::record::CheckResult::Pass,
+                    build_log: None,
+                    notes: "merged by the service (the plan has no integrate phase)".into(),
+                };
+                self.create(
+                    &id,
+                    Kind::Candidate,
+                    "",
+                    CandidateState::Built.as_str(),
+                    &cand,
+                    COORDINATOR,
+                )?;
+            }
+            IntegrationOutcome::Conflict {
+                task_id,
+                commit,
+                branch,
+                detail,
+            } => {
+                let cand = accord_core::record::Candidate {
+                    commit: commit.clone(),
+                    branch,
+                    tasks: commits(Some(&task_id)),
+                    build_command: String::new(),
+                    environment: env,
+                    build_result: accord_core::record::CheckResult::Fail,
+                    build_log: None,
+                    notes: format!("merging task {task_id} conflicted"),
+                };
+                let cr = self.create(
+                    &id,
+                    Kind::Candidate,
+                    "",
+                    CandidateState::BuildFailed.as_str(),
+                    &cand,
+                    COORDINATOR,
+                )?;
+                let title = b
+                    .task_by_id(&task_id)
+                    .map(|t| t.data.title.clone())
+                    .unwrap_or_default();
+                let f = Finding {
+                    title: format!("{MERGE_CONFLICT}: task {task_id} ({title:?})"),
+                    detail: format!(
+                        "Merging the task's commit on top of the other approved tasks ({commit}) conflicted. Rebase the task's work onto that commit and resolve the conflict.\n\n{detail}"
+                    ),
+                    route: Route::Code,
+                    severity: Severity::Blocking,
+                    criteria: Vec::new(),
+                    task_id: task_id.clone(),
+                    candidate_id: cr.id.clone(),
+                    source: COORDINATOR.to_owned(),
+                    corrective_task_id: task_id.clone(),
+                    question_id: String::new(),
+                    resolution: String::new(),
+                };
+                let fid = self.derived_id(Kind::Finding.id_prefix());
+                self.create(
+                    &fid,
+                    Kind::Finding,
+                    "",
+                    FindingState::Routed.as_str(),
+                    &f,
+                    COORDINATOR,
+                )?;
+                if let Some(t) = b.task_by_id(&task_id) {
+                    let mut d = t.data.clone();
+                    d.base_commit = commit;
+                    d.candidate_commit.clear();
+                    d.corrects_finding.clone_from(&fid);
+                    self.update(&task_id, TaskState::Implementing.as_str(), &d, COORDINATOR)?;
+                }
+            }
+        }
+        Ok(Step::Changed)
+    }
+
+    // ------------------------------------------------------------ no accord
+
+    /// A check ran out of rounds: the phase's `on_no_accord` decides.
+    pub(crate) fn no_accord(
+        &mut self,
+        b: &Board,
+        phase: &ResolvedPhase,
+        what: NoAccord,
+    ) -> Result<Step> {
+        let on = match what {
+            NoAccord::Correction { .. } => phase.on_no_accord.unwrap_or(OnNoAccord::AskHuman),
+            _ => phase
+                .check
+                .as_ref()
+                .map_or(OnNoAccord::AskHuman, |c| c.on_no_accord),
+        };
+        match on {
+            OnNoAccord::AskHuman => {
+                let q = self.no_accord_question(b, &what);
+                Ok(if self.escalate(b, q)? {
+                    Step::Changed
+                } else {
+                    Step::Stop
+                })
+            }
+            OnNoAccord::Fail => {
+                self.fail_objective(&format!(
+                    "{} exhausted in phase {} (on_no_accord: fail)",
+                    what.what(),
+                    phase.id
+                ))?;
+                Ok(Step::Changed)
+            }
+            OnNoAccord::Accept => {
+                self.accept_latest(b, &what, Persona::Coordinator, "")?;
+                Ok(Step::Changed)
+            }
+        }
+    }
+
+    fn no_accord_question(&self, _b: &Board, what: &NoAccord) -> Question {
+        let mut q = self.no_accord_question_text(what);
+        q.escalation = Some(what.escalation());
+        q
+    }
+
+    fn no_accord_question_text(&self, what: &NoAccord) -> Question {
+        let n = what.limit();
+        let options = no_accord_options(what.what(), n);
+        let guidance = " Answer with text alone to hand the author guidance for another round.";
+        match what {
+            NoAccord::Design { done, .. } => Question {
+                title: "Design rounds exhausted".into(),
+                context: format!(
+                    "The architect and challenger have not converged after {done} design rounds. Both positions are in the design and decisions views.{guidance}"
+                ),
+                options,
+                recommendation: "Read the latest challenge; continue if the disagreement looks resolvable, otherwise stop.".into(),
+                escalation: Some(Escalation::DesignRounds),
+                subject_id: self.obj_id.clone(),
+                ..Default::default()
+            },
+            NoAccord::Breakdown { done, .. } => Question {
+                title: "Plan rounds exhausted".into(),
+                context: format!(
+                    "The planner and architect have not agreed on a plan after {done} rounds.{guidance}"
+                ),
+                options,
+                recommendation: "Read the architect's latest challenge; continue if it looks resolvable.".into(),
+                escalation: Some(Escalation::PlanRounds),
+                subject_id: self.obj_id.clone(),
+                ..Default::default()
+            },
+            NoAccord::Review { task_id, cycles, .. } => Question {
+                title: format!("Task {task_id} reached its review-cycle limit"),
+                context: format!(
+                    "Task {task_id} has been challenged in review {cycles} times. The latest dissent is in the decisions view.{guidance}"
+                ),
+                options,
+                recommendation: "Read the reviewer's latest challenge; continue if the remaining disagreement looks resolvable.".into(),
+                escalation: Some(Escalation::ReviewCycles),
+                subject_id: task_id.clone(),
+                ..Default::default()
+            },
+            NoAccord::Correction {
+                finding_id, rounds, ..
+            } => Question {
+                title: "Correction rounds exhausted".into(),
+                context: format!(
+                    "Verification has sent work back for correction {rounds} times; finding {finding_id} needs another round. Accepting the latest result records an exception for the failing criteria.{guidance}"
+                ),
+                options,
+                recommendation: "Look at the failing criteria in the acceptance view; continue if the failures look fixable, or accept an exception.".into(),
+                escalation: Some(Escalation::CorrectionRounds),
+                subject_id: self.obj_id.clone(),
+                ..Default::default()
+            },
+        }
+    }
+
+    /// Fails the objective (sticky until a job is retried).
+    pub(crate) fn fail_objective(&mut self, reason: &str) -> Result<()> {
+        let reason = reason.to_owned();
+        let why = format!("objective failed: {reason}");
+        self.set_objective(Some(ObjectiveState::Failed), COORDINATOR, |o| {
+            o.status_reason = reason;
+        })?;
+        self.cancel_queued_jobs(&why)
+    }
+
+    /// Accepts the author's latest result after a check found no accord:
+    /// the coordinator (`on_no_accord: accept`) or the user (an answer)
+    /// approves it, and the open objections become non-blocking findings.
+    /// For corrections only the user can accept: failing criteria are
+    /// covered by an exception; automatically the findings are set aside
+    /// but failing criteria still block (agreement never overrides a
+    /// failing check).
+    pub(crate) fn accept_latest(
+        &mut self,
+        b: &Board,
+        what: &NoAccord,
+        per: Persona,
+        note: &str,
+    ) -> Result<()> {
+        let who = if per == Persona::User {
+            "the user"
+        } else {
+            "the coordinator (on_no_accord: accept)"
+        };
+        let why = format!("accepted by {who} after the {} ran out{note}", what.what());
+        match what {
+            NoAccord::Design { .. } => {
+                let Some(lb) = b.latest_baseline() else {
+                    return Ok(());
+                };
+                if !matches!(
+                    lb.state,
+                    BaselineState::Proposed | BaselineState::Challenged
+                ) {
+                    return Ok(());
+                }
+                self.objections(b, &lb.rec.id, Route::Interface, "")?;
+                self.approve_as(&lb.rec, "", per, &why)?;
+                self.set_state(&lb.rec.id, BaselineState::Approved.as_str(), COORDINATOR)?;
+            }
+            NoAccord::Breakdown { .. } => {
+                let Some(lp) = b.latest_plan() else {
+                    return Ok(());
+                };
+                if !matches!(lp.state, PlanState::Proposed | PlanState::Challenged) {
+                    return Ok(());
+                }
+                self.objections(b, &lp.rec.id, Route::Interface, "")?;
+                let rec = lp.rec.clone();
+                self.approve_plan(b, &rec, per, &why)?;
+            }
+            NoAccord::Review { task_id, .. } => {
+                let Some(t) = b.task_by_id(task_id) else {
+                    return Ok(());
+                };
+                if t.data.candidate_commit.is_empty() {
+                    return Ok(());
+                }
+                self.objections(b, task_id, Route::Code, task_id)?;
+                let commit = t.data.candidate_commit.clone();
+                let rec = t.rec.clone();
+                self.approve_as(&rec, &commit, per, &why)?;
+                self.set_state(task_id, TaskState::Approved.as_str(), COORDINATOR)?;
+            }
+            NoAccord::Correction { finding_id, .. } => {
+                if per == Persona::User {
+                    let criteria: Vec<String> = b
+                        .acceptance()
+                        .into_iter()
+                        .filter(|c| {
+                            c.required
+                                && c.status != accord_board::CriterionStatus::Satisfied
+                                && !c.excepted
+                        })
+                        .map(|c| c.criterion_id)
+                        .collect();
+                    let findings: Vec<String> = b
+                        .blocking_findings()
+                        .iter()
+                        .filter(|f| b.exception_covering(&f.rec.id).is_none())
+                        .map(|f| f.rec.id.clone())
+                        .collect();
+                    if criteria.is_empty() && findings.is_empty() {
+                        return Ok(());
+                    }
+                    let ex = Exception {
+                        criteria,
+                        findings: findings.clone(),
+                        rationale: why,
+                    };
+                    let id = self.derived_id(Kind::Exception.id_prefix());
+                    self.create(
+                        &id,
+                        Kind::Exception,
+                        "",
+                        ExceptionState::Accepted.as_str(),
+                        &ex,
+                        "user",
+                    )?;
+                    for fid in &findings {
+                        if let Some(f) = b.finding_by_id(fid)
+                            && f.state == FindingState::Routed
+                            && !f.data.corrective_task_id.is_empty()
+                        {
+                            self.retire_finding_work(&f.data.corrective_task_id, "")?;
+                        }
+                    }
+                } else if let Some(f) = b.finding_by_id(finding_id) {
+                    // Still blocking in kind (so no duplicate is derived),
+                    // but set aside; failing criteria keep blocking.
+                    let mut d = f.data.clone();
+                    d.resolution = format!(
+                        "{ACCEPTED_NO_ACCORD}: {why}; a failing check still blocks completion"
+                    );
+                    self.update(finding_id, FindingState::Accepted.as_str(), &d, COORDINATOR)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Records the checker's latest objections to `target` as non-blocking
+    /// findings.
+    fn objections(&mut self, b: &Board, target: &str, route: Route, task_id: &str) -> Result<()> {
+        let latest = b
+            .approvals_for(target)
+            .into_iter()
+            .filter(|a| a.data.verdict == Verdict::Challenge)
+            .max_by(|x, y| {
+                x.rec
+                    .created_at
+                    .cmp(&y.rec.created_at)
+                    .then_with(|| x.rec.id.cmp(&y.rec.id))
+            });
+        let Some(a) = latest else {
+            return Ok(());
+        };
+        let mut detail = a.data.rationale.clone();
+        for c in &a.data.conditions {
+            detail.push_str("\n- ");
+            detail.push_str(c);
+        }
+        let f = Finding {
+            title: format!("Open objection to {target} (accepted without accord)"),
+            detail,
+            route,
+            severity: Severity::NonBlocking,
+            criteria: Vec::new(),
+            task_id: task_id.to_owned(),
+            candidate_id: String::new(),
+            source: COORDINATOR.to_owned(),
+            corrective_task_id: String::new(),
+            question_id: String::new(),
+            resolution: String::new(),
+        };
+        let id = self.derived_id(Kind::Finding.id_prefix());
+        self.create(
+            &id,
+            Kind::Finding,
+            "",
+            FindingState::Open.as_str(),
+            &f,
+            COORDINATOR,
+        )?;
+        Ok(())
+    }
+
+    // ------------------------------------------------------------ user gates
+
+    /// With `human.approve`, raises the approval questions for the phase's
+    /// accepted result.
+    pub(crate) fn gate(&mut self, b: &Board, phase: &ResolvedPhase) -> Result<Step> {
+        if !phase.human_approve {
+            return Ok(Step::Next);
+        }
+        let mut asked = false;
+        for s in b.approval_subjects(phase) {
+            if b.user_answered(Escalation::PhaseApproval, &s, OPT_APPROVE) {
+                continue;
+            }
+            asked |= self.ask_phase_approval(b, phase, &s, Vec::new())?;
+        }
+        Ok(if asked { Step::Changed } else { Step::Stop })
+    }
+
+    /// Raises one `phase_approval` question (once per subject).
+    pub(crate) fn ask_phase_approval(
+        &mut self,
+        b: &Board,
+        phase: &ResolvedPhase,
+        subject: &str,
+        blocks: Vec<String>,
+    ) -> Result<bool> {
+        if b.user_answered(Escalation::PhaseApproval, subject, OPT_APPROVE)
+            || b.user_answered(Escalation::PhaseApproval, subject, OPT_REJECT)
+        {
+            return Ok(false);
+        }
+        let what = subject.split_once(':').map_or(subject, |(_, r)| r);
+        let q = Question {
+            title: format!("Approve the result of phase {}", phase.id),
+            context: format!(
+                "The plan asks you to approve the {} phase's accepted result before work moves on: {what}. Reject with text to reopen the phase with your text as guidance.",
+                phase.kind
+            ),
+            options: approval_options(what),
+            recommendation: "Review the result in the board views, then approve or reject.".into(),
+            blocks,
+            escalation: Some(Escalation::PhaseApproval),
+            subject_id: subject.to_owned(),
+            ..Default::default()
+        };
+        self.escalate(b, q)
+    }
+
+    /// With `acceptance: user`, asks the user to accept the result once
+    /// every phase is done.
+    pub(crate) fn acceptance_step(&mut self, b: &Board) -> Result<bool> {
+        if b.acceptance_mode() != accord_plan::Acceptance::User || b.user_accepted() {
+            return Ok(false);
+        }
+        let (_, gaps) = b.readiness();
+        if gaps.iter().any(|g| {
+            g.kind != accord_board::GapKind::Acceptance
+                && !(g.exceptable && g.exception_id.is_some())
+        }) {
+            return Ok(false);
+        }
+        let Some(subject) = b.acceptance_subject() else {
+            return Ok(false);
+        };
+        if b.user_answered(Escalation::Acceptance, &subject, OPT_REJECT) {
+            return Ok(false);
+        }
+        let what = subject.split_once(':').map_or(subject.as_str(), |(_, r)| r);
+        let q = Question {
+            title: "Accept the result".into(),
+            context: format!(
+                "Every phase of the plan is done; the plan's acceptance is yours. The result is {what}. Reject with text to reopen the last authoring phase with your text as guidance."
+            ),
+            options: vec![
+                QuestionOption {
+                    key: OPT_ACCEPT.into(),
+                    label: "Accept the result".into(),
+                    consequences: "The objective completes.".into(),
+                },
+                QuestionOption {
+                    key: OPT_REJECT.into(),
+                    label: "Reject it".into(),
+                    consequences:
+                        "The last authoring phase is reopened with your answer text as guidance."
+                            .into(),
+                },
+            ],
+            recommendation: "Try the result, then accept or reject.".into(),
+            escalation: Some(Escalation::Acceptance),
+            subject_id: subject.clone(),
+            ..Default::default()
+        };
+        self.escalate(b, q)
+    }
+
+    /// Applies a `phase_approval` answer: a rejection reopens the phase.
+    pub(crate) fn on_phase_approval(&mut self, q: &Question, qid: &str) -> Result<()> {
+        let key = q
+            .answer
+            .as_ref()
+            .map(|a| a.option_key.as_str())
+            .unwrap_or_default();
+        if key != OPT_REJECT {
+            return Ok(());
+        }
+        let b = self.board()?;
+        let Some((phase_id, rest)) = q.subject_id.split_once(':') else {
+            return Ok(());
+        };
+        let Some(phase) = b.plan().and_then(|p| p.phase_by_id(phase_id)).cloned() else {
+            return Ok(());
+        };
+        let record = rest.split_once('@').map_or(rest, |(r, _)| r).to_owned();
+        self.reopen(
+            &b,
+            &phase,
+            &record,
+            &format!("rejected by the user at question {qid}: {}", answer_text(q)),
+        )
+    }
+
+    /// Applies an `acceptance` answer: a rejection reopens the last
+    /// authoring phase.
+    pub(crate) fn on_acceptance(&mut self, q: &Question, qid: &str) -> Result<()> {
+        let key = q
+            .answer
+            .as_ref()
+            .map(|a| a.option_key.as_str())
+            .unwrap_or_default();
+        if key != OPT_REJECT {
+            return Ok(());
+        }
+        let b = self.board()?;
+        let Some(plan) = b.plan().cloned() else {
+            return Ok(());
+        };
+        let Some(phase) = plan
+            .phases
+            .iter()
+            .rev()
+            .find(|p| p.kind <= PhaseKind::Implement)
+            .cloned()
+        else {
+            return Ok(());
+        };
+        let record = match phase.kind {
+            PhaseKind::Research => b.brief().map(|x| x.rec.id.clone()),
+            PhaseKind::Design => b.approved_baseline().map(|x| x.rec.id.clone()),
+            PhaseKind::Breakdown => b.approved_plan().map(|x| x.rec.id.clone()),
+            _ => b.current_candidate().map(|x| x.rec.id.clone()),
+        }
+        .unwrap_or_default();
+        self.reopen(
+            &b,
+            &phase,
+            &record,
+            &format!("rejected by the user at question {qid}: {}", answer_text(q)),
+        )
+    }
+
+    /// Reopens `phase` after the user rejected its result `record`; the
+    /// answer reaches the author as guidance (job inputs carry answers).
+    fn reopen(&mut self, b: &Board, phase: &ResolvedPhase, record: &str, why: &str) -> Result<()> {
+        match phase.kind {
+            PhaseKind::Research => {
+                if let Some(br) = b.brief()
+                    && br.state == BriefState::Current
+                {
+                    self.set_state(&br.rec.id, BriefState::Invalidated.as_str(), COORDINATOR)?;
+                }
+            }
+            PhaseKind::Design => self.supersede_design(b)?,
+            PhaseKind::Breakdown => {
+                for p in b.plans() {
+                    if p.state != PlanState::Superseded {
+                        self.set_state(&p.rec.id, PlanState::Superseded.as_str(), COORDINATOR)?;
+                    }
+                }
+            }
+            PhaseKind::Implement => {
+                if let Some(t) = b.task_by_id(record) {
+                    if t.state == TaskState::Approved {
+                        self.set_state(record, TaskState::Implementing.as_str(), COORDINATOR)?;
+                    }
+                } else {
+                    // The whole result (acceptance): corrective work on the
+                    // current candidate.
+                    let f = Finding {
+                        title: "The user rejected the result".into(),
+                        detail: why.to_owned(),
+                        route: Route::Code,
+                        severity: Severity::Blocking,
+                        criteria: Vec::new(),
+                        task_id: String::new(),
+                        candidate_id: record.to_owned(),
+                        source: COORDINATOR.to_owned(),
+                        corrective_task_id: String::new(),
+                        question_id: String::new(),
+                        resolution: String::new(),
+                    };
+                    let id = self.derived_id(Kind::Finding.id_prefix());
+                    self.create(
+                        &id,
+                        Kind::Finding,
+                        "",
+                        FindingState::Open.as_str(),
+                        &f,
+                        COORDINATOR,
+                    )?;
+                }
+            }
+            PhaseKind::Integrate => {
+                if let Some(c) = b.candidate_by_id(record)
+                    && c.state != CandidateState::Superseded
+                {
+                    self.set_state(record, CandidateState::Superseded.as_str(), COORDINATOR)?;
+                }
+            }
+            PhaseKind::Verify => {
+                let f = Finding {
+                    title: "The user rejected the verified result".into(),
+                    detail: why.to_owned(),
+                    route: Route::Code,
+                    severity: Severity::Blocking,
+                    criteria: Vec::new(),
+                    task_id: String::new(),
+                    candidate_id: record.to_owned(),
+                    source: COORDINATOR.to_owned(),
+                    corrective_task_id: String::new(),
+                    question_id: String::new(),
+                    resolution: String::new(),
+                };
+                let id = self.derived_id(Kind::Finding.id_prefix());
+                self.create(
+                    &id,
+                    Kind::Finding,
+                    "",
+                    FindingState::Open.as_str(),
+                    &f,
+                    COORDINATOR,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Applies a no-accord answer other than stop: `accept` accepts the
+    /// latest result; `continue` and guidance grant rounds (counted by
+    /// `grants`).
+    pub(crate) fn on_no_accord_answer(&mut self, q: &Question) -> Result<()> {
+        let Some(a) = &q.answer else {
+            return Ok(());
+        };
+        let b = self.board()?;
+        let note = if a.text.is_empty() {
+            String::new()
+        } else {
+            format!(": {}", a.text)
+        };
+        let what = match q.escalation {
+            Some(Escalation::DesignRounds) => NoAccord::Design { done: 0, limit: 0 },
+            Some(Escalation::PlanRounds) => NoAccord::Breakdown { done: 0, limit: 0 },
+            Some(Escalation::ReviewCycles) => NoAccord::Review {
+                task_id: q.subject_id.clone(),
+                cycles: 0,
+                limit: 0,
+            },
+            Some(Escalation::CorrectionRounds) => NoAccord::Correction {
+                finding_id: String::new(),
+                rounds: 0,
+                limit: 0,
+            },
+            _ => return Ok(()),
+        };
+        if a.option_key == OPT_ACCEPT_LATEST {
+            return self.accept_latest(&b, &what, Persona::User, &note);
+        }
+        if let NoAccord::Review { task_id, .. } = &what
+            && let Ok(t) = self.tx.get_record(task_id)
+            && t.state == TaskState::Escalated.as_str()
+        {
+            self.set_state(&t.id, TaskState::Implementing.as_str(), COORDINATOR)?;
+        }
+        Ok(())
+    }
+
+    /// Whether the objective is stuck because correction rounds ran out
+    /// under `on_no_accord: accept` while required criteria still fail.
+    pub(crate) fn stuck_after_accept(&self, b: &Board) -> bool {
+        b.findings().iter().any(|f| {
+            f.state == FindingState::Accepted && f.data.resolution.starts_with(ACCEPTED_NO_ACCORD)
+        }) && b
+            .acceptance()
+            .iter()
+            .any(|c| c.required && c.status == accord_board::CriterionStatus::Failed && !c.excepted)
+    }
+
+    /// Withdraws open questions of `esc`.
+    pub(crate) fn withdraw_questions(&mut self, esc: Escalation) -> Result<()> {
+        for r in self.tx.list_records(&self.obj_id, &[Kind::Question])? {
+            if r.state != QuestionState::Open.as_str() {
+                continue;
+            }
+            let q = r.decode::<Question>()?;
+            if q.escalation == Some(esc) {
+                self.set_state(&r.id, QuestionState::Withdrawn.as_str(), COORDINATOR)?;
+            }
+        }
+        Ok(())
+    }
+}

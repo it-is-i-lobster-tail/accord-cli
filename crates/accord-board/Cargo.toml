@@ -8,6 +8,7 @@ publish.workspace = true
 
 [dependencies]
 accord-core = { path = "../accord-core" }
+accord-plan = { path = "../accord-plan" }
 serde = { workspace = true }
 serde_json = { workspace = true }
 

@@ -97,6 +97,7 @@ fn architect_question_with_baseline_revisits_design() {
         Answer {
             option_key: "eq".into(),
             text: "use equals".into(),
+            ..Default::default()
         },
     );
     assert_eq!(
@@ -198,6 +199,7 @@ fn challenger_question_with_approval_flows_downstream() {
         Answer {
             option_key: "colon".into(),
             text: "no quirks".into(),
+            ..Default::default()
         },
     );
     let q = h.queued();

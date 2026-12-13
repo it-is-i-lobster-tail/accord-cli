@@ -1,11 +1,10 @@
 //! Configuration: defaults, loading, merging, validation, overrides and
 //! data-directory files.
 
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use accord_core::config::*;
-use accord_core::{Code, Duration, Persona};
+use accord_core::{Code, Duration};
 use serde_json::json;
 
 fn env<'a>(vars: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + 'a {
@@ -64,16 +63,6 @@ fn defaults_equal_go_default_config() {
             "codex": {"kind": "codex", "binary": "codex"}
         },
         "profiles": {"claude": {"provider": "claude"}, "codex": {"provider": "codex"}},
-        "roles": {
-            "researcher": {"selection": "fixed", "profiles": [{"profile": "claude"}]},
-            "architect": {"selection": "fixed", "profiles": [{"profile": "claude"}]},
-            "challenger": {"selection": "random", "profiles": [{"profile": "claude"}, {"profile": "codex"}]},
-            "planner": {"selection": "fixed", "profiles": [{"profile": "claude"}]},
-            "implementer": {"selection": "random", "profiles": [{"profile": "claude"}, {"profile": "codex"}]},
-            "reviewer": {"selection": "random", "profiles": [{"profile": "claude"}, {"profile": "codex"}]},
-            "integrator": {"selection": "fixed", "profiles": [{"profile": "claude"}]},
-            "tester": {"selection": "random", "profiles": [{"profile": "claude"}, {"profile": "codex"}]}
-        },
         "limits": {
             "max_design_rounds": 4, "max_plan_rounds": 3, "max_review_cycles": 4,
             "max_correction_rounds": 3, "max_attempts_per_job": 3, "max_concurrent_jobs": 3,
@@ -114,11 +103,7 @@ fn load_merge_and_unknown() {
     assert_eq!(cfg.limits.retry_backoff_base, Duration::from_secs(15));
     assert!(cfg.profiles.contains_key("claude"), "default profile lost");
     assert_eq!(cfg.profiles["opus"].model, "opus");
-    assert_eq!(cfg.roles[&Persona::Architect].profiles[0].profile, "opus");
-    assert_eq!(
-        cfg.roles[&Persona::Implementer].selection,
-        Selection::Random
-    );
+    // `roles` moved to plans; a legacy entry is accepted and ignored.
     cfg.validate().unwrap();
 
     std::fs::write(config_path(dir.path()), r#"{"limitz":{}}"#).unwrap();
@@ -173,14 +158,6 @@ fn merge_rules() {
         (
             br#"{"providers":{"x":{"kind":"gemini"}}}"#,
             r#"unknown provider kind "gemini""#,
-        ),
-        (
-            br#"{"roles":{"tester":{"selection":"sometimes","profiles":[]}}}"#,
-            r#"unknown selection "sometimes""#,
-        ),
-        (
-            br#"{"roles":{"wizard":{"selection":"fixed","profiles":[]}}}"#,
-            r#"unknown persona "wizard""#,
         ),
         (
             br#"{"limits":{"job_timeout":"10 minutes"}}"#,
@@ -238,18 +215,6 @@ fn validate() {
         },
     );
     cfg.profiles.insert("empty".into(), ModelProfile::default());
-    cfg.roles.insert(
-        Persona::Tester,
-        RoleConfig {
-            selection: Selection::Weighted,
-            profiles: vec![WeightedProfile {
-                profile: "ghost".into(),
-                weight: -1.0,
-            }],
-        },
-    );
-    cfg.roles.insert(Persona::User, RoleConfig::fixed("claude"));
-    cfg.roles.remove(&Persona::Planner);
     cfg.limits.max_concurrent_jobs = 0;
     cfg.limits.max_objective_cost_usd = -1.0;
     cfg.limits.retry_backoff_base = Duration::ZERO;
@@ -259,10 +224,6 @@ fn validate() {
     for want in [
         r#"profile "bad": provider "nope" does not exist"#,
         r#"profile "empty": provider is required"#,
-        r#"role "planner": not configured"#,
-        r#"role "tester": profile "ghost" does not exist"#,
-        r#"role "tester": profile "ghost": weight must be >= 0"#,
-        r#"role "user": unknown persona"#,
         "limits.max_concurrent_jobs must be > 0",
         "limits.max_objective_cost_usd must be >= 0",
         "limits.retry_backoff_base must be > 0",
@@ -280,21 +241,6 @@ fn validate() {
             .message
             .contains("no providers configured")
     );
-    let mut empty_role = Config::default();
-    empty_role.roles.insert(
-        Persona::Reviewer,
-        RoleConfig {
-            selection: Selection::Random,
-            profiles: vec![],
-        },
-    );
-    assert!(
-        empty_role
-            .validate()
-            .unwrap_err()
-            .message
-            .contains(r#"role "reviewer": at least one profile is required"#)
-    );
     let mut neg = Config::default();
     neg.limits.lease_duration = Duration::from_secs(-1);
     assert!(
@@ -309,7 +255,6 @@ fn validate() {
 fn resolve() {
     let cfg = Config::default();
     let ov = ConfigOverrides {
-        roles: BTreeMap::from([(Persona::Implementer, RoleConfig::fixed("codex"))]),
         limits: Some(Limits {
             max_review_cycles: 1,
             job_timeout: Duration::from_mins(1),
@@ -319,17 +264,11 @@ fn resolve() {
         verification_env: String::new(),
     };
     let got = cfg.resolve(Some(&ov));
-    assert_eq!(got.roles[&Persona::Implementer].selection, Selection::Fixed);
     assert_eq!(got.limits.max_review_cycles, 1);
     assert_eq!(got.limits.max_design_rounds, 4);
     assert_eq!(got.limits.job_timeout, Duration::from_mins(1));
     assert_eq!(got.limits.retry_backoff_base, Duration::from_millis(10));
     assert_eq!(got.limits.retry_backoff_max, Duration::from_mins(5));
-    assert_eq!(
-        cfg.roles[&Persona::Implementer].selection,
-        Selection::Random,
-        "input mutated"
-    );
     assert_eq!(cfg.limits.max_review_cycles, 4, "input mutated");
     assert_eq!(cfg.resolve(None), cfg);
     cfg.validate_overrides(Some(&ov)).unwrap();
@@ -347,7 +286,6 @@ fn resolve() {
 fn validate_overrides() {
     let cfg = Config::default();
     let ov = ConfigOverrides {
-        roles: BTreeMap::from([(Persona::Reviewer, RoleConfig::fixed("ghost"))]),
         limits: Some(Limits {
             max_plan_rounds: -1,
             ..Default::default()
@@ -357,7 +295,7 @@ fn validate_overrides() {
     let e = cfg.validate_overrides(Some(&ov)).unwrap_err();
     assert_eq!(
         e.message,
-        r#"config overrides: overrides.limits.max_plan_rounds must be > 0; role "reviewer": profile "ghost" does not exist; verification_env "ci" does not exist"#
+        r#"config overrides: overrides.limits.max_plan_rounds must be > 0; verification_env "ci" does not exist"#
     );
 }
 

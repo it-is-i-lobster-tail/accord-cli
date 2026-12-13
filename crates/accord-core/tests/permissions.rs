@@ -52,6 +52,9 @@ fn matrix_equals_go_table() {
         ("job.retry", vec![User]),
         // New in the Rust port.
         ("verify.complete", vec![Tester]),
+        // Plans (docs/PLANS.md).
+        ("plan.select", vec![Selector]),
+        ("objective.set_plan", vec![User]),
     ];
     assert_eq!(go.len(), Op::ALL.len());
     for (name, want) in go {

@@ -15,22 +15,7 @@ use serde_json::{Map, Value};
 
 use crate::duration::Duration;
 use crate::error::{Error, Result};
-use crate::exec::{AGENT_PERSONAS, Persona};
-use crate::json::{decode_strict, is_false, is_zero_f64, null_default};
-
-string_enum! {
-    /// How a model profile is chosen for a persona.
-    pub enum Selection("selection") {
-        /// Always `profiles[0]`.
-        Fixed = "fixed",
-        /// Ask the user (question with escalation `manual_model`).
-        Manual = "manual",
-        /// Uniform over `profiles`.
-        Random = "random",
-        /// Weighted over `profiles`.
-        Weighted = "weighted",
-    }
-}
+use crate::json::{decode_strict, is_false, null_default};
 
 string_enum! {
     /// Which adapter launches a provider.
@@ -63,52 +48,6 @@ pub struct ModelProfile {
         deserialize_with = "null_default"
     )]
     pub args: Vec<String>,
-}
-
-/// A profile choice with a weight.
-#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
-pub struct WeightedProfile {
-    /// Key into [`Config::profiles`].
-    #[serde(default)]
-    pub profile: String,
-    /// Weight for `weighted` selection; 0 (absent) means 1.
-    #[serde(default, skip_serializing_if = "is_zero_f64")]
-    pub weight: f64,
-}
-
-impl WeightedProfile {
-    /// A profile with the default weight.
-    pub fn new(profile: impl Into<String>) -> Self {
-        WeightedProfile {
-            profile: profile.into(),
-            weight: 0.0,
-        }
-    }
-
-    /// The weight used for selection: `weight`, or 1 when not positive.
-    pub fn effective_weight(&self) -> f64 {
-        if self.weight <= 0.0 { 1.0 } else { self.weight }
-    }
-}
-
-/// How a persona's model profile is chosen.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct RoleConfig {
-    /// Selection rule.
-    pub selection: Selection,
-    /// Candidate profiles (at least one).
-    #[serde(default, deserialize_with = "null_default")]
-    pub profiles: Vec<WeightedProfile>,
-}
-
-impl RoleConfig {
-    /// `fixed` selection of one profile.
-    pub fn fixed(profile: impl Into<String>) -> Self {
-        RoleConfig {
-            selection: Selection::Fixed,
-            profiles: vec![WeightedProfile::new(profile)],
-        }
-    }
 }
 
 /// How to launch a provider CLI.
@@ -226,9 +165,6 @@ pub struct Config {
     /// Model profiles by name.
     #[serde(default, deserialize_with = "null_default")]
     pub profiles: BTreeMap<String, ModelProfile>,
-    /// Role configuration per persona.
-    #[serde(default, deserialize_with = "null_default")]
-    pub roles: BTreeMap<Persona, RoleConfig>,
     /// Limits.
     #[serde(default)]
     pub limits: Limits,
@@ -249,13 +185,6 @@ pub struct Config {
 /// Per-objective overrides; absent/zero fields inherit.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct ConfigOverrides {
-    /// Replaces the whole role config per persona.
-    #[serde(
-        default,
-        skip_serializing_if = "BTreeMap::is_empty",
-        deserialize_with = "null_default"
-    )]
-    pub roles: BTreeMap<Persona, RoleConfig>,
     /// Non-zero fields override.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limits: Option<Limits>,
@@ -268,18 +197,10 @@ pub struct ConfigOverrides {
 pub const DEFAULT_VERIFICATION_ENV: &str = "default";
 
 impl Default for Config {
-    /// The documented defaults (Go `model.DefaultConfig`): architect stable
-    /// per objective, implementer chosen randomly between Claude and Codex
-    /// once per task, the other provider reviews.
+    /// The documented defaults (Go `model.DefaultConfig`): providers and
+    /// profiles `claude` and `codex`. Which profile each agent runs is the
+    /// plan's choice (docs/PLANS.md).
     fn default() -> Self {
-        let both = vec![
-            WeightedProfile::new("claude"),
-            WeightedProfile::new("codex"),
-        ];
-        let random = RoleConfig {
-            selection: Selection::Random,
-            profiles: both,
-        };
         let provider = |kind, binary: &str| ProviderConfig {
             kind,
             binary: binary.into(),
@@ -298,18 +219,6 @@ impl Default for Config {
             profiles: BTreeMap::from([
                 ("claude".into(), profile("claude")),
                 ("codex".into(), profile("codex")),
-            ]),
-            roles: BTreeMap::from([
-                (Persona::Researcher, RoleConfig::fixed("claude")),
-                (Persona::Architect, RoleConfig::fixed("claude")),
-                // Constrained to a provider different from the architect's.
-                (Persona::Challenger, random.clone()),
-                (Persona::Planner, RoleConfig::fixed("claude")),
-                (Persona::Implementer, random.clone()),
-                // Constrained to a provider different from the implementer's.
-                (Persona::Reviewer, random.clone()),
-                (Persona::Integrator, RoleConfig::fixed("claude")),
-                (Persona::Tester, random),
             ]),
             limits: Limits {
                 max_design_rounds: 4,
@@ -561,7 +470,7 @@ pub fn load(data_dir: &Path) -> Result<Config> {
 ///
 /// * Empty input yields the defaults.
 /// * Unknown fields are rejected, at any depth.
-/// * Map entries (`providers`, `profiles`, `roles`, `verification_envs`)
+/// * Map entries (`providers`, `profiles`, `verification_envs`)
 ///   replace the default entry with the same key; other default entries
 ///   stay. (A config file therefore cannot delete a default entry.)
 /// * Struct fields (`limits`, `retention`) override individually.
@@ -591,7 +500,10 @@ pub fn parse(b: &[u8]) -> Result<Config> {
     };
     for (k, v) in input {
         match k.as_str() {
-            "providers" | "profiles" | "roles" | "verification_envs" => match v {
+            // Roles moved to plans (docs/PLANS.md); a legacy `roles` entry is
+            // ignored so existing config files still load.
+            "roles" => {}
+            "providers" | "profiles" | "verification_envs" => match v {
                 Value::Null => {
                     base.insert(k, Value::Object(Map::new()));
                 }
@@ -675,28 +587,6 @@ pub fn save(data_dir: &Path, cfg: &Config) -> Result<()> {
 
 // ------------------------------------------------------------------ validate / resolve
 
-fn validate_role(cfg: &Config, per: Persona, rc: &RoleConfig, errs: &mut Vec<String>) {
-    let mut add = |m: String| errs.push(format!("role {:?}: {m}", per.as_str()));
-    if !per.is_agent() {
-        let want: Vec<&str> = AGENT_PERSONAS.iter().map(|p| p.as_str()).collect();
-        add(format!(
-            "unknown persona (want one of [{}])",
-            want.join(" ")
-        ));
-    }
-    if rc.profiles.is_empty() {
-        add("at least one profile is required".into());
-    }
-    for wp in &rc.profiles {
-        if !cfg.profiles.contains_key(&wp.profile) {
-            add(format!("profile {:?} does not exist", wp.profile));
-        }
-        if wp.weight < 0.0 {
-            add(format!("profile {:?}: weight must be >= 0", wp.profile));
-        }
-    }
-}
-
 /// Checks limits; with `partial`, zero fields are allowed (per-objective
 /// overrides, where zero means inherit).
 fn validate_limits(prefix: &str, l: &Limits, partial: bool, errs: &mut Vec<String>) {
@@ -729,7 +619,7 @@ impl Config {
     /// problem joined in one [`crate::Code::Invalid`] error
     /// (`config: a; b; c`).
     ///
-    /// Provider kinds and role selections are enums, so invalid values are
+    /// Provider kinds are an enum, so invalid values are
     /// already rejected by [`parse`].
     pub fn validate(&self) -> Result<()> {
         let mut errs = Vec::new();
@@ -745,17 +635,6 @@ impl Config {
                     p.provider
                 ));
             }
-        }
-        for per in AGENT_PERSONAS {
-            if !self.roles.contains_key(&per) {
-                errs.push(format!("role {:?}: not configured", per.as_str()));
-            }
-        }
-        // Go reports roles sorted by name.
-        let mut roles: Vec<_> = self.roles.iter().collect();
-        roles.sort_by_key(|(p, _)| p.as_str());
-        for (per, rc) in roles {
-            validate_role(self, *per, rc, &mut errs);
         }
         validate_limits("limits", &self.limits, false, &mut errs);
         if self.retention.artifact_days < 0 {
@@ -783,9 +662,6 @@ impl Config {
     pub fn validate_overrides(&self, ov: Option<&ConfigOverrides>) -> Result<()> {
         let Some(ov) = ov else { return Ok(()) };
         let mut errs = Vec::new();
-        for (per, rc) in &ov.roles {
-            validate_role(self, *per, rc, &mut errs);
-        }
         if let Some(l) = &ov.limits {
             validate_limits("overrides.limits", l, true, &mut errs);
             for (name, v) in [
@@ -819,8 +695,7 @@ impl Config {
     }
 
     /// Merges per-objective overrides over this config (Go
-    /// `config.Resolve`): role overrides replace the whole role config per
-    /// persona; non-zero limit fields override, except the service-wide
+    /// `config.Resolve`): non-zero limit fields override, except the service-wide
     /// concurrency limits, which are always the service's. `self` is not modified. (The
     /// verification environment is a selection, not part of `Config`; see
     /// [`verification_env_name`].)
@@ -828,9 +703,6 @@ impl Config {
     pub fn resolve(&self, ov: Option<&ConfigOverrides>) -> Config {
         let mut out = self.clone();
         let Some(ov) = ov else { return out };
-        for (per, rc) in &ov.roles {
-            out.roles.insert(*per, rc.clone());
-        }
         if let Some(l) = &ov.limits {
             let o = &mut out.limits;
             let set = |dst: &mut i64, v: i64| {

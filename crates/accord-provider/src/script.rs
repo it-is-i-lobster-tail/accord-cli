@@ -73,6 +73,10 @@ struct ScriptInput<'a> {
     #[serde(skip_serializing_if = "<[_]>::is_empty")]
     deny_shell: &'a [String],
     #[serde(skip_serializing_if = "<[_]>::is_empty")]
+    tools: &'a [String],
+    #[serde(skip_serializing_if = "<[_]>::is_empty")]
+    tools_deny: &'a [String],
+    #[serde(skip_serializing_if = "<[_]>::is_empty")]
     extra_args: &'a [String],
     mcp: ScriptMcp<'a>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -100,6 +104,8 @@ fn script_input(inv: &Invocation) -> ScriptInput<'_> {
         allow_network: inv.allow_network,
         allow_shell: &inv.allow_shell,
         deny_shell: &inv.deny_shell,
+        tools: &inv.tools,
+        tools_deny: &inv.tools_deny,
         extra_args: &inv.extra_args,
         mcp: ScriptMcp {
             name: &inv.mcp.name,

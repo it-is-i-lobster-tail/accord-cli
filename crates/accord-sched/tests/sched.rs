@@ -6,12 +6,12 @@ mod common;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use accord_core::config::{ConfigOverrides, RoleConfig, VerificationEnv};
+use accord_core::config::{ConfigOverrides, VerificationEnv};
 use accord_core::ops::{FindingOpen, PlanTask};
 use accord_core::record::{
     CandidateState, ObjectiveState, QuestionState, Route, Severity, TaskState,
 };
-use accord_core::{AttemptState, Code, EventType, Identity, JobKind, JobState, Op, Persona, ids};
+use accord_core::{AttemptState, Code, EventType, Identity, JobKind, JobState, Op, ids};
 use accord_provider::{Access, CancellationToken, ProviderError, RunResult};
 use accord_sched::tools;
 use common::*;
@@ -28,11 +28,17 @@ fn silent() -> Behavior {
     behave(|c: Ctx| async move { Ok(c.ok()) })
 }
 
-fn codex_research() -> Option<ConfigOverrides> {
-    Some(ConfigOverrides {
-        roles: [(Persona::Researcher, RoleConfig::fixed("codex"))].into(),
-        ..Default::default()
-    })
+/// An objective whose researcher runs on codex (a plan with the
+/// researcher's profile changed; per-objective roles no longer exist).
+fn create_codex_research(fx: &Fx) -> String {
+    fx.add_plan("codex-research", |y| {
+        y.replacen(
+            "description: Writes the research brief.\n    profile: claude",
+            "description: Writes the research brief.\n    profile: codex",
+            1,
+        )
+    });
+    fx.create_plan("codex-research")
 }
 
 fn running_per_provider(fx: &Fx) -> (usize, usize) {
@@ -66,7 +72,7 @@ async fn claim_respects_global_and_provider_limits() {
         fx.create(None);
     }
     for _ in 0..2 {
-        fx.create(codex_research());
+        create_codex_research(&fx);
     }
     let n = fx.sched.tick_once().await.unwrap();
     assert_eq!(n, 3, "first tick");
