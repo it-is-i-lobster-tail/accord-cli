@@ -1,0 +1,30 @@
+[package]
+name = "accord"
+description = "The Accord terminal client: an MCP client of accordd, the stdio bridge (`accord mcp`) and the launchd agent installer."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "accord_cli"
+path = "src/lib.rs"
+
+[[bin]]
+name = "accord"
+path = "src/main.rs"
+
+[dependencies]
+accord-core = { path = "../accord-core" }
+accord-mcp = { path = "../accord-mcp" }
+clap = { version = "4.5", features = ["derive", "env"] }
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+accord-engine = { path = "../accord-engine" }
+accord-store = { path = "../accord-store" }
+tempfile.workspace = true
+tokio-util = "0.7"
+accordd = { path = "../accordd" }

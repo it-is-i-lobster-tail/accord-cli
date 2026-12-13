@@ -9,15 +9,19 @@
 //! - [`run_stdio_bridge`]: a stdio MCP server proxying to the HTTP service.
 //! - [`Client`]: a client helper decoding the `{code, message, details}`
 //!   error convention.
+//! - [`tools`]: Accord's tool surface — [`tools::EngineBackend`], the
+//!   [`ToolBackend`] over an `accord_engine::Engine` (user tools for apps and
+//!   the CLI, worker tools for attempt identities).
 
 mod backend;
 mod bridge;
 mod client;
 mod http;
 mod server;
+pub mod tools;
 
 pub use backend::{AuthError, ServerMeta, ToolBackend, ToolDef, ToolError, codes};
-pub use bridge::{BridgeError, run_stdio_bridge};
+pub use bridge::{BridgeError, EndpointResolver, run_stdio_bridge, run_stdio_bridge_resolving};
 pub use client::{Client, decode_result};
 pub use http::{BoundServer, HttpOptions, ServeError, router, serve_http};
 pub use server::{ToolServer, from_rmcp_tool, to_rmcp_tool};

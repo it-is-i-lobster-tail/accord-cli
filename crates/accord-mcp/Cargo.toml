@@ -24,4 +24,12 @@ thiserror = { workspace = true }
 tokio = { workspace = true }
 tokio-util = "0.7"
 tracing = { workspace = true }
+accord-core = { path = "../accord-core" }
+accord-engine = { path = "../accord-engine" }
+accord-board = { path = "../accord-board" }
+
+[dev-dependencies]
+accord-store = { path = "../accord-store" }
+tempfile = { workspace = true }
+time = { workspace = true }
 

@@ -39,9 +39,14 @@ pub enum BridgeError {
     Join(String),
 }
 
+/// Resolves the upstream `(url, bearer token)` each time the bridge
+/// (re)connects, so a service restarted on another port is followed. An
+/// `Err` is reported to the stdio host as-is (use code `unavailable`).
+pub type EndpointResolver =
+    Arc<dyn Fn() -> Result<(String, Option<String>), ToolError> + Send + Sync>;
+
 struct Bridge {
-    url: String,
-    token: Option<String>,
+    resolve: EndpointResolver,
     client: tokio::sync::Mutex<Option<Arc<Client>>>,
     info: std::sync::Mutex<Option<ServerMeta>>,
 }
@@ -65,15 +70,16 @@ impl Bridge {
             return Ok(c.clone());
         }
         *slot = None;
+        let (url, token) = (self.resolve)()?;
         let connect = Client::connect_as(
-            &self.url,
-            self.token.as_deref(),
+            &url,
+            token.as_deref(),
             "accord-mcp-bridge",
             env!("CARGO_PKG_VERSION"),
         );
         let c = match tokio::time::timeout(CONNECT_DEADLINE, connect).await {
             Ok(r) => Arc::new(r?),
-            Err(_) => return Err(unavailable(&self.url, &"timed out connecting")),
+            Err(_) => return Err(unavailable(&url, &"timed out connecting")),
         };
         if let Some(meta) = c.server_info()
             && let Ok(mut info) = self.info.lock()
@@ -141,7 +147,7 @@ impl ServerHandler for Bridge {
                 Err(ServiceError::McpError(e)) => return Err(e),
                 Err(e) => {
                     self.reset(&c).await;
-                    last = Some(service_error(&self.url, &e));
+                    last = Some(service_error(c.url(), &e));
                 }
             }
         }
@@ -166,7 +172,7 @@ impl ServerHandler for Bridge {
             Err(ServiceError::McpError(e)) => Err(e),
             Err(e) => {
                 self.reset(&c).await;
-                let mut err = service_error(&self.url, &e);
+                let mut err = service_error(c.url(), &e);
                 if err.code == codes::UNAVAILABLE {
                     err = err.with_details(Value::String(
                         "The call may or may not have been applied. Retrying the identical call \
@@ -193,9 +199,24 @@ where
     R: AsyncRead + Send + Unpin + 'static,
     W: AsyncWrite + Send + Unpin + 'static,
 {
+    let resolve: EndpointResolver = Arc::new(move || Ok((url.clone(), bearer_token.clone())));
+    run_stdio_bridge_resolving(resolve, stdin, stdout).await
+}
+
+/// [`run_stdio_bridge`] with the upstream endpoint resolved on every
+/// (re)connect: the bridge starts (and answers `initialize`) even when the
+/// service is down, and follows it to a new URL after a restart.
+pub async fn run_stdio_bridge_resolving<R, W>(
+    resolve: EndpointResolver,
+    stdin: R,
+    stdout: W,
+) -> Result<(), BridgeError>
+where
+    R: AsyncRead + Send + Unpin + 'static,
+    W: AsyncWrite + Send + Unpin + 'static,
+{
     let bridge = Bridge {
-        url,
-        token: bearer_token,
+        resolve,
         client: tokio::sync::Mutex::new(None),
         info: std::sync::Mutex::new(None),
     };

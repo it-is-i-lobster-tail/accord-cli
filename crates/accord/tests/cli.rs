@@ -1,0 +1,599 @@
+//! `accord` end to end against a real in-process `accordd` (engine +
+//! Streamable HTTP), driving the CLI through `accord_cli::run`.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use accord_cli::{Buffer, EXIT_ERROR, EXIT_NOT_RUNNING, EXIT_OK, EXIT_USAGE, Io};
+use accordd::{Args, Service};
+use serde_json::Value;
+use tempfile::TempDir;
+use tokio_util::sync::CancellationToken;
+
+struct Out {
+    code: i32,
+    stdout: String,
+    stderr: String,
+    bytes: Vec<u8>,
+}
+
+impl Out {
+    fn json(&self) -> Value {
+        assert_eq!(self.code, EXIT_OK, "stderr: {}", self.stderr);
+        serde_json::from_str(&self.stdout).unwrap_or_else(|e| panic!("json: {e}: {}", self.stdout))
+    }
+}
+
+async fn accord_stdin(home: &Path, args: &[&str], stdin: &[u8]) -> Out {
+    let out = Buffer::default();
+    let err = Buffer::default();
+    let io = Io {
+        stdin: Box::new(std::io::Cursor::new(stdin.to_vec())),
+        stdout: Box::new(out.clone()),
+        stderr: Box::new(err.clone()),
+    };
+    let home = home.display().to_string();
+    let mut argv = vec!["accord", "--home", home.as_str()];
+    argv.extend_from_slice(args);
+    let code = Box::pin(accord_cli::run(argv, io)).await;
+    Out {
+        code,
+        stdout: out.text(),
+        stderr: err.text(),
+        bytes: out.bytes(),
+    }
+}
+
+async fn accord(home: &Path, args: &[&str]) -> Out {
+    Box::pin(accord_stdin(home, args, b"")).await
+}
+
+fn git_repo() -> (TempDir, PathBuf) {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let repo = dir.path().join("repo");
+    let run = |args: &[&str], cwd: &Path| {
+        let out = Command::new("git")
+            .args(["-c", "user.email=t@example.invalid", "-c", "user.name=t"])
+            .args(args)
+            .current_dir(cwd)
+            .output()
+            .expect("run git");
+        assert!(out.status.success(), "git {args:?}: {out:?}");
+    };
+    run(
+        &["init", "-q", "-b", "main", repo.to_str().expect("utf8")],
+        dir.path(),
+    );
+    run(&["commit", "-q", "--allow-empty", "-m", "init"], &repo);
+    (dir, repo)
+}
+
+async fn start(home: &Path) -> (Service, CancellationToken) {
+    let mut a = Args::for_home(home);
+    a.bind = Some("127.0.0.1:0".parse().expect("addr"));
+    a.no_scheduler = true;
+    let ct = CancellationToken::new();
+    let svc = Service::start(&a, ct.clone()).await.expect("start accordd");
+    (svc, ct)
+}
+
+fn first_record_id(v: &Value) -> String {
+    v["receipt"]["records"][0]["id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("no record id in {v}"))
+        .to_owned()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn not_running_usage_and_offline_commands() {
+    let home = tempfile::tempdir().expect("tempdir");
+    let h = home.path();
+
+    let o = accord(h, &["status"]).await;
+    assert_eq!(o.code, EXIT_NOT_RUNNING, "{}", o.stderr);
+    assert!(o.stderr.contains("accordd is not running"), "{}", o.stderr);
+    assert!(o.stderr.contains("accord service install"), "{}", o.stderr);
+
+    // A stale/explicit URL nobody listens on is also "not running".
+    let o = accord(
+        h,
+        &["--url", "http://127.0.0.1:9/mcp", "--token", "x", "status"],
+    )
+    .await;
+    assert_eq!(o.code, EXIT_NOT_RUNNING, "{}", o.stderr);
+
+    let o = accord(h, &["frobnicate"]).await;
+    assert_eq!(o.code, EXIT_USAGE);
+    assert!(!o.stderr.is_empty());
+    let o = accord(h, &["answer", "q_1"]).await;
+    assert_eq!(o.code, EXIT_USAGE, "{}", o.stderr);
+    let o = accord(h, &["--help"]).await;
+    assert_eq!(o.code, EXIT_OK);
+    assert!(o.stdout.contains("objective"));
+
+    let o = accord(h, &["version"]).await;
+    assert_eq!(o.code, EXIT_OK);
+    assert_eq!(o.stdout, format!("accord {}\n", accord_cli::VERSION));
+
+    let o = accord(h, &["config", "path"]).await;
+    assert_eq!(o.code, EXIT_OK);
+    assert!(o.stdout.contains("endpoint.json") && o.stdout.contains("user.token"));
+    let o = accord(h, &["config", "validate"]).await;
+    assert_eq!(o.code, EXIT_OK, "{}", o.stderr);
+    let o = accord(h, &["config", "show"]).await;
+    assert_eq!(o.code, EXIT_OK, "{}", o.stderr);
+    let _: Value = serde_json::from_str(&o.stdout).expect("config json");
+    std::fs::write(h.join("config.json"), b"{not json").expect("write");
+    let o = accord(h, &["config", "validate"]).await;
+    assert_eq!(o.code, EXIT_ERROR);
+    std::fs::remove_file(h.join("config.json")).expect("rm");
+
+    // The plist renders everywhere.
+    let o = accord(h, &["service", "plist", "--accordd", "/opt/a&b/accordd"]).await;
+    assert_eq!(o.code, EXIT_OK, "{}", o.stderr);
+    assert!(
+        o.stdout.contains("<string>/opt/a&amp;b/accordd</string>"),
+        "{}",
+        o.stdout
+    );
+    assert!(o.stdout.contains("com.accord.accordd"));
+    #[cfg(not(target_os = "macos"))]
+    {
+        let o = accord(h, &["service", "status"]).await;
+        assert_eq!(o.code, EXIT_ERROR);
+        assert!(o.stderr.contains("only available on macOS"), "{}", o.stderr);
+    }
+
+    // connect works without the service; the stdio form needs no URL.
+    let v = accord(h, &["connect"]).await.json();
+    assert_eq!(
+        v["claude_desktop"]["mcpServers"]["accord"]["args"][0],
+        "mcp"
+    );
+    assert!(v["claude_code"].as_str().expect("cc").ends_with(" mcp"));
+    assert!(v["http"]["url"].is_null());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn main_commands_end_to_end() {
+    let home = tempfile::tempdir().expect("tempdir");
+    let h = home.path();
+    let (_repo_dir, repo) = git_repo();
+    let (svc, ct) = start(h).await;
+
+    let st = accord(h, &["status"]).await.json();
+    assert_eq!(st["scheduler_on"], false);
+    let o = accord(h, &["--pretty", "status"]).await;
+    assert_eq!(o.code, EXIT_OK);
+    assert!(
+        o.stdout.contains("scheduler") && o.stdout.contains("false"),
+        "{}",
+        o.stdout
+    );
+
+    let o = accord(h, &["--token", "nope", "status"]).await;
+    assert_eq!(o.code, EXIT_ERROR);
+    assert!(
+        o.stderr.starts_with("accord: unauthorized:"),
+        "{}",
+        o.stderr
+    );
+
+    // objective create / list / show.
+    let repo_s = repo.display().to_string();
+    let created = accord(
+        h,
+        &[
+            "objective",
+            "create",
+            "--title",
+            "CSV export",
+            "--description",
+            "Export the table as CSV.",
+            "--repo",
+            &repo_s,
+            "--criterion",
+            "unit:exports a header row",
+            "--criterion",
+            "optional:manual:looks right in Excel",
+            "--request-id",
+            "req_cli_create",
+        ],
+    )
+    .await
+    .json();
+    assert_eq!(created["request_id"], "req_cli_create");
+    let obj = created["receipt"]["objective_id"]
+        .as_str()
+        .map(str::to_owned)
+        .unwrap_or_else(|| first_record_id(&created));
+    assert!(obj.starts_with("obj_"), "{created}");
+    // Same request id: replayed, same objective.
+    let again = accord(
+        h,
+        &[
+            "objective",
+            "create",
+            "--title",
+            "CSV export",
+            "--description",
+            "Export the table as CSV.",
+            "--repo",
+            &repo_s,
+            "--criterion",
+            "unit:exports a header row",
+            "--criterion",
+            "optional:manual:looks right in Excel",
+            "--request-id",
+            "req_cli_create",
+        ],
+    )
+    .await
+    .json();
+    assert_eq!(
+        again["receipt"]["objective_id"],
+        created["receipt"]["objective_id"]
+    );
+    assert_eq!(again["receipt"]["replayed"], true);
+
+    let list = accord(h, &["objective", "list"]).await.json();
+    assert_eq!(list.as_array().expect("array").len(), 1);
+    assert_eq!(list[0]["id"], obj.as_str());
+    let o = accord(h, &["--pretty", "objective", "list"]).await;
+    assert!(
+        o.stdout.starts_with("ID") && o.stdout.contains("CSV export"),
+        "{}",
+        o.stdout
+    );
+    let show = accord(h, &["objective", "show", &obj]).await.json();
+    assert_eq!(show["record"]["data"]["title"], "CSV export");
+
+    // board / snapshot / activity / record.
+    let b = accord(h, &["board", &obj]).await.json();
+    assert!(b.is_object());
+    accord(h, &["board", &obj, "acceptance"]).await.json();
+    let o = accord(h, &["board", &obj, "nonsense"]).await;
+    assert_eq!(o.code, EXIT_ERROR);
+    assert!(
+        o.stderr.starts_with("accord: invalid_arguments:"),
+        "{}",
+        o.stderr
+    );
+    let snap = accord(h, &["snapshot", &obj, "--kind", "criterion"])
+        .await
+        .json();
+    let crits: Vec<String> = snap["records"]
+        .as_array()
+        .expect("records")
+        .iter()
+        .map(|r| r["id"].as_str().expect("id").to_owned())
+        .collect();
+    assert_eq!(crits.len(), 2);
+    let act = accord(h, &["activity", &obj]).await.json();
+    assert!(
+        act["jobs"].as_array().is_some_and(|j| !j.is_empty()),
+        "{act}"
+    );
+    let rec = accord(h, &["record", &crits[0], "--history"]).await.json();
+    assert_eq!(rec["record"]["data"]["check"], "unit");
+
+    // criterion add / update / remove.
+    let added = accord(
+        h,
+        &[
+            "criterion",
+            "add",
+            "--objective",
+            &obj,
+            "handles commas",
+            "--check",
+            "unit",
+        ],
+    )
+    .await
+    .json();
+    let cid = first_record_id(&added);
+    let up = accord(
+        h,
+        &[
+            "criterion",
+            "update",
+            &cid,
+            "--text",
+            "quotes fields with commas",
+        ],
+    )
+    .await
+    .json();
+    assert_eq!(up["receipt"]["records"][0]["rev"], 2);
+    // A stale expected rev is a conflict with the hint and the request id.
+    let o = accord(
+        h,
+        &[
+            "criterion",
+            "update",
+            &cid,
+            "--required",
+            "false",
+            "--expected-rev",
+            "1",
+            "--request-id",
+            "req_stale",
+        ],
+    )
+    .await;
+    assert_eq!(o.code, EXIT_ERROR);
+    assert!(o.stderr.starts_with("accord: conflict:"), "{}", o.stderr);
+    assert!(o.stderr.contains("hint:"), "{}", o.stderr);
+    assert!(o.stderr.contains("request_id: req_stale"), "{}", o.stderr);
+    accord(h, &["criterion", "remove", &cid, "--reason", "dup"])
+        .await
+        .json();
+    let o = accord(h, &["criterion", "update", &cid]).await;
+    assert_eq!(o.code, EXIT_USAGE);
+
+    // finding open / dismiss / resolve; exception accept / revoke.
+    let f = accord(
+        h,
+        &[
+            "finding",
+            "open",
+            "--objective",
+            &obj,
+            "--title",
+            "typo",
+            "--detail",
+            "in README",
+            "--route",
+            "code",
+            "--severity",
+            "non_blocking",
+        ],
+    )
+    .await
+    .json();
+    let fid = first_record_id(&f);
+    accord(h, &["finding", "dismiss", &fid, "--reason", "not ours"])
+        .await
+        .json();
+    let f2 = accord(
+        h,
+        &[
+            "finding",
+            "open",
+            "--objective",
+            &obj,
+            "--title",
+            "slow",
+            "--route",
+            "product",
+            "--severity",
+            "non_blocking",
+            "--detail",
+            "d",
+        ],
+    )
+    .await
+    .json();
+    let fid2 = first_record_id(&f2);
+    accord(h, &["finding", "resolve", &fid2, "--reason", "fixed"])
+        .await
+        .json();
+    let ex = accord(
+        h,
+        &[
+            "exception",
+            "accept",
+            "--objective",
+            &obj,
+            "--criterion",
+            &crits[1],
+            "--rationale",
+            "later",
+        ],
+    )
+    .await
+    .json();
+    let exid = first_record_id(&ex);
+    accord(
+        h,
+        &["exception", "revoke", &exid, "--reason", "changed my mind"],
+    )
+    .await
+    .json();
+    let o = accord(
+        h,
+        &[
+            "exception",
+            "accept",
+            "--objective",
+            &obj,
+            "--rationale",
+            "x",
+        ],
+    )
+    .await;
+    assert_eq!(o.code, EXIT_USAGE);
+
+    // questions: none open; answering an unknown one is not_found.
+    let qs = accord(h, &["questions"]).await.json();
+    assert_eq!(qs, Value::Array(vec![]));
+    let o = accord(h, &["--pretty", "questions", &obj]).await;
+    assert_eq!(o.stdout, "no open questions\n");
+    let o = accord(h, &["answer", "q_nope", "--option", "a"]).await;
+    assert_eq!(o.code, EXIT_ERROR);
+    assert!(o.stderr.starts_with("accord: not_found:"), "{}", o.stderr);
+
+    // decide on something that is not a decidable record.
+    let o = accord(
+        h,
+        &[
+            "decide",
+            &crits[0],
+            "--rev",
+            "1",
+            "--verdict",
+            "approve",
+            "--rationale",
+            "ok",
+        ],
+    )
+    .await;
+    assert_eq!(o.code, EXIT_ERROR, "{}", o.stdout);
+
+    // retry of a job that has not failed is refused.
+    let job = act["jobs"][0]["id"].as_str().expect("job").to_owned();
+    let o = accord(h, &["retry", &job, "--objective", &obj]).await;
+    assert_eq!(o.code, EXIT_ERROR, "{}", o.stdout);
+    assert!(o.stderr.starts_with("accord: "), "{}", o.stderr);
+
+    // report --file - (raw report on stdin).
+    let body = format!(
+        r#"{{"objective_id": "{obj}", "changes": [{{"op": "objective.update", "data": {{"title": "CSV export v2"}}}}]}}"#
+    );
+    let r = accord_stdin(
+        h,
+        &["report", "--file", "-", "--request-id", "req_raw"],
+        body.as_bytes(),
+    )
+    .await
+    .json();
+    assert_eq!(r["request_id"], "req_raw");
+    let show = accord(h, &["objective", "show", &obj]).await.json();
+    assert_eq!(show["record"]["data"]["title"], "CSV export v2");
+    let o = accord_stdin(h, &["report", "--file", "-"], b"[1]").await;
+    assert_eq!(o.code, EXIT_USAGE);
+
+    // pause / resume / events --ack / ack.
+    accord(h, &["objective", "pause", &obj, "--reason", "lunch"])
+        .await
+        .json();
+    let show = accord(h, &["objective", "show", &obj]).await.json();
+    assert_eq!(show["record"]["state"], "paused");
+    accord(h, &["objective", "resume", &obj]).await.json();
+    let page = accord(
+        h,
+        &["events", "--consumer", "cli-test", "--limit", "5", "--ack"],
+    )
+    .await;
+    let pj = page.json();
+    assert_eq!(pj["events"].as_array().expect("events").len(), 5);
+    assert!(
+        page.stderr.contains("acknowledged through seq"),
+        "{}",
+        page.stderr
+    );
+    let next = accord(h, &["events", "--consumer", "cli-test", "--limit", "1"])
+        .await
+        .json();
+    assert!(
+        next["events"][0]["seq"].as_i64().expect("seq") > pj["next_seq"].as_i64().expect("next")
+    );
+    let o = accord(
+        h,
+        &[
+            "--pretty",
+            "events",
+            "--consumer",
+            "cli-test",
+            "--limit",
+            "2",
+        ],
+    )
+    .await;
+    assert!(
+        o.stdout.starts_with("SEQ") && o.stdout.contains("cursor="),
+        "{}",
+        o.stdout
+    );
+    let tail = accord(h, &["status"]).await.json()["last_event_seq"]
+        .as_i64()
+        .expect("seq");
+    let a = accord(
+        h,
+        &["ack", "--consumer", "cli-test", "--seq", &tail.to_string()],
+    )
+    .await
+    .json();
+    assert_eq!(a["cursor"], tail);
+    // Nothing new: --wait returns an empty page after waiting.
+    let t0 = std::time::Instant::now();
+    let empty = accord(h, &["events", "--consumer", "cli-test", "--wait", "1"])
+        .await
+        .json();
+    assert!(empty["events"].as_array().expect("events").is_empty());
+    assert!(t0.elapsed() >= std::time::Duration::from_millis(800));
+
+    // artifact put / get round-trip (binary).
+    let blob: Vec<u8> = (0u8..=255).collect();
+    let f = h.join("blob.bin");
+    std::fs::write(&f, &blob).expect("write");
+    let put = accord(h, &["artifact", "put", &f.display().to_string()])
+        .await
+        .json();
+    let sha = put["sha256"].as_str().expect("sha").to_owned();
+    let got = accord(h, &["artifact", "get", &sha]).await;
+    assert_eq!(got.code, EXIT_OK, "{}", got.stderr);
+    assert_eq!(got.bytes, blob);
+    let dest = h.join("copy.bin");
+    let o = accord(
+        h,
+        &["artifact", "get", &sha, "-o", &dest.display().to_string()],
+    )
+    .await;
+    assert_eq!(o.code, EXIT_OK, "{}", o.stderr);
+    assert_eq!(std::fs::read(&dest).expect("read"), blob);
+    let txt = h.join("notes.md");
+    std::fs::write(&txt, "# hi\n").expect("write");
+    let put = accord(
+        h,
+        &[
+            "artifact",
+            "put",
+            &txt.display().to_string(),
+            "--name",
+            "n.md",
+        ],
+    )
+    .await
+    .json();
+    let got = accord(
+        h,
+        &["artifact", "get", put["sha256"].as_str().expect("sha")],
+    )
+    .await;
+    assert_eq!(got.stdout, "# hi\n");
+
+    // backup to an explicit directory.
+    let dest = h.join("bk");
+    let b = accord(h, &["backup", &dest.display().to_string()])
+        .await
+        .json();
+    assert!(dest.is_dir(), "{b}");
+
+    // connect shows the running URL.
+    let v = accord(h, &["connect", "--show-token"]).await.json();
+    assert_eq!(v["http"]["url"], svc.url());
+    let token = accord_core::config::read_user_token(h).expect("token");
+    assert_eq!(
+        v["http"]["headers"]["Authorization"],
+        format!("Bearer {token}")
+    );
+    let v = accord(h, &["connect"]).await.json();
+    assert!(!v.to_string().contains(&token), "token hidden by default");
+
+    // cancel.
+    accord(
+        h,
+        &["objective", "cancel", &obj, "--reason", "done testing"],
+    )
+    .await
+    .json();
+    let show = accord(h, &["objective", "show", &obj]).await.json();
+    assert_eq!(show["record"]["state"], "cancelled");
+
+    ct.cancel();
+    svc.wait().await.expect("stop");
+    let o = accord(h, &["status"]).await;
+    assert_eq!(o.code, EXIT_NOT_RUNNING);
+}
