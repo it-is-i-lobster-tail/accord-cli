@@ -63,9 +63,6 @@ func (s *Server) logf(format string, args ...any) {
 // server is live Listen fails with ErrAlreadyRunning. A lock file
 // (<path>.lock, flock) guards against two servers racing for the path.
 func (s *Server) Listen(path string) error {
-	if s.Service == nil {
-		return errors.New("rpc: Server.Service is nil")
-	}
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return fmt.Errorf("rpc: create socket dir: %w", err)
@@ -138,6 +135,9 @@ func (s *Server) Serve(ctx context.Context) error {
 	ln := s.ln
 	end := s.serveEnd
 	s.mu.Unlock()
+	if s.Service == nil {
+		return errors.New("rpc: Server.Service is nil")
+	}
 	if ln == nil {
 		return errors.New("rpc: Serve called before Listen")
 	}
