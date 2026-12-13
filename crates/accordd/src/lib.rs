@@ -151,41 +151,25 @@ pub struct SchedulerContext {
     pub shutdown: CancellationToken,
 }
 
-// SCHEDULER: integration point. This is the only place the scheduler is
-// constructed and started. When `accord-sched` is ready, add it to
-// crates/accordd/Cargo.toml and replace the body below with:
-//
-//     let s = accord_sched::Scheduler::new(accord_sched::SchedulerOptions {
-//         engine: cx.engine.clone(),
-//         data_dir: cx.data_dir,
-//         instance: cx.instance,
-//         tick: cx.tick,
-//         clock: cx.clock,
-//         mcp_url: cx.mcp_url,
-//         providers: None,
-//     });
-//     cx.engine.set_inspector(Some(s.inspector()));
-//     let info = s.clone();
-//     cx.engine.set_scheduler_info(move || (true, info.running()));
-//     Some(tokio::spawn(async move {
-//         if let Err(e) = s.run(cx.shutdown).await {
-//             tracing::error!(error = %e, "scheduler stopped");
-//         }
-//     }))
-//
+// SCHEDULER: the only place the scheduler is constructed and started.
 // `--no-scheduler` never calls this function.
 /// Starts the scheduler; returns its task, awaited on shutdown.
 pub fn start_scheduler(cx: SchedulerContext) -> Option<JoinHandle<()>> {
-    tracing::warn!(
-        tick = ?cx.tick,
-        mcp_url = %cx.mcp_url,
-        data_dir = %cx.data_dir.display(),
-        instance = %cx.instance,
-        "this build has no scheduler linked in; serving the tools without background workers"
-    );
-    let _ = (&cx.clock, &cx.shutdown);
-    cx.engine.set_scheduler_info(|| (false, 0));
-    None
+    let s = accord_sched::Scheduler::new(accord_sched::SchedulerOptions {
+        engine: cx.engine.clone(),
+        data_dir: cx.data_dir,
+        instance: cx.instance,
+        tick: cx.tick,
+        clock: cx.clock,
+        mcp_url: cx.mcp_url,
+        providers: None,
+    });
+    // Commits are observed from the worktrees, never taken from workers.
+    cx.engine.set_inspector(Some(s.inspector()));
+    let info = s.clone();
+    cx.engine
+        .set_scheduler_info(move || (true, i64::try_from(info.running()).unwrap_or(i64::MAX)));
+    Some(tokio::spawn(async move { s.run(cx.shutdown).await }))
 }
 
 /// A started service.

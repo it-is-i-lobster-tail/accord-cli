@@ -147,6 +147,7 @@ dependencies = [
  "accord-core",
  "accord-engine",
  "accord-mcp",
+ "accord-sched",
  "accord-store",
  "clap",
  "serde_json",

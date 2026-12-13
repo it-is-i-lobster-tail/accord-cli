@@ -96,7 +96,7 @@ async fn invalid_config_refuses_to_start() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn without_no_scheduler_still_serves() {
+async fn scheduler_runs_by_default() {
     let home = tempfile::tempdir().expect("tempdir");
     let mut a = args(home.path());
     a.no_scheduler = false;
@@ -107,7 +107,7 @@ async fn without_no_scheduler_still_serves() {
         .await
         .expect("connect");
     let st = c.call("accord_status", json!({})).await.expect("status");
-    assert_eq!(st["scheduler_on"], false);
+    assert_eq!(st["scheduler_on"], true);
     ct.cancel();
     svc.wait().await.expect("stop");
 }
