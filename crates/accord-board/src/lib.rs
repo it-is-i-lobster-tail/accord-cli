@@ -1,0 +1,47 @@
+//! Accord's pure judgments over a snapshot of one objective (port of the Go
+//! package `internal/board`): approval currency, baseline / plan / candidate
+//! / evidence currency, per-criterion acceptance, readiness, phase derivation
+//! and the six views.
+//!
+//! Everything here is a pure function of the [`State`] passed to
+//! [`Board::load`]: no I/O, no database, no clock. The engine uses the same
+//! functions both to render views and to make gate decisions, so a view can
+//! never disagree with a gate.
+//!
+//! `load` decodes every record's data exactly once (and parses its state into
+//! the kind's typed state enum); accessors hand out references to small typed
+//! wrappers (`{rec, data, state}`) so callers never re-decode JSON. A
+//! [`Board`] is immutable after `load` and is `Send + Sync`.
+//!
+//! # Differences from the Go package
+//!
+//! * A record whose state string is not valid for its kind is rejected by
+//!   `load` (Go accepted any string). Record kinds are a closed enum, so the
+//!   only "unknown kind" left is a second objective record, which is still
+//!   rejected.
+//! * The view name is a [`ViewName`]; [`Board::view_named`] keeps Go's
+//!   string entry point and its `invalid` error for unknown names.
+//! * A job's `attempts` is shown as `attempts_used/max_attempts` (attempts
+//!   since the last user retry, which is what `max_attempts` budgets).
+
+#![forbid(unsafe_code)]
+#![warn(missing_docs)]
+
+mod acceptance;
+mod board;
+mod currency;
+mod text;
+mod views;
+
+pub use acceptance::{CriterionAcceptance, CriterionStatus, Gap, GapKind};
+pub use accord_core::service::ViewName;
+pub use board::{
+    Approval, Baseline, Board, Brief, Candidate, Criterion, Evidence, Exception, Finding, Plan,
+    Question, Section, State, Task,
+};
+pub use views::{
+    AcceptanceItem, AcceptanceView, AttemptItem, BaselineItem, BriefItem, Budget, CandidateItem,
+    DecisionItem, DecisionsView, DesignView, EvidenceItem, ExceptionItem, FindingGroup,
+    FindingItem, FindingsView, JobItem, OverviewView, PlanItem, QuestionItem, RecordRef,
+    SectionItem, TaskItem, TaskJobItem, VerdictItem, View, WorkView, WorkerItem,
+};

@@ -1,0 +1,602 @@
+//! Per-criterion acceptance, blocking helpers, readiness and phase (port of
+//! `acceptance.go`).
+
+use std::fmt;
+
+use accord_core::record::{
+    CandidateState, CheckLevel, CheckResult, CriterionState, FindingState, Phase, QuestionState,
+    Readiness, Severity, TaskState,
+};
+use serde::Serialize;
+
+use crate::board::{Board, Candidate, Criterion, Evidence, Finding, Question, Task};
+use crate::text::{capitalize, colon, q, short, truncate};
+
+/// The acceptance status of one active criterion. Variants are declared (and
+/// ordered by `Ord`) in priority order: the first that applies wins.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CriterionStatus {
+    /// A linked task is blocked/escalated, or an open question blocks it.
+    Blocked,
+    /// The newest evidence (current criterion rev) on the newest
+    /// non-superseded built candidate is `fail`, even while corrective work
+    /// makes that candidate no longer current.
+    Failed,
+    /// No linked task, a linked task not approved, or no current built
+    /// candidate.
+    MissingWork,
+    /// Evidence exists but none is current.
+    StaleEvidence,
+    /// Integrated, but no evidence at all.
+    MissingEvidence,
+    /// The newest current evidence is `pass`.
+    Satisfied,
+}
+
+impl CriterionStatus {
+    /// Every status, in priority order.
+    pub const ALL: [CriterionStatus; 6] = [
+        CriterionStatus::Blocked,
+        CriterionStatus::Failed,
+        CriterionStatus::MissingWork,
+        CriterionStatus::StaleEvidence,
+        CriterionStatus::MissingEvidence,
+        CriterionStatus::Satisfied,
+    ];
+
+    /// The wire string.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            CriterionStatus::Blocked => "blocked",
+            CriterionStatus::Failed => "failed",
+            CriterionStatus::MissingWork => "missing_work",
+            CriterionStatus::StaleEvidence => "stale_evidence",
+            CriterionStatus::MissingEvidence => "missing_evidence",
+            CriterionStatus::Satisfied => "satisfied",
+        }
+    }
+}
+
+impl fmt::Display for CriterionStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// The acceptance verdict for one active criterion (Go `CriterionStatus`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CriterionAcceptance {
+    /// The criterion.
+    pub criterion_id: String,
+    /// Its current rev.
+    pub rev: i64,
+    /// Its text.
+    pub text: String,
+    /// Whether readiness requires it.
+    pub required: bool,
+    /// How it is checked.
+    pub check: CheckLevel,
+    /// The verdict.
+    pub status: CriterionStatus,
+    /// A human sentence explaining the verdict.
+    pub reason: String,
+    /// The linked (non-cancelled) tasks.
+    pub task_ids: Vec<String>,
+    /// The evidence the verdict rests on (set for failed and satisfied).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub evidence_id: Option<String>,
+    /// Whether an accepted exception names this criterion.
+    pub excepted: bool,
+    /// The accepted exception naming it, if any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exception_id: Option<String>,
+}
+
+/// The kind of a readiness gap. Only criterion and finding gaps can be
+/// covered by an exception.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GapKind {
+    /// No current approved baseline.
+    Design,
+    /// No current approved plan.
+    Plan,
+    /// A non-cancelled task is not approved at its current commit.
+    Task,
+    /// No current built candidate.
+    Candidate,
+    /// An open question.
+    Question,
+    /// A required active criterion is not satisfied.
+    Criterion,
+    /// An open/routed blocking finding.
+    Finding,
+}
+
+impl GapKind {
+    /// The wire string.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            GapKind::Design => "design",
+            GapKind::Plan => "plan",
+            GapKind::Task => "task",
+            GapKind::Candidate => "candidate",
+            GapKind::Question => "question",
+            GapKind::Criterion => "criterion",
+            GapKind::Finding => "finding",
+        }
+    }
+
+    /// Whether an exception can cover gaps of this kind.
+    pub const fn exceptable(self) -> bool {
+        matches!(self, GapKind::Criterion | GapKind::Finding)
+    }
+}
+
+impl fmt::Display for GapKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// One reason the objective is not ready.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Gap {
+    /// The kind of gap.
+    pub kind: GapKind,
+    /// The record concerned, if any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub record_id: Option<String>,
+    /// A human sentence.
+    pub message: String,
+    /// True for criterion and finding gaps only.
+    pub exceptable: bool,
+    /// The accepted exception covering this gap, if any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exception_id: Option<String>,
+}
+
+impl Gap {
+    fn new(kind: GapKind, record_id: Option<&str>, message: String) -> Gap {
+        Gap {
+            kind,
+            record_id: record_id.map(str::to_owned),
+            message,
+            exceptable: kind.exceptable(),
+            exception_id: None,
+        }
+    }
+}
+
+/// Orders evidence by created_at, then ID: whether `a` is newer than `b`.
+pub(crate) fn newer_evidence(a: &Evidence, b: &Evidence) -> bool {
+    if a.rec.created_at != b.rec.created_at {
+        return a.rec.created_at > b.rec.created_at;
+    }
+    a.rec.id > b.rec.id
+}
+
+/// The newest evidence of a list.
+pub(crate) fn newest<'a>(list: impl IntoIterator<Item = &'a Evidence>) -> Option<&'a Evidence> {
+    list.into_iter().fold(None, |best, e| match best {
+        Some(b) if !newer_evidence(e, b) => Some(b),
+        _ => Some(e),
+    })
+}
+
+impl Board {
+    /// Evaluates every active criterion (removed criteria are ignored), in
+    /// criterion creation order, against the table in ARCHITECTURE.md:
+    ///
+    /// | status | when |
+    /// |---|---|
+    /// | blocked | a linked task is blocked/escalated, or an open question blocks it |
+    /// | failed | newest evidence (current criterion rev) on the newest non-superseded built candidate is fail, even while corrective work makes that candidate no longer current |
+    /// | missing_work | no linked task, a linked task not approved, or no current built candidate |
+    /// | stale_evidence | evidence exists but none is current |
+    /// | missing_evidence | integrated, no evidence at all |
+    /// | satisfied | newest current evidence is pass |
+    ///
+    /// Linked tasks are non-cancelled tasks listing the criterion (corrective
+    /// tasks included). A question blocks a criterion when it is open and its
+    /// `blocks` or `subject_id` names the criterion or a linked task;
+    /// objective-wide questions (empty `blocks`) are reported as a readiness
+    /// gap of their own and do not flip every criterion to blocked. "Newest"
+    /// evidence = highest created_at, then highest ID. A fail on the newest
+    /// current evidence is failed regardless of approvals or older passes
+    /// (Invariant 8).
+    pub fn acceptance(&self) -> Vec<CriterionAcceptance> {
+        let cand = self.current_candidate();
+        self.active_criteria()
+            .into_iter()
+            .map(|c| self.criterion_status(c, cand))
+            .collect()
+    }
+
+    /// Evaluates one criterion (`None` if it is not an active criterion).
+    pub fn criterion_acceptance(&self, id: &str) -> Option<CriterionAcceptance> {
+        let c = self.criterion_by_id(id)?;
+        if c.state != CriterionState::Active {
+            return None;
+        }
+        Some(self.criterion_status(c, self.current_candidate()))
+    }
+
+    fn criterion_status(&self, c: &Criterion, cand: Option<&Candidate>) -> CriterionAcceptance {
+        let id = c.rec.id.as_str();
+        let linked = self.linked_tasks(id);
+        let exception = self.exception_covering(id);
+        let mut cs = CriterionAcceptance {
+            criterion_id: id.to_owned(),
+            rev: c.rec.rev,
+            text: c.data.text.clone(),
+            required: c.data.required,
+            check: c.data.check,
+            status: CriterionStatus::MissingWork,
+            reason: String::new(),
+            task_ids: linked.iter().map(|t| t.rec.id.clone()).collect(),
+            evidence_id: None,
+            excepted: exception.is_some(),
+            exception_id: exception.map(|e| e.rec.id.clone()),
+        };
+        let set = |mut cs: CriterionAcceptance, status, reason: String| {
+            cs.status = status;
+            cs.reason = reason;
+            cs
+        };
+
+        // blocked
+        let mut why: Vec<String> = Vec::new();
+        for t in &linked {
+            match t.state {
+                TaskState::Blocked => why.push(format!(
+                    "task {} ({}) is blocked{}",
+                    t.rec.id,
+                    q(&t.data.title),
+                    colon(&t.data.blocker)
+                )),
+                TaskState::Escalated => why.push(format!(
+                    "task {} ({}) is escalated to you after {} review cycles",
+                    t.rec.id,
+                    q(&t.data.title),
+                    t.data.review_cycles
+                )),
+                _ => {}
+            }
+        }
+        for qn in self.open_questions() {
+            if question_blocks_criterion(qn, id, &linked) {
+                why.push(format!(
+                    "open question {} ({}) blocks it",
+                    qn.rec.id,
+                    q(&qn.data.title)
+                ));
+            }
+        }
+        if !why.is_empty() {
+            let reason = format!("{}.", capitalize(&why.join("; ")));
+            return set(cs, CriterionStatus::Blocked, reason);
+        }
+
+        // failed: the newest evidence for the current criterion rev on the
+        // newest non-superseded built candidate is a fail. Candidates are
+        // superseded only by a newer candidate.record, so no newer built
+        // candidate (with or without passing evidence) can exist; while
+        // corrective work is pending that candidate is no longer current, but
+        // the failure stays visible.
+        if let Some(lc) = self.latest_built_candidate() {
+            let ev = self.evidence_for(id);
+            let newest_on_lc = newest(ev.into_iter().filter(|e| self.evidence_current_for(e, lc)));
+            if let Some(e) = newest_on_lc.filter(|e| e.data.result == CheckResult::Fail) {
+                cs.evidence_id = Some(e.rec.id.clone());
+                let mut reason = format!(
+                    "The check failed on candidate {}/{} per evidence {}{}.",
+                    lc.rec.id,
+                    short(&lc.data.commit),
+                    e.rec.id,
+                    colon(&truncate(&e.data.details, 160))
+                );
+                let fixes: Vec<&str> = linked
+                    .iter()
+                    .filter(|t| !t.data.corrects_finding.is_empty() && !self.task_approved(t))
+                    .map(|t| t.rec.id.as_str())
+                    .collect();
+                if !fixes.is_empty() {
+                    reason.push_str(&format!(
+                        " Corrective task {} is in progress.",
+                        fixes.join(", ")
+                    ));
+                }
+                return set(cs, CriterionStatus::Failed, reason);
+            }
+        }
+
+        // missing_work
+        if linked.is_empty() {
+            return set(
+                cs,
+                CriterionStatus::MissingWork,
+                "No task serves this criterion.".to_owned(),
+            );
+        }
+        let not_approved: Vec<String> = linked
+            .iter()
+            .filter(|t| !self.task_approved(t))
+            .map(|t| format!("{} ({})", t.rec.id, t.state))
+            .collect();
+        if !not_approved.is_empty() {
+            let reason = format!(
+                "Not yet approved at its current commit: task {}.",
+                not_approved.join(", task ")
+            );
+            return set(cs, CriterionStatus::MissingWork, reason);
+        }
+        let Some(cand) = cand else {
+            return set(
+                cs,
+                CriterionStatus::MissingWork,
+                "Linked tasks are approved but no current built candidate integrates them."
+                    .to_owned(),
+            );
+        };
+
+        // evidence
+        let all = self.evidence_for(id);
+        let current = newest(
+            all.iter()
+                .copied()
+                .filter(|e| self.evidence_current_for(e, cand)),
+        );
+        if let Some(e) = current {
+            cs.evidence_id = Some(e.rec.id.clone());
+            let place = format!(
+                "candidate {} (commit {})",
+                cand.rec.id,
+                short(&cand.data.commit)
+            );
+            if e.data.result == CheckResult::Pass {
+                let reason = format!("Passed on {place} per evidence {}.", e.rec.id);
+                return set(cs, CriterionStatus::Satisfied, reason);
+            }
+            // Unreachable in practice (the current candidate is the newest
+            // built one, handled above); kept so a non-pass never reads
+            // satisfied.
+            let reason = format!(
+                "Newest current evidence {} on {place} is {}{}.",
+                e.rec.id,
+                q(e.data.result.as_str()),
+                colon(&truncate(&e.data.details, 160))
+            );
+            return set(cs, CriterionStatus::Failed, reason);
+        }
+        if !all.is_empty() {
+            let reason = format!(
+                "{} evidence record(s) exist but none is for criterion rev {} on current candidate {}.",
+                all.len(),
+                c.rec.rev,
+                cand.rec.id
+            );
+            return set(cs, CriterionStatus::StaleEvidence, reason);
+        }
+        let reason = format!(
+            "Work is integrated in candidate {} but no evidence has been recorded.",
+            cand.rec.id
+        );
+        set(cs, CriterionStatus::MissingEvidence, reason)
+    }
+
+    /// The newest candidate that is built (not superseded or build_failed),
+    /// current or not.
+    fn latest_built_candidate(&self) -> Option<&Candidate> {
+        self.candidates
+            .iter()
+            .rev()
+            .find(|c| c.state == CandidateState::Built)
+    }
+
+    // ------------------------------------------------------------ blocking helpers
+
+    /// Questions in state `open`.
+    pub fn open_questions(&self) -> Vec<&Question> {
+        self.questions
+            .iter()
+            .filter(|q| q.state == QuestionState::Open)
+            .collect()
+    }
+
+    /// Whether an open question has empty `blocks` (the whole objective
+    /// waits; advance creates no new jobs).
+    pub fn objective_wide_question_open(&self) -> bool {
+        self.open_questions()
+            .iter()
+            .any(|q| q.data.blocks.is_empty())
+    }
+
+    /// Whether an open question names the task (in `blocks` or as
+    /// `subject_id`) or names (in `blocks`) one of the criteria the task
+    /// serves. Objective-wide questions are NOT counted; check
+    /// [`Board::objective_wide_question_open`].
+    pub fn task_blocked_by_question(&self, task_id: &str) -> bool {
+        !self.questions_blocking_task(task_id).is_empty()
+    }
+
+    /// The open questions [`Board::task_blocked_by_question`] sees.
+    pub fn questions_blocking_task(&self, task_id: &str) -> Vec<&Question> {
+        let criteria: &[String] = self
+            .task_by_id(task_id)
+            .map(|t| t.data.criteria.as_slice())
+            .unwrap_or_default();
+        self.open_questions()
+            .into_iter()
+            .filter(|q| {
+                q.data.blocks.iter().any(|b| b == task_id)
+                    || q.data.subject_id == task_id
+                    || criteria.iter().any(|c| q.data.blocks.contains(c))
+            })
+            .collect()
+    }
+
+    /// Findings of severity blocking in state open or routed (i.e. not
+    /// resolved, accepted or dismissed).
+    pub fn blocking_findings(&self) -> Vec<&Finding> {
+        self.findings
+            .iter()
+            .filter(|f| {
+                f.data.severity == Severity::Blocking
+                    && matches!(f.state, FindingState::Open | FindingState::Routed)
+            })
+            .collect()
+    }
+
+    // ------------------------------------------------------------ readiness
+
+    /// Computes the completion verdict and enumerates every gap:
+    ///
+    /// * ready ⇔ no gaps;
+    /// * ready_with_accepted_exceptions ⇔ every gap is a criterion or finding
+    ///   gap named by an accepted exception;
+    /// * not_ready otherwise.
+    ///
+    /// Structural gaps (design, plan, task, candidate, question) can never be
+    /// excepted. Non-required criteria never produce gaps; removed criteria
+    /// are ignored. A failing required criterion is always a gap: no approval
+    /// can remove it, only an explicit user exception can cover it (and then
+    /// the verdict is ready_with_accepted_exceptions, never ready).
+    pub fn readiness(&self) -> (Readiness, Vec<Gap>) {
+        let mut gaps: Vec<Gap> = Vec::new();
+        if self.approved_baseline().is_none() {
+            let msg = match self.latest_baseline() {
+                None => "No approved current design baseline.".to_owned(),
+                Some(lb) => match (lb.state, self.baseline_currency(lb)) {
+                    (accord_core::record::BaselineState::Approved, Err(why)) => format!(
+                        "Approved baseline {} is no longer current: {why}.",
+                        lb.rec.id
+                    ),
+                    _ => format!(
+                        "No approved current design baseline (latest {} round {} is {}).",
+                        lb.rec.id, lb.data.round, lb.state
+                    ),
+                },
+            };
+            gaps.push(Gap::new(GapKind::Design, None, msg));
+        }
+        if self.approved_plan().is_none() {
+            let msg = match self.latest_plan() {
+                None => "No approved current plan.".to_owned(),
+                Some(lp) => format!(
+                    "No approved current plan (latest {} round {} is {}).",
+                    lp.rec.id, lp.data.round, lp.state
+                ),
+            };
+            gaps.push(Gap::new(GapKind::Plan, None, msg));
+        }
+        for t in self.live_tasks() {
+            if !self.task_approved(t) {
+                gaps.push(Gap::new(
+                    GapKind::Task,
+                    Some(&t.rec.id),
+                    format!(
+                        "Task {} ({}) is {}, not approved at its current commit.",
+                        t.rec.id,
+                        q(&t.data.title),
+                        t.state
+                    ),
+                ));
+            }
+        }
+        if self.current_candidate().is_none() {
+            gaps.push(Gap::new(
+                GapKind::Candidate,
+                None,
+                "No current built candidate integrating every approved task.".to_owned(),
+            ));
+        }
+        for qn in self.open_questions() {
+            gaps.push(Gap::new(
+                GapKind::Question,
+                Some(&qn.rec.id),
+                format!("Open question {}: {}", qn.rec.id, qn.data.title),
+            ));
+        }
+        for cs in self.acceptance() {
+            if !cs.required || cs.status == CriterionStatus::Satisfied {
+                continue;
+            }
+            let mut g = Gap::new(
+                GapKind::Criterion,
+                Some(&cs.criterion_id),
+                format!(
+                    "Required criterion {} is {}: {}",
+                    cs.criterion_id, cs.status, cs.reason
+                ),
+            );
+            g.exception_id = cs.exception_id;
+            gaps.push(g);
+        }
+        for f in self.blocking_findings() {
+            let mut g = Gap::new(
+                GapKind::Finding,
+                Some(&f.rec.id),
+                format!(
+                    "Blocking {} finding {} ({}) is {}.",
+                    f.data.route,
+                    f.rec.id,
+                    q(&f.data.title),
+                    f.state
+                ),
+            );
+            g.exception_id = self.exception_covering(&f.rec.id).map(|e| e.rec.id.clone());
+            gaps.push(g);
+        }
+        let verdict = if gaps.is_empty() {
+            Readiness::Ready
+        } else if gaps
+            .iter()
+            .all(|g| g.exceptable && g.exception_id.is_some())
+        {
+            Readiness::ReadyWithExceptions
+        } else {
+            Readiness::NotReady
+        };
+        (verdict, gaps)
+    }
+
+    /// Derives the phase from the records:
+    ///
+    /// | phase | when |
+    /// |---|---|
+    /// | research | no current brief |
+    /// | design | no approved baseline |
+    /// | planning | no approved plan |
+    /// | implementation | some non-cancelled task is not approved |
+    /// | integration | no current candidate |
+    /// | verification | readiness is not_ready |
+    /// | done | otherwise |
+    pub fn phase(&self) -> Phase {
+        if !self.has_current_brief() {
+            return Phase::Research;
+        }
+        if self.approved_baseline().is_none() {
+            return Phase::Design;
+        }
+        if self.approved_plan().is_none() {
+            return Phase::Planning;
+        }
+        if self.live_tasks().iter().any(|t| !self.task_approved(t)) {
+            return Phase::Implementation;
+        }
+        if self.current_candidate().is_none() {
+            return Phase::Integration;
+        }
+        if self.readiness().0 == Readiness::NotReady {
+            return Phase::Verification;
+        }
+        Phase::Done
+    }
+}
+
+fn question_blocks_criterion(q: &Question, crit_id: &str, linked: &[&Task]) -> bool {
+    let names = |id: &str| q.data.blocks.iter().any(|b| b == id) || q.data.subject_id == id;
+    names(crit_id) || linked.iter().any(|t| names(&t.rec.id))
+}
