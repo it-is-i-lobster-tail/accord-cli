@@ -1,4 +1,4 @@
-//! Port of `internal/board/board_test.go`.
+//! Board judgments: currency, acceptance, readiness, phase and views.
 
 mod fixture;
 

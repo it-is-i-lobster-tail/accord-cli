@@ -32,6 +32,13 @@ push/publish/deploy.
   sessions), JSON responses, no SSE. Default port 7337, else a free port; the
   actual URL is published in `<data>/endpoint.json`. There is no socket or
   private RPC.
+- **Instance check**: `endpoint.json` also carries `instance_key`, a fresh
+  secret per service start. `GET <url>/instance?nonce=<hex>` (no auth)
+  answers `{"proof": sha256("accord-instance-proof\n<key>\n<nonce>")}`. The
+  CLI and the `accord mcp` bridge re-read `endpoint.json` and check the
+  proof before sending the user token (the bridge before every request), so
+  a stale URL now served by another process — another Accord home's
+  service included — is `unavailable`, never sent the token.
 - **Clients**, all speaking MCP to that endpoint:
   - apps (Claude Desktop / Claude Code via the stdio bridge `accord mcp`, or
     any host that takes a URL + bearer header);
@@ -103,15 +110,15 @@ Directories are created 0700.
 
 | path | contents |
 |---|---|
-| `accord.sqlite3` (+ `-wal`, `-shm`) | the database (WAL, foreign keys on) |
-| `artifacts/<sha[0:2]>/<sha256>` | content-addressed blobs (index in table `artifacts`) |
+| `accord.sqlite3` (+ `-wal`, `-shm`) | the database (WAL, foreign keys on), 0600 |
+| `artifacts/<sha[0:2]>/<sha256>` | content-addressed blobs (index in table `artifacts`), 0600; unreferenced ones pruned after `retention.artifact_days` |
 | `config.json` | optional; merged over the defaults |
 | `user.token` | user bearer token, 0600, created on first start |
-| `endpoint.json` | `{url, pid}` of the running service, 0600; removed on shutdown |
+| `endpoint.json` | `{url, pid, instance_key}` of the running service, 0600; removed on shutdown |
 | `accord.lock` | exclusive lock; a second `accordd` on the same directory refuses to start |
 | `worktrees/<objective>/` | `task-<task>` (+ `task-<task>.base.json`), `integration`, `review-<task>`, `verify-<candidate>`, `read-<assignment>` |
 | `logs/` | `<attempt>.log` worker logs (0600, token redacted); launchd stdout/stderr |
-| `backups/<timestamp>/` | backups (`accord backup`); the newest `retention.keep_backups` kept |
+| `backups/<timestamp>/` | backups (`accord backup`; files 0600); the newest `retention.keep_backups` kept |
 
 Branches created in the user's repository: `accord/<objective>/<task>`,
 `accord/<objective>/integration`. Nothing is pushed.
@@ -292,7 +299,7 @@ then block the task). Errors carry a hint (re-check in, fix arguments, stop).
 | `verify.complete` | tester | every required active criterion lacking current evidence on the job's candidate before this attempt has evidence from this attempt, or is named by a finding or question of this attempt (an objective-wide question covers all) |
 | `finding.open` | anyone | title; criteria active; task exists. Candidate = the verify job's subject for a tester, else the current candidate |
 | `finding.resolve` / `finding.dismiss` | user | finding open or routed; its unapproved corrective task is cancelled and its open product question withdrawn |
-| `question.ask` | agents | title; option keys/labels unique and non-blank; `blocks` name tasks or criteria of the objective (empty = objective-wide) |
+| `question.ask` | agents | title; no options (free-text question) or ≥ 2, keys/labels unique and non-blank; `blocks` name tasks or criteria of the objective (empty = objective-wide; for implement/review jobs the tool fills in the job's task) |
 | `question.answer` | user | question open; an existing option key or text; escalations with options need a key (except `task_blocked`, `product_finding`) |
 | `exception.accept` | user | rationale; names ≥ 1 active criterion or existing finding; covered routed findings' corrective tasks are cancelled |
 | `exception.revoke` | user | exception accepted → revoked; covered routed findings whose corrective task was cancelled return to open |
@@ -309,8 +316,9 @@ record-changing step, repeated to a fixpoint:
 
 1. **Supersede**: stale approvals → `reopened` (`approval.reopened`);
    baselines/plans that are not the latest or no longer current → `superseded`.
-2. **Completion check**: if readiness ≠ not_ready, queued jobs are cancelled
-   and nothing else runs (see Acceptance).
+2. **Completion check**: if readiness ≠ not_ready, nothing else runs (see
+   Acceptance) and, unless a verify attempt on the current candidate is in
+   flight (running, no terminal report yet), queued jobs are cancelled.
 3. **Automatic findings** (coordinator, blocking, route code): the latest
    candidate is `build_failed` and no finding names it; or a required,
    non-excepted criterion is `failed` on the current candidate and no blocking
@@ -357,7 +365,9 @@ record-changing step, repeated to a fixpoint:
    still wanted → re-queued if the user answered a question since its last
    attempt, or its last report changed records and attempts remain, else a
    `no_progress` escalation.
-10. **Status**: ready → `completed`, phase `done`, reason = readiness;
+10. **Status**: ready and no verify attempt in flight on the current
+    candidate → `completed`, phase `done`, reason = readiness (ready with
+    one in flight → `active`, see "Partial results wait");
     objective-wide question open, or open questions and no queued/running job
     → `waiting_input`; an impossible assignment → `blocked` (reason e.g.
     `no_independent_provider`, `no_profile_configured_for_<persona>`); else
@@ -373,7 +383,11 @@ stays current). They are processed in the `advance` of the terminal report, or
 once the job is no longer queued/running (succeeded, failed for good,
 cancelled). An attempt that ends without a terminal report and is retried
 keeps them deferred until the retry's terminal report. Evidence stays recorded;
-questions are not deferred. Readiness/completion is **not** deferred.
+questions are not deferred. Completion waits too: while a verify attempt on
+the current candidate is in flight, a ready objective stays `active`
+(phase verification, reason `verification in progress: completion waits for
+attempt <id>`) and completes in the advance of that attempt's terminal
+report, or once the attempt ends without one.
 
 **Tester binding.** A verify attempt's evidence, findings and
 `verify.complete` bind to the job's candidate (its subject, which must be
@@ -406,7 +420,8 @@ prompt.
 - Config: `roles[persona] = {selection, profiles[{profile, weight}]}`,
   `profiles[name] = {provider, model, effort, args}`, `providers[name] =
   {kind: claude|codex|script, binary, args, env}`. Objective overrides replace
-  a role wholesale and non-zero limit fields.
+  a role wholesale and non-zero limit fields (not the service-wide
+  concurrency limits).
 - Selection: `fixed` (first profile), `random` / `weighted` (deterministic
   choice seeded by sha256 of `objective/persona/subject`), `manual`
   (`manual_model` question).
@@ -470,7 +485,7 @@ queued jobs with `not_before ≤ now` whose objective is `active` or
 workspace (`task:<task>`, `review:<task>`, `integration:<obj>`,
 `verify:<cand>`, `read:<assignment>`); under `max_concurrent_jobs` and
 `max_concurrent_per_provider` (counted over all running and uncertain
-attempts, limits from the job's objective config); within the objective's
+attempts; service-wide limits, always from the service config); within the objective's
 budgets (`max_objective_attempts`, `max_objective_cost_usd`, 0 = unlimited —
 exceeding fails the objective and cancels its queued jobs). Claiming creates
 attempt `n = max(job.attempts, prior n) + 1` owned by this instance with a
@@ -512,7 +527,7 @@ not by exit code or chat:
 | `Succeeded` | terminal report accepted | succeeded |
 | `Retry` | exited or timed out without one | re-queued after `retry_backoff_base × 2^(n−1)` (≤ `retry_backoff_max`); failed when attempts are spent |
 | `Rejected` | subject no longer actionable before launch | re-queued now; failed when attempts are spent |
-| `Abandoned` | recovery found no terminal report | re-queued now (same session and worktree resume) |
+| `Abandoned` | recovery found no terminal report | re-queued now (same session and worktree resume); does not count against `max_attempts_per_job`, but the 5th abandoned attempt since the last user retry fails the job (`attempt abandoned 5 times …`) |
 | `Failed` | binary missing, provider config error, unknown provider | failed |
 
 A failed job raises `job_failed` (retry/stop). On a cancelled or failed
@@ -585,10 +600,20 @@ limits positive; a `default` verification environment.
 | `limits.job_timeout` / `lease_duration` | 45m / 2m |
 | `limits.retry_backoff_base` / `retry_backoff_max` | 15s / 5m |
 | `retention.artifact_days` / `keep_backups` | 0 (keep) / 7 |
+
+Artifact retention: with `artifact_days` > 0, `accordd` (with or without the
+scheduler) prunes at start and then daily: blobs whose file is older than
+`artifact_days` and that are not *referenced* are deleted and unindexed.
+Referenced = the sha256 appears (as any 64-hex token) in a record's current
+data, in any revision's data, or as an attempt's log, so evidence
+artifacts and worker logs of existing attempts are kept; re-storing a blob
+refreshes its age. The scan and deletion run in one write transaction.
 | `verification_envs.default` | `{description, setup[], env{}}` |
 | `allow_same_provider` | false |
 
 Per-objective overrides (`objective.create` / `objective.update`): `roles`,
-non-zero `limits`, `verification_env` (name). Durations use Go syntax
+non-zero `limits`, `verification_env` (name). `limits.max_concurrent_jobs`
+and `limits.max_concurrent_per_provider` are service-wide: only
+`config.json` sets them, and an override that sets either is rejected. Durations use Go syntax
 (`2s`, `45m`). `accordd` flags: `--home`, `--bind`, `--allow-host`,
 `--allow-origin`, `--no-scheduler`, `--tick`, `-v`; log filter `ACCORD_LOG`.

@@ -1,5 +1,5 @@
 //! Board records: kinds, the generic [`Record`] / [`Revision`] rows, and the
-//! typed payload of each kind (port of `internal/model/records.go`).
+//! typed payload of each kind.
 //!
 //! A record's `data` is one of the payload structs below, tied to its
 //! [`Kind`] by the [`RecordData`] trait; its `state` is a per-kind string with

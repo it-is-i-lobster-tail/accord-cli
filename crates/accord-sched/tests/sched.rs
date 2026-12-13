@@ -1,5 +1,4 @@
-//! Scheduler and executor tests (port of `internal/sched/*_test.go`, MCP
-//! worker model). Workers are fake providers that report by calling the
+//! Scheduler and executor tests. Workers are fake providers that report by calling the
 //! engine as their attempt identity.
 
 mod common;
@@ -12,7 +11,7 @@ use accord_core::ops::{FindingOpen, PlanTask};
 use accord_core::record::{
     CandidateState, ObjectiveState, QuestionState, Route, Severity, TaskState,
 };
-use accord_core::{AttemptState, Code, EventType, Identity, JobKind, JobState, Op, Persona};
+use accord_core::{AttemptState, Code, EventType, Identity, JobKind, JobState, Op, Persona, ids};
 use accord_provider::{Access, CancellationToken, ProviderError, RunResult};
 use accord_sched::tools;
 use common::*;
@@ -88,6 +87,52 @@ async fn claim_respects_global_and_provider_limits() {
         let (c, x) = running_per_provider(&fx);
         assert!(c <= 2 && x <= 2 && c + x <= 3, "limits broken: {c} {x}");
     }
+    fx.sched.wait_idle().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn concurrency_limits_come_from_the_service_config_only() {
+    let mut cfg = test_config();
+    cfg.limits.max_concurrent_jobs = 1;
+    let fx = Fx::with_config(cfg);
+    let g = Gate::new();
+    fx.set_all(g.behavior());
+    let objs = [fx.create(None), fx.create(None)];
+    // Overrides that set the service-wide limits are rejected on create and
+    // update; one stored anyway (e.g. written before the rule) is ignored.
+    for obj in &objs {
+        fx.eng
+            .exec(|tx| {
+                let r = tx.get_record(obj)?;
+                let mut od = r.decode::<accord_core::record::Objective>()?;
+                od.overrides = Some(ConfigOverrides {
+                    limits: Some(accord_core::config::Limits {
+                        max_concurrent_jobs: 10,
+                        max_concurrent_provider: 10,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                });
+                let data = serde_json::to_value(&od).expect("json");
+                tx.update_record(
+                    obj,
+                    None,
+                    &r.state,
+                    Some(&data),
+                    "user",
+                    &ids::new_request_id(),
+                )?;
+                Ok(())
+            })
+            .unwrap();
+    }
+    assert_eq!(fx.sched.tick_once().await.unwrap(), 1, "service limit 1");
+    assert_eq!(
+        fx.sched.tick_once().await.unwrap(),
+        0,
+        "at the service limit"
+    );
+    g.open();
     fx.sched.wait_idle().await;
 }
 

@@ -1,4 +1,4 @@
-//! The six views (port of `views.go`).
+//! The six views.
 //!
 //! Views are serialisable structs meant to be read by an LLM in a chat app
 //! and relayed to the user. They carry IDs and revs (needed to act: answer a

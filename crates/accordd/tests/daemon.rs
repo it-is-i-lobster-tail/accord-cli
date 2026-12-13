@@ -141,3 +141,85 @@ fn parses_flags() {
     let e = Args::try_parse_from(["accordd", "--version"]).expect_err("version");
     assert_eq!(e.kind(), clap::error::ErrorKind::DisplayVersion);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn artifact_retention_prunes_old_unreferenced_artifacts_at_start() {
+    use accord_core::timefmt::GO_ZERO;
+    use accord_core::{Kind, Record};
+    use std::sync::Arc;
+
+    let home = tempfile::tempdir().expect("tempdir");
+    std::fs::write(
+        home.path().join("config.json"),
+        br#"{"retention": {"artifact_days": 1}}"#,
+    )
+    .expect("config");
+    // Two old artifacts; a record mentions one of them.
+    let (kept, dropped, fresh) = {
+        let s = accord_store::Store::open(home.path(), Arc::new(accord_core::SystemClock))
+            .expect("store");
+        let kept = s.put_artifact("kept", "text/plain", b"kept").expect("put");
+        let dropped = s
+            .put_artifact("dropped", "text/plain", b"dropped")
+            .expect("put");
+        let fresh = s
+            .put_artifact("fresh", "text/plain", b"fresh")
+            .expect("put");
+        s.write(|tx| {
+            tx.create_record(
+                Record {
+                    id: "obj_1".into(),
+                    kind: Kind::Objective,
+                    objective_id: "obj_1".into(),
+                    key: String::new(),
+                    rev: 0,
+                    state: "active".into(),
+                    data: json!({"title": "t", "description": format!("see {}", kept.sha256)}),
+                    created_at: GO_ZERO,
+                    updated_at: GO_ZERO,
+                    updated_by: String::new(),
+                },
+                "user",
+                "r1",
+            )
+            .map(|_| ())
+        })
+        .expect("record");
+        let old = std::time::SystemTime::now() - Duration::from_secs(3 * 24 * 3600);
+        for sha in [&kept.sha256, &dropped.sha256] {
+            let p = s.artifacts().path(sha).expect("path");
+            std::fs::File::options()
+                .write(true)
+                .open(p)
+                .and_then(|f| f.set_modified(old))
+                .expect("backdate");
+        }
+        s.close().expect("close");
+        (kept.sha256, dropped.sha256, fresh.sha256)
+    };
+    let ct = CancellationToken::new();
+    let svc = Service::start(&args(home.path()), ct.clone())
+        .await
+        .expect("start");
+    let arts = svc.engine().store().artifacts().clone();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    while arts.has(&dropped) {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "old unreferenced artifact not pruned at start"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(arts.has(&kept), "a referenced artifact was pruned");
+    assert!(arts.has(&fresh), "a recent artifact was pruned");
+    let indexed = svc
+        .engine()
+        .store()
+        .read(|tx| tx.get_artifact_meta(&dropped).map(|_| ()));
+    assert!(indexed.is_err(), "pruned artifact still indexed");
+    ct.cancel();
+    tokio::time::timeout(Duration::from_secs(20), svc.wait())
+        .await
+        .expect("stops in time")
+        .expect("clean stop");
+}

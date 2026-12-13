@@ -1,4 +1,4 @@
-//! Records and revisions (port of `records.go`).
+//! Records and revisions.
 
 use accord_core::{EventType, Kind, Record, Revision};
 use rusqlite::Row;

@@ -91,7 +91,6 @@ fn fake_attempt(env: &Env, obj: &str, kind: JobKind, n: u32) -> (String, Identit
                 model: String::new(),
                 effort: String::new(),
                 session_id: String::new(),
-                token_hash: String::new(),
                 state: AssignmentState::Active,
                 attempts: 0,
                 cost_usd: 0.0,
@@ -110,6 +109,7 @@ fn fake_attempt(env: &Env, obj: &str, kind: JobKind, n: u32) -> (String, Identit
                 state: JobState::Running,
                 attempts: 1,
                 attempt_base: 0,
+                abandoned: 0,
                 max_attempts: 3,
                 not_before: now,
                 input: None,
@@ -187,6 +187,15 @@ async fn tools_list_per_identity() {
         assert_eq!(t.input_schema["type"], "object", "{}", t.name);
         assert!(t.input_schema["properties"].is_object(), "{}", t.name);
         assert!(t.description.len() > 40, "{}", t.name);
+        // retry_job does what `job.retry` accepts: failed or cancelled jobs.
+        if t.name == "accord_control" {
+            assert!(
+                t.description.contains("failed or cancelled"),
+                "{}",
+                t.description
+            );
+            assert!(!t.description.contains("escalated"), "{}", t.description);
+        }
     }
 }
 
@@ -1013,15 +1022,42 @@ async fn worker_defaults_and_conflicts() {
     let fid = f["records"][0]["id"].as_str().expect("fid").to_owned();
     let r = Env::call(&u, "accord_record", json!({"id": fid})).await;
     assert_eq!(r["record"]["data"]["task_id"], imp.subject_id.as_str());
+    // One option is not a choice: a question has none (free text) or >= 2.
+    let e = w
+        .call(
+            "accord_ask_question",
+            json!({"title": "Header row?", "context": "c", "options": [{"key": "yes", "label": "Yes"}], "recommendation": "yes"}),
+        )
+        .await
+        .expect_err("one option");
+    assert_eq!(e.code, "invalid", "{e}");
+    assert!(e.message.contains("at least two options"), "{e}");
     let q = Env::call(
         &w,
         "accord_ask_question",
-        json!({"title": "Header row?", "context": "c", "options": [{"key": "yes", "label": "Yes"}], "recommendation": "yes"}),
+        json!({"title": "Header row?", "context": "c",
+               "options": [{"key": "yes", "label": "Yes"}, {"key": "no", "label": "No"}],
+               "recommendation": "yes"}),
     )
     .await;
     let qid = q["records"][0]["id"].as_str().expect("qid").to_owned();
     let r = Env::call(&u, "accord_record", json!({"id": qid})).await;
     assert_eq!(r["record"]["data"]["blocks"][0], imp.subject_id.as_str());
+    // A free-text question (options omitted) is legitimate.
+    let q = Env::call(
+        &w,
+        "accord_ask_question",
+        json!({"title": "Which locale?", "context": "c", "recommendation": "en"}),
+    )
+    .await;
+    let qid = q["records"][0]["id"].as_str().expect("qid").to_owned();
+    let r = Env::call(&u, "accord_record", json!({"id": qid})).await;
+    assert_eq!(
+        r["record"]["data"]["options"]
+            .as_array()
+            .map_or(0, Vec::len),
+        0
+    );
     // A task submission without an observed commit is a validation error
     // that tells the worker what to do.
     let e = w

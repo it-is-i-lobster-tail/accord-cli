@@ -1,4 +1,4 @@
-//! Op appliers (port of `ops.go`): decode, validate (see
+//! Op appliers: decode, validate (see
 //! [`crate::validation`]) and write each change.
 
 use accord_core::ops::{

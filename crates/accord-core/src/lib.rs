@@ -1,7 +1,6 @@
 //! Accord's shared vocabulary.
 //!
-//! `accord-core` is the Rust port of the Go packages `internal/model`,
-//! `internal/api` and `internal/config`. It defines the types every other
+//! `accord-core` defines the types every other
 //! Accord crate speaks — board records, execution rows (assignments, jobs,
 //! attempts), events, configuration, report operations and their payloads,
 //! the persona permission matrix, error codes and the service request /
@@ -54,7 +53,7 @@ pub use duration::Duration;
 pub use error::{Code, Error, Result};
 pub use exec::{
     Actor, Assignment, AssignmentState, Attempt, AttemptState, Event, EventType, Identity, Job,
-    JobKind, JobState, Persona,
+    JobKind, JobState, MAX_ABANDONED_PER_JOB, Persona,
 };
 pub use ops::{Change, ChangeData, Op, Receipt, ReportRequest};
 pub use record::{Kind, Record, RecordData, Ref, Revision};

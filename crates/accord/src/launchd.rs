@@ -1,5 +1,4 @@
-//! `accord service`: `accordd` as a macOS user LaunchAgent (port of
-//! `internal/launchd`). The plist renders on every platform; installing,
+//! `accord service`: `accordd` as a macOS user LaunchAgent. The plist renders on every platform; installing,
 //! uninstalling and querying use `launchctl` and are macOS-only.
 
 use std::path::{Path, PathBuf};

@@ -1,5 +1,4 @@
-//! Service read and administration request/response types (port of the
-//! read half of `internal/api/api.go`). Reports are in [`crate::ops`].
+//! Service read and administration request/response types. Reports are in [`crate::ops`].
 
 use serde::{Deserialize, Serialize};
 

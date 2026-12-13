@@ -1,4 +1,4 @@
-//! Port of `flow_test.go`.
+//! Whole objectives through the workflow, stage by stage.
 
 mod common;
 

@@ -1,4 +1,5 @@
-//! Read-only service calls (port of `reads.go`). Each runs in one read
+//! Read-only service calls, plus artifact upload, backup and artifact
+//! retention. Each read runs in one read
 //! transaction, re-validates the caller's identity inside it, and never
 //! schedules work or writes anything (artifact upload and backup write
 //! files, not database state).
@@ -185,6 +186,26 @@ pub(crate) fn backup(inner: &Inner, who: &Identity, dest_dir: &str) -> Result<Ba
         db_bytes: i64::try_from(info.db_bytes).unwrap_or(i64::MAX),
         artifacts: i64::try_from(info.artifacts).unwrap_or(i64::MAX),
     })
+}
+
+pub(crate) fn prune_artifacts(inner: &Inner) -> Result<usize> {
+    let days = inner.cfg.retention.artifact_days;
+    if days <= 0 {
+        return Ok(0);
+    }
+    let cutoff = inner.clock.now() - time::Duration::days(days);
+    let n = inner
+        .store
+        .prune_artifacts(cutoff)
+        .map_err(|e| Error::internal(format!("prune artifacts: {e}")))?;
+    if n > 0 {
+        tracing::info!(
+            deleted = n,
+            artifact_days = days,
+            "pruned unreferenced artifacts"
+        );
+    }
+    Ok(n)
 }
 
 /// Whether `p` is strictly inside `parent`.

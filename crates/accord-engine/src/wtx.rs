@@ -1,4 +1,4 @@
-//! The state of one engine write transaction (port of `wtx.go`).
+//! The state of one engine write transaction.
 //!
 //! Every mutation (a report, an attempt outcome, a budget failure) runs in
 //! exactly one store write transaction. [`Wtx`] carries what the protocol,

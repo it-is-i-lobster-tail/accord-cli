@@ -1,4 +1,4 @@
-//! Recovery (port of `recovery.go`, with the MCP-era reconciliation rule):
+//! Recovery of attempts left behind by crashes and lost leases:
 //! running attempts nobody executes become `uncertain`; each uncertain
 //! attempt is reconciled before any retry — its terminal report accepted ⇒
 //! succeeded, otherwise abandoned (observed worktree effects noted, nothing

@@ -1,4 +1,4 @@
-//! The check-in protocol (port of `report.go`): one report is one write
+//! The check-in protocol: one report is one write
 //! transaction.
 //!
 //! 1. **Authenticate** — the identity is re-validated inside the

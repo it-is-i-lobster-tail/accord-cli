@@ -110,6 +110,11 @@ async fn not_running_usage_and_offline_commands() {
     let o = accord(h, &["--help"]).await;
     assert_eq!(o.code, EXIT_OK);
     assert!(o.stdout.contains("objective"));
+    // `retry` re-queues what `job.retry` accepts: failed or cancelled jobs.
+    let o = accord(h, &["retry", "--help"]).await;
+    assert_eq!(o.code, EXIT_OK);
+    assert!(o.stdout.contains("failed or cancelled"), "{}", o.stdout);
+    assert!(!o.stdout.contains("escalated"), "{}", o.stdout);
 
     let o = accord(h, &["version"]).await;
     assert_eq!(o.code, EXIT_OK);
@@ -596,4 +601,33 @@ async fn main_commands_end_to_end() {
     svc.wait().await.expect("stop");
     let o = accord(h, &["status"]).await;
     assert_eq!(o.code, EXIT_NOT_RUNNING);
+}
+
+/// `endpoint.json` left behind by a dead service whose port another Accord
+/// service now uses: the CLI checks the instance before sending the token,
+/// so it reports "not running" (exit 3), never "unauthorized".
+#[tokio::test(flavor = "multi_thread")]
+async fn stale_endpoint_served_by_another_service_is_not_running() {
+    let mine = tempfile::tempdir().expect("tempdir");
+    let theirs = tempfile::tempdir().expect("tempdir");
+    let (svc, ct) = start(theirs.path()).await;
+    accord_core::config::ensure_user_token(mine.path()).expect("token");
+    accord_core::config::write_endpoint(
+        mine.path(),
+        &accord_core::config::Endpoint {
+            url: svc.url().to_owned(),
+            pid: 1,
+            instance_key: "the-dead-service-key".into(),
+        },
+    )
+    .expect("endpoint");
+    let o = accord(mine.path(), &["status"]).await;
+    assert_eq!(o.code, EXIT_NOT_RUNNING, "{}", o.stderr);
+    assert!(o.stderr.contains("not the accordd"), "{}", o.stderr);
+    assert!(!o.stderr.contains("unauthorized"), "{}", o.stderr);
+    // Its own endpoint works.
+    let o = accord(theirs.path(), &["status"]).await;
+    assert_eq!(o.code, EXIT_OK, "{}", o.stderr);
+    ct.cancel();
+    svc.wait().await.expect("stop");
 }

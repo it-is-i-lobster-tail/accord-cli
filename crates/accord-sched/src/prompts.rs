@@ -1,5 +1,4 @@
-//! Prompt construction (port of `prompts.go`, with the MCP-era reporting
-//! contract). Each job kind has one function producing the persona's system
+//! Prompt construction, including the MCP reporting contract. Each job kind has one function producing the persona's system
 //! prompt and the scoped task prompt.
 //!
 //! Context is scoped: a worker sees the objective, the criteria and only the
@@ -198,7 +197,7 @@ fn system_prompt(p: Persona, kind: JobKind) -> String {
     b.push_str("- Never look for, print or ask for credentials or tokens. The Accord tools are already authorised for this run.\n");
     b.push_str(
         "\nRules for everyone:\n\
-         - Material ambiguity (a choice that changes behaviour the user would care about): do not guess. Ask a question with at least two options, the consequences of each, and your recommendation. For minor ambiguity, make a reasonable assumption and state it in your result.\n\
+         - Material ambiguity (a choice that changes behaviour the user would care about): do not guess. Ask a question with at least two options, the consequences of each, and your recommendation (or no options if only a free-text answer makes sense). For minor ambiguity, make a reasonable assumption and state it in your result.\n\
          - Classify every finding by route: \"code\" (a defect in code), \"interface\" (the design or an interface is wrong), \"assumption\" (a research assumption is wrong), \"product\" (needs a product decision by the user); and by severity: \"blocking\" (prevents a required criterion from being met) or \"non_blocking\".\n\
          - Agreement never overrides a failing check: never approve something you observed failing.\n",
     );

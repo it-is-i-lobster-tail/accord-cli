@@ -1,4 +1,4 @@
-//! Assignments, jobs, attempts and the artifact index (port of `exec.go`).
+//! Assignments, jobs, attempts and the artifact index.
 
 use accord_core::record::ArtifactRef;
 use accord_core::timefmt::GO_ZERO;
@@ -14,7 +14,7 @@ use crate::{
 
 // ---------------------------------------------------------------- assignments
 
-const ASSIGNMENT_COLS: &str = "id, objective_id, persona, subject_id, profile, provider, model, effort, session_id, token_hash, state, attempts, cost_usd, created_at";
+const ASSIGNMENT_COLS: &str = "id, objective_id, persona, subject_id, profile, provider, model, effort, session_id, state, attempts, cost_usd, created_at";
 
 fn scan_assignment(r: &Row<'_>) -> Result<Assignment> {
     Ok(Assignment {
@@ -27,17 +27,16 @@ fn scan_assignment(r: &Row<'_>) -> Result<Assignment> {
         model: r.get(6)?,
         effort: r.get(7)?,
         session_id: r.get(8)?,
-        token_hash: r.get(9)?,
-        state: col_enum(r, 10)?,
-        attempts: r.get(11)?,
-        cost_usd: r.get(12)?,
-        created_at: col_time(r, 13)?,
+        state: col_enum(r, 9)?,
+        attempts: r.get(10)?,
+        cost_usd: r.get(11)?,
+        created_at: col_time(r, 12)?,
     })
 }
 
 // ---------------------------------------------------------------- jobs
 
-const JOB_COLS: &str = "id, objective_id, kind, subject_id, subject_rev, round, dedupe_key, assignment_id, state, attempts, attempt_base, max_attempts, not_before, input, error, created_at, updated_at";
+const JOB_COLS: &str = "id, objective_id, kind, subject_id, subject_rev, round, dedupe_key, assignment_id, state, attempts, attempt_base, max_attempts, not_before, input, error, created_at, updated_at, abandoned";
 
 fn scan_job(r: &Row<'_>) -> Result<Job> {
     let id: String = r.get(0)?;
@@ -61,6 +60,7 @@ fn scan_job(r: &Row<'_>) -> Result<Job> {
         error: r.get(14)?,
         created_at: col_time(r, 15)?,
         updated_at: col_time(r, 16)?,
+        abandoned: r.get(17)?,
         id,
     })
 }
@@ -333,7 +333,7 @@ fn not_found_unless_one(n: usize, what: &str, id: &str) -> Result<()> {
 }
 
 impl WriteTx<'_> {
-    /// Inserts `a` (including `token_hash`). A `created_at` of
+    /// Inserts `a`. A `created_at` of
     /// [`GO_ZERO`] is set to the store clock. Returns
     /// [`StoreError::Exists`] if the ID exists.
     pub fn create_assignment(&mut self, a: &Assignment) -> Result<()> {
@@ -349,7 +349,7 @@ impl WriteTx<'_> {
         };
         let n = self.exec(
             &format!(
-                "INSERT OR IGNORE INTO assignments({ASSIGNMENT_COLS}) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)"
+                "INSERT OR IGNORE INTO assignments({ASSIGNMENT_COLS}) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)"
             ),
             rusqlite::params![
                 a.id,
@@ -361,7 +361,6 @@ impl WriteTx<'_> {
                 a.model,
                 a.effort,
                 a.session_id,
-                a.token_hash,
                 a.state.as_str(),
                 a.attempts,
                 a.cost_usd,
@@ -405,7 +404,7 @@ impl WriteTx<'_> {
         let now = fmt_time(self.now());
         let n = self.exec(
             &format!(
-                "INSERT OR IGNORE INTO jobs({JOB_COLS}) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)"
+                "INSERT OR IGNORE INTO jobs({JOB_COLS}) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)"
             ),
             rusqlite::params![
                 job.id,
@@ -424,21 +423,23 @@ impl WriteTx<'_> {
                 input,
                 job.error,
                 now,
-                now
+                now,
+                job.abandoned
             ],
         )?;
         Ok(n == 1)
     }
 
     /// Writes the mutable fields of `j` (`state`, `attempts`,
-    /// `attempt_base`, `error`, `not_before`, `input`), selected by `j.id`,
+    /// `attempt_base`, `abandoned`, `error`, `not_before`, `input`), selected
+    /// by `j.id`,
     /// and sets `updated_at` to the store clock. Other fields are ignored.
     /// Returns [`StoreError::NotFound`] if the ID does not exist.
     pub fn update_job(&mut self, j: &Job) -> Result<()> {
         let input = j.input.as_ref().map(to_json).transpose()?;
         let n = self.exec(
             "UPDATE jobs SET state = ?1, attempts = ?2, attempt_base = ?3, error = ?4, not_before = ?5,
-             input = ?6, updated_at = ?7 WHERE id = ?8",
+             input = ?6, updated_at = ?7, abandoned = ?8 WHERE id = ?9",
             rusqlite::params![
                 j.state.as_str(),
                 j.attempts,
@@ -447,6 +448,7 @@ impl WriteTx<'_> {
                 fmt_time(j.not_before),
                 input,
                 fmt_time(self.now()),
+                j.abandoned,
                 j.id
             ],
         )?;

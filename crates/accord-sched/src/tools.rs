@@ -50,7 +50,7 @@ pub const REPORT_FINDING: ToolSpec = ToolSpec {
 pub const ASK_QUESTION: ToolSpec = ToolSpec {
     name: "accord_ask_question",
     args: "{title, context, options[{key, label, consequences}], recommendation, blocks[]}",
-    purpose: "raises a material ambiguity for the user (at least two options; blocks: IDs of tasks it blocks, empty blocks the objective)",
+    purpose: "raises a material ambiguity for the user (options: at least two, or none for a free-text question; blocks: IDs of tasks or criteria it blocks, empty blocks the objective, except in implement/review jobs, where empty blocks your task)",
 };
 
 /// research → `brief.put`.

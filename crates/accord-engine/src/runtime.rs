@@ -1,4 +1,4 @@
-//! The scheduler's write path (port of `runtime.go`).
+//! The scheduler's write path: attempt outcomes and budget exhaustion.
 //!
 //! * [`Engine::exec`](crate::Engine::exec) / [`Engine::query`](crate::Engine::query)
 //!   run a closure in one write / read transaction (the scheduler claims
@@ -8,7 +8,9 @@
 //!   attempt's outcome, revokes its token, and reconciles the job, all in
 //!   one transaction, then settles the objective:
 //!   * `Succeeded` → job succeeded;
-//!   * `Abandoned` → job re-queued now (resuming);
+//!   * `Abandoned` → job re-queued now (resuming); not counted against the
+//!     attempt budget, but the job fails once it has
+//!     [`MAX_ABANDONED_PER_JOB`] abandoned attempts since the last user retry;
 //!   * `Retry` → re-queued after [`Limits::retry_backoff`] of the attempts
 //!     used, or failed once the attempt budget is spent;
 //!   * `Rejected` → re-queued now with fresh context, or failed once the
@@ -26,7 +28,7 @@
 //! [`Limits::retry_backoff`]: accord_core::config::Limits::retry_backoff
 
 use accord_core::record::{ArtifactRef, Escalation, Objective, ObjectiveState, Question};
-use accord_core::{Actor, AttemptState, Config, Error, JobState, Result};
+use accord_core::{Actor, AttemptState, Config, Error, JobState, MAX_ABANDONED_PER_JOB, Result};
 use accord_store::WriteTx;
 
 use crate::Inner;
@@ -143,7 +145,6 @@ pub(crate) fn finish_attempt(inner: &Inner, out: AttemptOutcome) -> Result<()> {
             let (obj_rec, _) = w.objective()?;
             let obj_state = obj_rec.state_as::<Objective>()?;
             let dead = matches!(obj_state, ObjectiveState::Cancelled | ObjectiveState::Failed);
-            let used = j.attempts_used();
             j.error.clone_from(&out.error);
             let limits = w.config()?.limits;
             enum Next {
@@ -151,9 +152,19 @@ pub(crate) fn finish_attempt(inner: &Inner, out: AttemptOutcome) -> Result<()> {
                 Requeue(time::OffsetDateTime, String),
                 Fail(String),
             }
+            if out.kind == OutcomeKind::Abandoned {
+                // Not the worker's fault: an abandoned attempt does not use
+                // the attempt budget, but abandonment is bounded separately.
+                j.abandoned += 1;
+            }
+            let used = j.attempts_used();
             let exhausted = used >= j.max_attempts;
             let next = match out.kind {
                 OutcomeKind::Succeeded => Next::Succeed,
+                OutcomeKind::Abandoned if j.abandoned >= MAX_ABANDONED_PER_JOB => Next::Fail(format!(
+                    "attempt abandoned {} times (service restarts or lost leases)",
+                    j.abandoned
+                )),
                 OutcomeKind::Abandoned => Next::Requeue(now, "attempt abandoned; resuming".into()),
                 OutcomeKind::Retry if exhausted => Next::Fail("attempts exhausted".into()),
                 OutcomeKind::Retry => {
@@ -195,6 +206,7 @@ pub(crate) fn finish_attempt(inner: &Inner, out: AttemptOutcome) -> Result<()> {
                 }
                 Next::Fail(why) => {
                     let (jid, kind) = (j.id.clone(), j.kind);
+                    let started = j.attempts - j.attempt_base;
                     w.set_job_state(j, JobState::Failed, &out.error)?;
                     if !dead {
                         let b = w.board()?;
@@ -203,7 +215,7 @@ pub(crate) fn finish_attempt(inner: &Inner, out: AttemptOutcome) -> Result<()> {
                             Question {
                                 title: format!("Job {jid} ({kind}) failed"),
                                 context: format!(
-                                    "{why} after {used} attempt(s): {}",
+                                    "{why} after {started} attempt(s): {}",
                                     out.error
                                 ),
                                 options: retry_options(),

@@ -88,7 +88,6 @@ CREATE TABLE IF NOT EXISTS assignments (
   model        TEXT NOT NULL DEFAULT '',
   effort       TEXT NOT NULL DEFAULT '',
   session_id   TEXT NOT NULL DEFAULT '',
-  token_hash   TEXT NOT NULL,
   state        TEXT NOT NULL,
   attempts     INTEGER NOT NULL DEFAULT 0,
   cost_usd     REAL NOT NULL DEFAULT 0,
@@ -108,6 +107,7 @@ CREATE TABLE IF NOT EXISTS jobs (
   state         TEXT NOT NULL,
   attempts      INTEGER NOT NULL DEFAULT 0,
   attempt_base  INTEGER NOT NULL DEFAULT 0,
+  abandoned     INTEGER NOT NULL DEFAULT 0,  -- abandoned attempts since the last user retry
   max_attempts  INTEGER NOT NULL,
   not_before    TEXT NOT NULL,
   input         TEXT,

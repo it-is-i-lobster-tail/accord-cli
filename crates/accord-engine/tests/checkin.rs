@@ -1,4 +1,4 @@
-//! Port of `checkin_test.go`.
+//! The check-in protocol: reports, replays, revisions and receipts.
 
 mod common;
 

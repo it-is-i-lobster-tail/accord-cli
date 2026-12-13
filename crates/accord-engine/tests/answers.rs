@@ -1,4 +1,4 @@
-//! Port of `answers_test.go`.
+//! Answering questions.
 //!
 //! The rule: answering a question asked by persona P re-runs P's stage job
 //! with the answer while that stage's artifact is not approved; once it is

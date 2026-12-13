@@ -1,4 +1,4 @@
-//! Port of internal/worktree/worktree_test.go.
+//! Worktree management against real git repositories.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;

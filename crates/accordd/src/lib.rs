@@ -13,8 +13,13 @@
 //! 3. load and validate `config.json`; ensure `user.token` (0600);
 //! 4. open the store and build the engine;
 //! 5. serve MCP over loopback Streamable HTTP and write
-//!    `<data>/endpoint.json` `{url, pid}`;
-//! 6. start the scheduler (see [`start_scheduler`], the one integration
+//!    `<data>/endpoint.json` `{url, pid, instance_key}` (a fresh secret
+//!    the service proves on `<url>/instance` so clients never send a token
+//!    to another process on a stale URL);
+//! 6. start artifact retention when `retention.artifact_days` > 0 (prune
+//!    now, then every [`ARTIFACT_PRUNE_INTERVAL`]; see
+//!    [`start_artifact_retention`]), even with `--no-scheduler`;
+//! 7. start the scheduler (see [`start_scheduler`], the one integration
 //!    point), unless `--no-scheduler`.
 //!
 //! On shutdown the HTTP server drains in-flight requests, the scheduler
@@ -52,6 +57,37 @@ pub const DEFAULT_PORT: u16 = 7337;
 
 /// How long the scheduler gets to wind down after the server has stopped.
 const SCHEDULER_GRACE: StdDuration = StdDuration::from_secs(10);
+
+/// How often artifact retention (`retention.artifact_days`) is applied
+/// after the prune at start-up.
+pub const ARTIFACT_PRUNE_INTERVAL: StdDuration = StdDuration::from_secs(24 * 60 * 60);
+
+/// Applies artifact retention now and then every `every` until `shutdown`
+/// (nothing when `retention.artifact_days` is 0). Failures are logged and
+/// retried at the next interval.
+pub fn start_artifact_retention(
+    engine: Engine,
+    every: StdDuration,
+    shutdown: CancellationToken,
+) -> Option<JoinHandle<()>> {
+    if engine.config().retention.artifact_days <= 0 {
+        return None;
+    }
+    Some(tokio::spawn(async move {
+        loop {
+            let eng = engine.clone();
+            match tokio::task::spawn_blocking(move || eng.prune_artifacts()).await {
+                Ok(Ok(_)) => {}
+                Ok(Err(e)) => tracing::warn!(error = %e.message, "artifact retention"),
+                Err(e) => tracing::warn!(error = %e, "artifact retention task"),
+            }
+            tokio::select! {
+                () = shutdown.cancelled() => break,
+                () = tokio::time::sleep(every) => {}
+            }
+        }
+    }))
+}
 
 /// Command-line arguments.
 #[derive(Debug, Clone, Parser)]
@@ -181,6 +217,7 @@ pub struct Service {
     shutdown: CancellationToken,
     server: JoinHandle<std::io::Result<()>>,
     scheduler: Option<JoinHandle<()>>,
+    retention: Option<JoinHandle<()>>,
     _lock: File,
 }
 
@@ -239,7 +276,7 @@ fn lock(data_dir: &std::path::Path) -> Result<File, DaemonError> {
 }
 
 impl Service {
-    /// Starts the service (steps 1–6 of the crate docs). The service runs
+    /// Starts the service (steps 1–7 of the crate docs). The service runs
     /// until `shutdown` is cancelled; then call [`Service::wait`].
     pub async fn start(args: &Args, shutdown: CancellationToken) -> Result<Service, DaemonError> {
         let data_dir =
@@ -275,10 +312,14 @@ impl Service {
         // Cancelled with `shutdown`, or by us if start-up fails after the
         // listener is up.
         let shutdown = shutdown.child_token();
+        // Proves to clients that read endpoint.json that this process is the
+        // one it names (see `accord_mcp::verify_instance`).
+        let instance_key = ids::random_hex(32);
         let opts = |bind: SocketAddr| HttpOptions {
             bind,
             allowed_hosts: args.allow_host.clone(),
             allowed_origins: args.allow_origin.clone(),
+            instance_key: Some(instance_key.clone()),
             ..HttpOptions::default()
         };
         let bound = match args.bind {
@@ -306,11 +347,15 @@ impl Service {
             &config::Endpoint {
                 url: bound.url.clone(),
                 pid: std::process::id(),
+                instance_key: instance_key.clone(),
             },
         ) {
             shutdown.cancel();
             return Err(setup("endpoint file")(e));
         }
+
+        let retention =
+            start_artifact_retention(engine.clone(), ARTIFACT_PRUNE_INTERVAL, shutdown.clone());
 
         let scheduler = if args.no_scheduler {
             engine.set_scheduler_info(|| (false, 0));
@@ -343,6 +388,7 @@ impl Service {
             shutdown,
             server: bound.join,
             scheduler,
+            retention,
             _lock: lock,
         })
     }
@@ -397,6 +443,10 @@ impl Service {
             && tokio::time::timeout(SCHEDULER_GRACE, s).await.is_err()
         {
             tracing::warn!("scheduler did not stop in time");
+        }
+        if let Some(r) = self.retention.take() {
+            // Cancelled with the shutdown token; a prune in progress finishes.
+            let _ = tokio::time::timeout(SCHEDULER_GRACE, r).await;
         }
         // Remove the endpoint only if it is still ours.
         if config::read_endpoint(&self.data_dir).is_ok_and(|ep| ep.url == self.url)

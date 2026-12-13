@@ -1,6 +1,5 @@
 //! Execution rows — personas, actors, caller identities, assignments, jobs,
-//! attempts — and the application event log (port of
-//! `internal/model/exec.go`).
+//! attempts — and the application event log.
 
 use std::fmt;
 use std::str::FromStr;
@@ -239,11 +238,6 @@ pub struct Assignment {
     /// Provider session, explicit.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub session_id: String,
-    /// Legacy column (`assignments.token_hash`). Bearer tokens are now
-    /// attempt-scoped ([`Attempt::token_hash`]); the store keeps the column
-    /// for schema parity. Never serialised.
-    #[serde(skip)]
-    pub token_hash: String,
     /// State.
     pub state: AssignmentState,
     /// Attempts consumed.
@@ -354,6 +348,11 @@ pub struct Job {
     pub attempt_base: i64,
     /// Attempt budget since the last user retry.
     pub max_attempts: i64,
+    /// Attempts abandoned (service restart, lost lease) since the last user
+    /// retry (`jobs.abandoned`). They do not count against `max_attempts`;
+    /// at [`MAX_ABANDONED_PER_JOB`] the job fails instead of resuming again.
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub abandoned: i64,
     /// Not to be started before this time (retry backoff).
     #[serde(with = "crate::timefmt::rfc3339")]
     pub not_before: OffsetDateTime,
@@ -371,10 +370,16 @@ pub struct Job {
     pub updated_at: OffsetDateTime,
 }
 
+/// Abandoned attempts a job may have since the last user retry: the one
+/// that reaches this bound fails the job instead of re-queuing it, so a job
+/// whose attempts keep being abandoned does not loop forever.
+pub const MAX_ABANDONED_PER_JOB: i64 = 5;
+
 impl Job {
-    /// Attempts consumed since the last user retry.
+    /// Attempts consumed since the last user retry; abandoned attempts are
+    /// not counted.
     pub fn attempts_used(&self) -> i64 {
-        self.attempts - self.attempt_base
+        self.attempts - self.attempt_base - self.abandoned
     }
 
     /// Whether the attempt budget since the last user retry is spent.

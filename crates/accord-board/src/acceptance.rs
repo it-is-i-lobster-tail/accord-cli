@@ -1,5 +1,4 @@
-//! Per-criterion acceptance, blocking helpers, readiness and phase (port of
-//! `acceptance.go`).
+//! Per-criterion acceptance, blocking helpers, readiness and phase.
 
 use std::fmt;
 

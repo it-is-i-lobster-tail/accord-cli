@@ -1,5 +1,4 @@
-//! Service configuration (port of `internal/model/config.go` and
-//! `internal/config`): the [`Config`] types and defaults, per-objective
+//! Service configuration: the [`Config`] types and defaults, per-objective
 //! [`ConfigOverrides`], loading/parsing/saving/validating/resolving
 //! `config.json`, and data-directory layout.
 //!
@@ -152,9 +151,11 @@ pub struct Limits {
     pub max_correction_rounds: i64,
     /// Attempts per job (since the last user retry).
     pub max_attempts_per_job: i64,
-    /// Concurrent jobs, service-wide.
+    /// Concurrent jobs, service-wide (service config only; not overridable
+    /// per objective).
     pub max_concurrent_jobs: i64,
-    /// Concurrent jobs per provider.
+    /// Concurrent jobs per provider, service-wide (service config only; not
+    /// overridable per objective).
     #[serde(rename = "max_concurrent_per_provider")]
     pub max_concurrent_provider: i64,
     /// Total attempts per objective.
@@ -421,6 +422,19 @@ pub struct Endpoint {
     pub url: String,
     /// The service's process ID.
     pub pid: u32,
+    /// A random secret of this service start (empty from older builds).
+    /// Clients prove the service at `url` is this one before sending a
+    /// token: the service answers a nonce with [`instance_proof`], so a
+    /// stale URL now served by another process is detected.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub instance_key: String,
+}
+
+/// The service's answer to `nonce` for `instance_key`:
+/// `sha256("accord-instance-proof\n<key>\n<nonce>")` in hex. Proves
+/// knowledge of the key without revealing it.
+pub fn instance_proof(instance_key: &str, nonce: &str) -> String {
+    crate::ids::token_hash(&format!("accord-instance-proof\n{instance_key}\n{nonce}"))
 }
 
 /// Writes `ep` to [`endpoint_file`] atomically (mode 0600), creating the
@@ -774,6 +788,16 @@ impl Config {
         }
         if let Some(l) = &ov.limits {
             validate_limits("overrides.limits", l, true, &mut errs);
+            for (name, v) in [
+                ("max_concurrent_jobs", l.max_concurrent_jobs),
+                ("max_concurrent_per_provider", l.max_concurrent_provider),
+            ] {
+                if v != 0 {
+                    errs.push(format!(
+                        "overrides.limits.{name} is a service-wide limit; set it in config.json, not per objective"
+                    ));
+                }
+            }
         }
         if !ov.verification_env.is_empty()
             && !self.verification_envs.contains_key(&ov.verification_env)
@@ -796,7 +820,8 @@ impl Config {
 
     /// Merges per-objective overrides over this config (Go
     /// `config.Resolve`): role overrides replace the whole role config per
-    /// persona; non-zero limit fields override. `self` is not modified. (The
+    /// persona; non-zero limit fields override, except the service-wide
+    /// concurrency limits, which are always the service's. `self` is not modified. (The
     /// verification environment is a selection, not part of `Config`; see
     /// [`verification_env_name`].)
     #[must_use]
@@ -823,8 +848,9 @@ impl Config {
             set(&mut o.max_review_cycles, l.max_review_cycles);
             set(&mut o.max_correction_rounds, l.max_correction_rounds);
             set(&mut o.max_attempts_per_job, l.max_attempts_per_job);
-            set(&mut o.max_concurrent_jobs, l.max_concurrent_jobs);
-            set(&mut o.max_concurrent_provider, l.max_concurrent_provider);
+            // `max_concurrent_jobs` / `max_concurrent_per_provider` are
+            // service-wide: overrides cannot set them (rejected by
+            // `validate_overrides`, ignored here).
             set(&mut o.max_objective_attempts, l.max_objective_attempts);
             if l.max_objective_cost_usd != 0.0 {
                 o.max_objective_cost_usd = l.max_objective_cost_usd;

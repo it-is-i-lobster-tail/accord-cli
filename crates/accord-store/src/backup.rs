@@ -1,4 +1,5 @@
-//! Backups (port of `backup.go`).
+//! Backups: a consistent copy of the database and artifacts, and pruning
+//! of old backups.
 
 use std::fs::{self, File};
 use std::io;
@@ -6,7 +7,9 @@ use std::path::{Path, PathBuf};
 
 use time::{OffsetDateTime, UtcOffset};
 
-use crate::{ARTIFACTS_DIR, DB_FILE, Result, Store, StoreError, create_dir_private, open_conn};
+use crate::{
+    ARTIFACTS_DIR, DB_FILE, Result, Store, StoreError, create_dir_private, open_conn, private_file,
+};
 
 /// What [`Store::backup`] wrote.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -61,6 +64,9 @@ impl Store {
             std::path::absolute(dest_dir.join(DB_FILE)).map_err(backup_err(dest_dir.display()))?;
         // A dedicated connection: VACUUM INTO cannot run inside a
         // transaction and writes a new file.
+        // VACUUM INTO accepts an empty target; creating it first makes the
+        // copy 0600 like the original.
+        private_file(&dest).map_err(backup_err(dest.display()))?;
         {
             let conn = open_conn(self.path(), false)?;
             conn.execute("VACUUM INTO ?1", [dest.to_string_lossy().as_ref()])?;

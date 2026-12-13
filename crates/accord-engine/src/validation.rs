@@ -1,5 +1,5 @@
 //! Payload validation and the gate rules of every op (ARCHITECTURE.md,
-//! "Gate rules"; port of the checks in `ops.go`).
+//! "Gate rules").
 //!
 //! These functions are pure (or, for `objective.create`, only inspect the
 //! repository): they look at a [`Board`], the target record and the decoded
@@ -1079,11 +1079,17 @@ pub fn options(opts: &[QuestionOption]) -> Result<()> {
     Ok(())
 }
 
-/// `question.ask`: title, options, and `blocks` naming tasks or criteria of
-/// this objective.
+/// `question.ask`: title; either no options (a free-text question) or at
+/// least two (one option is not a choice); and `blocks` naming tasks or
+/// criteria of this objective (empty = objective-wide).
 pub fn question_ask(b: &Board, p: &QuestionAsk, source: &str) -> Result<Question> {
     if blank(&p.title) {
         return Err(Error::invalid("question title is required"));
+    }
+    if p.options.len() == 1 {
+        return Err(Error::invalid(
+            "a question needs at least two options, or none for a free-text answer",
+        ));
     }
     options(&p.options)?;
     for id in &p.blocks {

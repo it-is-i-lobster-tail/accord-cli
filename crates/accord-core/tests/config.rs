@@ -1,4 +1,5 @@
-//! Port of internal/config/config_test.go, plus default and merge cases.
+//! Configuration: defaults, loading, merging, validation, overrides and
+//! data-directory files.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -361,6 +362,31 @@ fn validate_overrides() {
 }
 
 #[test]
+fn overrides_cannot_set_service_wide_concurrency_limits() {
+    let cfg = Config::default();
+    let ov = ConfigOverrides {
+        limits: Some(Limits {
+            max_concurrent_jobs: 10,
+            max_concurrent_provider: 5,
+            max_attempts_per_job: 7,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let e = cfg.validate_overrides(Some(&ov)).unwrap_err();
+    assert_eq!(e.code, Code::Invalid);
+    assert_eq!(
+        e.message,
+        "config overrides: overrides.limits.max_concurrent_jobs is a service-wide limit; set it in config.json, not per objective; overrides.limits.max_concurrent_per_provider is a service-wide limit; set it in config.json, not per objective"
+    );
+    // Resolving ignores them (a stored override cannot raise them).
+    let got = cfg.resolve(Some(&ov));
+    assert_eq!(got.limits.max_concurrent_jobs, 3);
+    assert_eq!(got.limits.max_concurrent_provider, 2);
+    assert_eq!(got.limits.max_attempts_per_job, 7);
+}
+
+#[test]
 fn retry_backoff() {
     let l = Config::default().limits;
     assert_eq!(l.retry_backoff(1), Duration::from_secs(15));
@@ -378,12 +404,28 @@ fn endpoint_and_user_token_files() {
     let ep = Endpoint {
         url: "http://127.0.0.1:4000/mcp".into(),
         pid: 42,
+        instance_key: "k".into(),
     };
     write_endpoint(&dir, &ep).unwrap();
     assert_eq!(read_endpoint(&dir).unwrap(), ep);
     let raw: serde_json::Value =
         serde_json::from_slice(&std::fs::read(endpoint_file(&dir)).unwrap()).unwrap();
-    assert_eq!(raw, json!({"url": "http://127.0.0.1:4000/mcp", "pid": 42}));
+    assert_eq!(
+        raw,
+        json!({"url": "http://127.0.0.1:4000/mcp", "pid": 42, "instance_key": "k"})
+    );
+    // An endpoint file from an older build has no instance key.
+    std::fs::write(
+        endpoint_file(&dir),
+        br#"{"url": "http://127.0.0.1:4000/mcp", "pid": 42}"#,
+    )
+    .unwrap();
+    assert_eq!(read_endpoint(&dir).unwrap().instance_key, "");
+    // The proof depends on key and nonce and does not contain the key.
+    let p = instance_proof("k", "n1");
+    assert_eq!(p.len(), 64);
+    assert_ne!(p, instance_proof("k", "n2"));
+    assert_ne!(p, instance_proof("k2", "n1"));
     remove_endpoint(&dir).unwrap();
     remove_endpoint(&dir).unwrap();
     assert_eq!(read_endpoint(&dir).unwrap_err().code, Code::NotFound);

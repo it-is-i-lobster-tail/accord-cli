@@ -1,4 +1,4 @@
-//! A tiny DSL for building objective snapshots (port of `fixture_test.go`).
+//! A tiny DSL for building objective snapshots.
 //! Records get rev 1 on creation and +1 per change; created_at advances one
 //! second per record so ordering is deterministic.
 
@@ -524,7 +524,6 @@ pub fn assignment(
         model: model_name.into(),
         effort: String::new(),
         session_id: String::new(),
-        token_hash: String::new(),
         state: AssignmentState::Active,
         attempts,
         cost_usd: cost,
@@ -555,6 +554,7 @@ pub fn job(
         state,
         attempts,
         attempt_base: 0,
+        abandoned: 0,
         max_attempts,
         not_before: GO_ZERO,
         input: None,

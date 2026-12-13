@@ -1,7 +1,6 @@
 //! The user's tools (apps and the `accord` CLI): reads, typed mutations and
-//! the raw report. Port of the Go `internal/mcp/tools.go` + `ops.go`, plus
-//! `accord_revoke_exception`, `accord_backup`, `accord_put_artifact` and a
-//! long-poll `wait_seconds` on `accord_events`.
+//! the raw report, plus `accord_revoke_exception`, `accord_backup`,
+//! `accord_put_artifact` and a long-poll `wait_seconds` on `accord_events`.
 
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -555,7 +554,7 @@ pub(crate) fn specs() -> Vec<Spec> {
                 Op::JobRetry
             ],
             DESTRUCTIVE,
-            "Control execution: pause an objective (running work stops being scheduled), resume it, cancel it (permanent), or retry_job to re-queue a failed or escalated job (job_id from accord_activity). Cancelling cannot be undone — confirm with the user.",
+            "Control execution: pause an objective (running work stops being scheduled), resume it, cancel it (permanent), or retry_job to re-queue a failed or cancelled job with a fresh attempt budget (job_id from accord_activity). Cancelling cannot be undone — confirm with the user.",
             || object(
                 mutation(
                     vec![

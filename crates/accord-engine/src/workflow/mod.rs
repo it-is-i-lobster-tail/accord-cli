@@ -1,4 +1,5 @@
-//! The workflow engine (faithful port of `derive.go`).
+//! The workflow engine: what an objective needs next, derived from its
+//! board.
 //!
 //! After every accepted change set the engine *settles* the objective inside
 //! the same transaction:
@@ -16,7 +17,8 @@
 //!    dedupe keys) and reconciles the job table with them;
 //! 3. repeat 1–2 until nothing changes (bounded), then
 //!    [`finalize_status`](Wtx::finalize_status) stores phase, readiness,
-//!    state and status reason (completed when ready; waiting for input on an
+//!    state and status reason (completed when ready and no verify attempt on
+//!    the current candidate is still in flight; waiting for input on an
 //!    objective-wide question or open questions with no active job; blocked
 //!    when an assignment is impossible; else active).
 //!
@@ -38,7 +40,7 @@ use accord_core::record::{
     Answer, ApprovalState, BaselineState, Escalation, Finding, FindingState, ObjectiveState, Phase,
     PlanState, Question, QuestionOption, QuestionState, Readiness, Task, TaskState,
 };
-use accord_core::{EventType, JobState, Kind, Persona, Result};
+use accord_core::{AttemptState, EventType, JobKind, JobState, Kind, Persona, Result};
 
 use std::collections::HashSet;
 
@@ -211,7 +213,18 @@ impl Wtx<'_, '_> {
                 .jobs()
                 .iter()
                 .any(|j| matches!(j.state, JobState::Queued | JobState::Running));
-            if ready != Readiness::NotReady {
+            let holding = if ready == Readiness::NotReady {
+                None
+            } else {
+                self.verify_in_flight(&b)?
+            };
+            if let Some(att) = holding {
+                // Ready, but a tester is still at work on the candidate: its
+                // remaining reports may still break readiness.
+                state = ObjectiveState::Active;
+                reason = format!("verification in progress: completion waits for attempt {att}");
+                phase = Phase::Verification;
+            } else if ready != Readiness::NotReady {
                 state = ObjectiveState::Completed;
                 reason = ready.as_str().to_owned();
                 phase = Phase::Done;
@@ -241,7 +254,12 @@ impl Wtx<'_, '_> {
             return Ok(false);
         }
         if b.readiness().0 != Readiness::NotReady {
-            self.cancel_queued_jobs("objective is complete")?;
+            // Completion waits for a verify attempt still in flight on the
+            // current candidate (like its partial results); nothing else is
+            // needed meanwhile.
+            if self.verify_in_flight(b)?.is_none() {
+                self.cancel_queued_jobs("objective is complete")?;
+            }
             return Ok(false);
         }
         let deferred = self.deferred_records()?;
@@ -296,6 +314,40 @@ impl Wtx<'_, '_> {
             }
         }
         Ok(out)
+    }
+
+    /// The attempt of a running verify job on the current candidate that
+    /// has not delivered its terminal report, if any. While there is one,
+    /// readiness does not complete the objective (its partial results are
+    /// deferred; so is the completion they imply). Once the attempt reports
+    /// `verify.complete`, or ends without it (retry, abandoned), completion
+    /// proceeds.
+    pub(crate) fn verify_in_flight(&self, b: &Board) -> Result<Option<String>> {
+        let Some(cand) = b.current_candidate() else {
+            return Ok(None);
+        };
+        for j in self.tx.list_jobs(&self.obj_id)? {
+            if j.kind != JobKind::Verify
+                || j.state != JobState::Running
+                || j.subject_id != cand.rec.id
+            {
+                continue;
+            }
+            let Some(a) = self
+                .tx
+                .list_attempts_by_job(&j.id)?
+                .into_iter()
+                .max_by_key(|a| a.n)
+            else {
+                continue;
+            };
+            if matches!(a.state, AttemptState::Running | AttemptState::Uncertain)
+                && attempt_log(self.rtx(), &a.id)?.terminal.is_none()
+            {
+                return Ok(Some(a.id));
+            }
+        }
+        Ok(None)
     }
 
     // ------------------------------------------------------------ questions

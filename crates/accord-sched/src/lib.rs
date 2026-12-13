@@ -1,5 +1,5 @@
-//! Accord's scheduler and executor (port of the Go package `internal/sched`,
-//! adapted to the MCP worker model of docs/RUST.md).
+//! Accord's scheduler and executor, for workers that report over MCP
+//! (behaviour: docs/ARCHITECTURE.md, "Scheduler and executor").
 //!
 //! The scheduler claims ready jobs, tracks attempts and leases, enforces
 //! budgets and concurrency, detects system sleep and reconciles attempts

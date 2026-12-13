@@ -1,4 +1,5 @@
-//! Port of the Go `store_test.go`, plus tests for what the Rust port adds.
+//! Store tests: records, events, execution rows, artifacts, backups,
+//! migrations and file modes.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
@@ -87,7 +88,6 @@ fn assignment(id: &str) -> Assignment {
         model: String::new(),
         effort: String::new(),
         session_id: String::new(),
-        token_hash: "th".into(),
         state: AssignmentState::Active,
         attempts: 0,
         cost_usd: 0.0,
@@ -112,6 +112,7 @@ fn job(id: &str, key: &str, not_before: OffsetDateTime) -> Job {
         state: JobState::Queued,
         attempts: 0,
         attempt_base: 0,
+        abandoned: 0,
         max_attempts: 3,
         not_before,
         input: Some(json!({"a": 1})),
@@ -176,7 +177,11 @@ fn open_schema_version_and_pragmas() {
             .unwrap();
         assert_eq!(qo, 1);
         // The Rust port's columns and index.
-        for (table, col) in [("jobs", "attempt_base"), ("attempts", "token_hash")] {
+        for (table, col) in [
+            ("jobs", "attempt_base"),
+            ("jobs", "abandoned"),
+            ("attempts", "token_hash"),
+        ] {
             let n: i64 = tx
                 .query_one(
                     "SELECT COUNT(*) FROM pragma_table_info(?1) WHERE name = ?2",
@@ -719,7 +724,6 @@ fn assignments() {
         ));
         let mut a = tx.find_assignment("obj_1", Persona::Implementer, "task_1")?;
         assert_eq!(a.id, "asg_1");
-        assert_eq!(a.token_hash, "th");
         a.session_id = "sess".into();
         a.attempts = 2;
         a.cost_usd = 1.5;
@@ -970,17 +974,29 @@ fn attempt_token_hash() {
 
 #[test]
 fn opens_go_created_database() {
-    // A database with the Go schema (no attempt_base / token_hash columns)
-    // gains the new columns on open, keeping its rows.
+    // A database with the Go schema (no attempt_base / abandoned /
+    // attempts.token_hash columns; an unused assignments.token_hash) gains
+    // the new columns and loses the unused one on open, keeping its rows.
     let dir = tempfile::tempdir().unwrap();
     {
+        let assignment_cols = "  session_id   TEXT NOT NULL DEFAULT '',\n  state ";
+        assert!(SCHEMA_SQL.contains(assignment_cols));
         let go_schema = SCHEMA_SQL
             .replace("  attempt_base  INTEGER NOT NULL DEFAULT 0,\n", "")
+            .replace(
+                "  abandoned     INTEGER NOT NULL DEFAULT 0,  -- abandoned attempts since the last user retry\n",
+                "",
+            )
+            .replace(
+                assignment_cols,
+                "  session_id   TEXT NOT NULL DEFAULT '',\n  token_hash   TEXT NOT NULL,\n  state ",
+            )
             .replace(
                 "  token_hash       TEXT NOT NULL DEFAULT '',  -- sha256 hex of the attempt's bearer token\n",
                 "",
             );
         assert!(!go_schema.contains("attempt_base  INTEGER"));
+        assert!(!go_schema.contains("abandoned     INTEGER"));
         assert!(!go_schema.contains("token_hash       TEXT"));
         let conn = rusqlite::Connection::open(dir.path().join(DB_FILE)).unwrap();
         conn.execute_batch(&go_schema).unwrap();
@@ -1001,11 +1017,23 @@ fn opens_go_created_database() {
         assert_eq!(j.attempt_base, 0);
         assert_eq!(j.not_before, GO_ZERO);
         assert_eq!(j.input, None);
+        assert_eq!(j.abandoned, 0);
         let a = tx.get_attempt("att_1")?;
         assert_eq!(a.token_hash, "");
         assert_eq!(a.ended_at, None);
+        assert_eq!(tx.get_assignment("asg_1")?.provider, "claude");
+        let n: i64 = tx
+            .query_one(
+                "SELECT COUNT(*) FROM pragma_table_info('assignments') WHERE name = 'token_hash'",
+                [],
+                |r| Ok(r.get(0)?),
+            )?
+            .unwrap();
+        assert_eq!(n, 0, "assignments.token_hash dropped");
         Ok(())
     });
+    // Inserting an assignment (which no longer names token_hash) works.
+    w(&s, |tx| tx.create_assignment(&assignment("asg_2")));
 }
 
 #[test]
@@ -1186,7 +1214,7 @@ fn verify_populated(s: &Store, rf: &ArtifactRef) {
         assert!(tx.get_receipt("r2")?.is_some());
         assert_eq!(tx.get_cursor("asg_1")?.unwrap().last_seq, 2);
         assert_eq!(tx.get_job("job_1")?.max_attempts, 2);
-        assert_eq!(tx.get_assignment("asg_1")?.token_hash, "th");
+        assert_eq!(tx.get_assignment("asg_1")?.session_id, "");
         tx.get_artifact_meta(&rf.sha256)?;
         Ok(())
     });
@@ -1319,4 +1347,52 @@ fn time_format_sortable() {
     assert_eq!(fmt_time_opt(Some(GO_ZERO)), "");
     assert_eq!(fmt_time(GO_ZERO), "0001-01-01T00:00:00.000000000Z");
     assert_eq!(parse_time(&fmt_time(GO_ZERO)).unwrap(), GO_ZERO);
+}
+
+#[cfg(unix)]
+fn mode(p: &std::path::Path) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(p)
+        .unwrap_or_else(|e| panic!("{}: {e}", p.display()))
+        .permissions()
+        .mode()
+        & 0o777
+}
+
+#[cfg(unix)]
+#[test]
+fn database_backup_and_artifact_files_are_private() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join(DB_FILE);
+    // A database left 0644 by an older build is tightened on open.
+    std::fs::write(&db, b"").unwrap();
+    std::fs::set_permissions(&db, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let s = Store::open(dir.path(), Arc::new(accord_core::SystemClock)).unwrap();
+    let rf = s
+        .put_artifact("a.txt", "text/plain", b"private body")
+        .unwrap();
+    w(&s, |tx| {
+        tx.create_record(obj_rec("obj_1"), "user", "r1").map(|_| ())
+    });
+    for suffix in ["", "-wal", "-shm"] {
+        let p = dir.path().join(format!("{DB_FILE}{suffix}"));
+        assert_eq!(mode(&p), 0o600, "{}", p.display());
+    }
+    assert_eq!(mode(&s.artifacts().path(&rf.sha256).unwrap()), 0o600);
+    let dest = dir.path().join("backups").join("b1");
+    s.backup(&dest).unwrap();
+    assert_eq!(mode(&dest.join(DB_FILE)), 0o600, "backup database");
+    let copied = dest
+        .join(ARTIFACTS_DIR)
+        .join(&rf.sha256[..2])
+        .join(&rf.sha256);
+    assert_eq!(mode(&copied), 0o600, "backup artifact");
+    // The backup opens.
+    drop(s);
+    let b = Store::open(&dest, Arc::new(accord_core::SystemClock)).unwrap();
+    r(&b, |tx| {
+        tx.get_record("obj_1")?;
+        Ok(())
+    });
 }

@@ -1,5 +1,5 @@
 //! The job phase: which jobs the board needs, and reconciling the job table
-//! with them (port of `derive.go`).
+//! with them.
 //!
 //! Dedupe keys (one job per key, ever; `job_<hash16("job/"+key)>`):
 //!
@@ -635,6 +635,7 @@ impl Wtx<'_, '_> {
                 state: JobState::Queued,
                 attempts: 0,
                 attempt_base: 0,
+                abandoned: 0,
                 max_attempts: cfg.limits.max_attempts_per_job,
                 not_before: now,
                 input: Some(wt.input),
@@ -731,7 +732,8 @@ impl Wtx<'_, '_> {
     }
 
     /// Moves a job back to queued (now), optionally resetting its attempt
-    /// budget (`attempt_base` = attempts consumed so far), and reactivates a
+    /// budget (`attempt_base` = attempts consumed so far, no abandoned
+    /// attempts), and reactivates a
     /// released assignment.
     pub(crate) fn requeue_job(&mut self, mut j: Job, reset_attempts: bool) -> Result<()> {
         j.state = JobState::Queued;
@@ -746,6 +748,7 @@ impl Wtx<'_, '_> {
             }
             j.attempts = base;
             j.attempt_base = base;
+            j.abandoned = 0;
         }
         self.tx.update_job(&j)?;
         if let Ok(mut a) = self.tx.get_assignment(&j.assignment_id)

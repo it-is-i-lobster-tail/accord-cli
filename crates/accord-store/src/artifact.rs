@@ -1,4 +1,6 @@
-//! The content-addressed artifact store (port of `artifact.go`).
+//! The content-addressed artifact store: blobs on disk named by their
+//! sha256, written atomically, and pruned by age when nothing references
+//! them.
 
 use std::collections::HashSet;
 use std::fs::{self, File};
@@ -383,23 +385,20 @@ impl Store {
     /// Returns the number of blobs deleted. `older_than` should leave a
     /// generous margin so blobs written for an in-flight transaction are
     /// never considered.
+    ///
+    /// Runs inside one write transaction, so no write can add a reference
+    /// to a blob between the reference scan and its deletion.
     pub fn prune_artifacts(&self, older_than: OffsetDateTime) -> Result<usize> {
-        let refs = self.read(|tx| tx.referenced_artifacts())?;
-        let (removed, res) = self
-            .artifacts()
-            .prune_partial(older_than, |sha| refs.contains(sha));
-        if !removed.is_empty() {
-            let w = self.write(|tx| {
-                for sha in &removed {
-                    tx.delete_artifact_meta(sha)?;
-                }
-                Ok::<_, StoreError>(())
-            });
-            if res.is_ok() {
-                w?;
+        let arts = self.artifacts();
+        self.write(|tx| {
+            let refs = tx.referenced_artifacts()?;
+            let (removed, res) = arts.prune_partial(older_than, |sha| refs.contains(sha));
+            // Unindex what was deleted even if the walk failed later.
+            for sha in &removed {
+                tx.delete_artifact_meta(sha)?;
             }
-        }
-        res.map(|()| removed.len())
+            Ok::<_, StoreError>(res.map(|()| removed.len()))
+        })?
     }
 }
 

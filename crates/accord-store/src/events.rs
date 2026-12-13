@@ -1,4 +1,4 @@
-//! Events, receipts and cursors (port of `events.go`).
+//! Events, receipts and cursors.
 
 use accord_core::Event;
 use accord_core::timefmt::GO_ZERO;

@@ -1,4 +1,5 @@
-//! Port of `loops_test.go`.
+//! Bounded loops: design, plan, review and correction rounds and their
+//! escalations.
 
 mod common;
 

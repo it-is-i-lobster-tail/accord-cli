@@ -62,8 +62,11 @@ pub fn attempt_id(job_id: &str, n: i64) -> String {
     format!("att_{}", hash16(format!("{job_id}/{n}")))
 }
 
-/// The pre-allocated request ID of an attempt's result report:
-/// `att:<attempt_id>`.
+/// An attempt's own request ID, `att:<attempt_id>`: stored on the attempt
+/// row (`attempts.request_id`, unique) and used as the request ID of the
+/// scheduler's execution events for it (`job.started`, `attempt.uncertain`,
+/// `attempt.reconciled`). Worker reports do not use it: theirs are derived
+/// from the attempt and the report's content (`att:<attempt_id>:<hash16>`).
 pub fn attempt_request_id(attempt_id: &str) -> String {
     format!("att:{attempt_id}")
 }

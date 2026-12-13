@@ -36,20 +36,11 @@ Everything else in [ARCHITECTURE.md](ARCHITECTURE.md) is exercised by
 
 ## Behaviour
 
-- **Completion is not deferred.** Partial results of a running attempt are
-  held back until its terminal report, but readiness is not: if readiness
-  already holds (e.g. a tester's partial pass evidence covers every required
-  criterion), the objective is marked `completed` and queued jobs are
-  cancelled while that tester attempt is still running. Its later reports are
-  still accepted, and `completed` is not a final state: a report that breaks
-  readiness moves the objective back to active.
-- **Artifact retention is not applied.** `retention.artifact_days`
-  (default 0 = keep forever) is validated, but setting it does nothing:
-  nothing calls the store's prune (`Store::prune_artifacts`);
-  artifacts are kept forever. (Worker logs stay referenced by their attempts,
-  so it would rarely delete anything anyway.) Backups are pruned to
-  `keep_backups`, but only when a backup is taken; there are no automatic
-  backups.
+- **Artifact retention** (`retention.artifact_days` > 0) deletes only
+  unreferenced blobs; worker logs stay referenced by their attempts, and
+  attempts are never deleted, so it rarely frees much. Backups are pruned
+  to `keep_backups`, but only when a backup is taken; there are no
+  automatic backups.
 - **Artifacts** travel base64 inside one MCP message; no streaming and no
   explicit size cap in Accord.
 - **`config.json`** can add or replace providers, profiles, roles and
@@ -57,11 +48,3 @@ Everything else in [ARCHITECTURE.md](ARCHITECTURE.md) is exercised by
   clears a whole map).
 - **Reviewers** get write access to a disposable checkout so they can build
   and test; anything they change is discarded.
-- **Abandoned attempts** (found by recovery) are re-queued regardless of
-  `max_attempts_per_job`; only `max_objective_attempts` bounds repeated
-  abandonment.
-- **Test flakiness**: under a full `cargo test --workspace` run,
-  `accord-systest --test app` `bridge_starts_before_the_daemon_and_survives_its_restarts`
-  failed once (`unauthorized` instead of `unavailable` after the daemon
-  stopped) and passed when re-run alone — most likely another test's daemon
-  reusing the port the bridge still pointed at.

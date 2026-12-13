@@ -1,4 +1,4 @@
-//! Port of `perm_test.go`.
+//! Permissions per persona, job kind and identity.
 
 mod common;
 

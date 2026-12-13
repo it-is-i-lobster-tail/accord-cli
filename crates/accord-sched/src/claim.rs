@@ -1,5 +1,5 @@
-//! Claiming (port of `scheduler.go`'s claim), the heartbeat and executor
-//! start-up.
+//! Claiming ready jobs within the service-wide concurrency limits and each
+//! objective's budgets, the lease heartbeat, and executor start-up.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -72,6 +72,7 @@ fn claim_tx(
     tx: &mut WriteTx<'_>,
     instance: &str,
     now: OffsetDateTime,
+    service: &Limits,
     cfgs: &HashMap<String, Config>,
 ) -> Result<(Vec<Claimed>, Vec<BudgetHit>)> {
     let mut started = Vec::new();
@@ -138,11 +139,14 @@ fn claim_tx(
         if busy_ws.contains(&ws_key) {
             continue;
         }
-        if lim.max_concurrent_jobs > 0 && global >= lim.max_concurrent_jobs {
+        // Concurrency limits are service-wide: always the service config's,
+        // never an objective's (overrides cannot set them).
+        if service.max_concurrent_jobs > 0 && global >= service.max_concurrent_jobs {
             continue;
         }
-        if lim.max_concurrent_provider > 0
-            && per_provider.get(&asg.provider).copied().unwrap_or(0) >= lim.max_concurrent_provider
+        if service.max_concurrent_provider > 0
+            && per_provider.get(&asg.provider).copied().unwrap_or(0)
+                >= service.max_concurrent_provider
         {
             continue;
         }
@@ -249,7 +253,8 @@ impl Scheduler {
                         "objective config unavailable; skipping its jobs"),
                 }
             }
-            eng.exec(|tx| claim_tx(tx, &instance, now, &cfgs))
+            let service = eng.config().limits;
+            eng.exec(|tx| claim_tx(tx, &instance, now, &service, &cfgs))
         })
         .await?;
         self.report_budgets(hits, &started).await;

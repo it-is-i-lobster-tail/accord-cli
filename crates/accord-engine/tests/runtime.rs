@@ -1,4 +1,5 @@
-//! Port of `runtime_test.go`.
+//! The scheduler's write path: questions, retries, abandonment, budgets,
+//! pause/resume/cancel, status, backups and artifacts.
 
 mod common;
 
@@ -9,7 +10,8 @@ use accord_core::record::{
 };
 use accord_core::service::PutArtifactRequest;
 use accord_core::{
-    Change, Code, Duration, Error, Identity, Job, JobKind, JobState, Op, Persona, ReportRequest,
+    Change, Code, Duration, Error, Identity, Job, JobKind, JobState, MAX_ABANDONED_PER_JOB, Op,
+    Persona, ReportRequest,
 };
 use accord_engine::OutcomeKind;
 use accord_engine::workflow::OPT_RETRY;
@@ -285,6 +287,54 @@ fn retry_backoff_and_exhaustion() {
     h.finish(&c, OutcomeKind::Retry, "flaky", "");
     assert_eq!(h.job(&j.id).state, JobState::Queued, "budget not reset");
     assert_eq!(h.obj_state().0, ObjectiveState::Active);
+}
+
+#[test]
+fn abandoned_attempts_spare_the_budget_but_are_bounded() {
+    let mut h = Harness::new("abandoned_attempts_spare_the_budget_but_are_bounded");
+    h.create(vec![]);
+    let j = h.queued()[0].clone();
+    assert!(
+        j.max_attempts < MAX_ABANDONED_PER_JOB,
+        "test needs a small budget"
+    );
+    // More abandonments than the attempt budget: still re-queued at once,
+    // and the budget is untouched.
+    for i in 1..MAX_ABANDONED_PER_JOB {
+        let c = h.claim(&j.id);
+        h.finish(&c, OutcomeKind::Abandoned, "lease expired", "");
+        let nj = h.job(&j.id);
+        assert_eq!(nj.state, JobState::Queued, "abandon {i}");
+        assert_eq!(nj.abandoned, i);
+        assert_eq!(nj.attempts_used(), 0, "abandon {i} used the budget");
+    }
+    // An ordinary retry still counts.
+    let c = h.claim(&j.id);
+    h.finish(&c, OutcomeKind::Retry, "flaky", "");
+    assert_eq!(h.job(&j.id).attempts_used(), 1);
+    // The bound: the next abandonment fails the job with a clear reason.
+    let c = h.claim(&j.id);
+    h.finish(&c, OutcomeKind::Abandoned, "service restarted", "");
+    let nj = h.job(&j.id);
+    assert_eq!(nj.state, JobState::Failed);
+    let qs = h.open_questions();
+    assert_eq!(qs.len(), 1);
+    assert_eq!(qs[0].data.escalation, Some(Escalation::JobFailed));
+    assert!(
+        qs[0].data.context.contains(&format!(
+            "attempt abandoned {MAX_ABANDONED_PER_JOB} times (service restarts or lost leases)"
+        )),
+        "{}",
+        qs[0].data.context
+    );
+    // A user retry resets both counts.
+    h.answer(&qs[0].rec.id.clone(), opt(OPT_RETRY));
+    let nj = h.job(&j.id);
+    assert_eq!(nj.state, JobState::Queued);
+    assert_eq!((nj.abandoned, nj.attempts_used()), (0, 0));
+    let c = h.claim(&j.id);
+    h.finish(&c, OutcomeKind::Abandoned, "lease expired", "");
+    assert_eq!(h.job(&j.id).state, JobState::Queued);
 }
 
 #[test]

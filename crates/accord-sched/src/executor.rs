@@ -1,4 +1,4 @@
-//! The executor (port of `executor.go`, MCP worker model): context →
+//! The executor, one per claimed attempt: context →
 //! workspace → prompt → launch → outcome from what the worker reported.
 
 use std::path::{Path, PathBuf};

@@ -1,4 +1,4 @@
-//! Shared test harness (port of `internal/coord/harness_test.go`): a temp
+//! Shared test harness: a temp
 //! data dir and git repo, a ticking test clock, the engine, and a scripted
 //! worker per job kind that plays the personas through the public API.
 //!
@@ -631,7 +631,6 @@ impl Harness {
             model: String::new(),
             effort: String::new(),
             session_id: String::new(),
-            token_hash: String::new(),
             state: AssignmentState::Active,
             attempts: 0,
             cost_usd: 0.0,
@@ -670,6 +669,7 @@ impl Harness {
                     state: JobState::Running,
                     attempts: 1,
                     attempt_base: 0,
+                    abandoned: 0,
                     max_attempts: 3,
                     not_before: now,
                     input: None,

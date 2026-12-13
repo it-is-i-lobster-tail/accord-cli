@@ -777,7 +777,6 @@ fn assignment_row() {
         model: "opus".into(),
         effort: "high".into(),
         session_id: "s-1".into(),
-        token_hash: String::new(),
         state: AssignmentState::Active,
         attempts: 2,
         cost_usd: 1.25,
@@ -790,14 +789,13 @@ fn assignment_row() {
                "session_id": "s-1", "state": "active", "attempts": 2, "cost_usd": 1.25,
                "created_at": "2026-03-04T05:06:07.123456789Z"}),
     );
-    let secret = Assignment {
-        token_hash: "deadbeef".into(),
+    let omitted = Assignment {
         effort: String::new(),
         session_id: String::new(),
         model: String::new(),
         ..a
     };
-    let v = serde_json::to_value(&secret).unwrap();
+    let v = serde_json::to_value(&omitted).unwrap();
     assert!(v.get("token_hash").is_none());
     assert!(v.get("effort").is_none() && v.get("session_id").is_none());
     assert_eq!(v["model"], "", "model is not omitempty");
@@ -817,6 +815,7 @@ fn job_row() {
         state: JobState::Queued,
         attempts: 3,
         attempt_base: 2,
+        abandoned: 0,
         max_attempts: 3,
         not_before: T2,
         input: Some(json!({"commit": "abc"})),

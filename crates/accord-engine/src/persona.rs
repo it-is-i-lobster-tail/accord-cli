@@ -1,4 +1,5 @@
-//! The persona manager (port of `roles.go`, plus attempt tokens).
+//! The persona manager: role assignment, model selection and attempt
+//! tokens.
 //!
 //! * Role assignment: the role config (service config ⊕ objective
 //!   overrides) names the profiles a persona may run on and how one is
@@ -310,7 +311,6 @@ impl Wtx<'_, '_> {
             model: p.model.clone(),
             effort: p.effort.clone(),
             session_id: String::new(),
-            token_hash: String::new(),
             state: AssignmentState::Active,
             attempts: 0,
             cost_usd: 0.0,

@@ -323,6 +323,70 @@ fn retried_tester_covers_only_the_rest() {
     assert_eq!(h.job(&v.id).state, JobState::Succeeded);
 }
 
+/// Readiness reached by a tester's partial evidence does not complete the
+/// objective while that attempt is still in flight: completion waits for
+/// its terminal report, so a later failing report keeps it active.
+#[test]
+fn completion_waits_for_the_verify_attempt_in_flight() {
+    let mut h = Harness::new("completion_waits_for_the_verify_attempt_in_flight");
+    h.create(vec![]);
+    let v = h.run_until(JobKind::Verify);
+    let crits = h.crit_ids();
+    let c = h.claim(&v.id);
+    for (i, crit) in crits.iter().enumerate() {
+        rep(
+            &mut h,
+            &c.who,
+            &format!("e-{i}"),
+            vec![evidence(crit, CheckResult::Pass)],
+        )
+        .expect("pass evidence");
+    }
+    let b = h.board();
+    assert_ne!(
+        b.readiness().0,
+        accord_core::record::Readiness::NotReady,
+        "the partial evidence covers every criterion"
+    );
+    let (st, od) = h.obj_state();
+    assert_eq!(st, ObjectiveState::Active, "completed mid-verification");
+    assert!(
+        od.status_reason.contains(&c.attempt.id),
+        "reason names the attempt: {}",
+        od.status_reason
+    );
+    assert_eq!(h.job(&v.id).state, JobState::Running);
+    // The terminal report releases completion.
+    rep(&mut h, &c.who, "done", vec![complete()]).expect("verify.complete");
+    assert_eq!(h.obj_state().0, ObjectiveState::Completed);
+    h.finish(&c, OutcomeKind::Succeeded, "", "");
+    assert_eq!(h.obj_state().0, ObjectiveState::Completed);
+}
+
+/// An in-flight attempt that ends without its terminal report no longer
+/// holds completion back.
+#[test]
+fn completion_proceeds_when_the_verify_attempt_ends_without_reporting() {
+    let mut h = Harness::new("completion_proceeds_when_the_verify_attempt_ends_without_reporting");
+    h.create(vec![]);
+    let v = h.run_until(JobKind::Verify);
+    let crits = h.crit_ids();
+    let c = h.claim(&v.id);
+    for (i, crit) in crits.iter().enumerate() {
+        rep(
+            &mut h,
+            &c.who,
+            &format!("e-{i}"),
+            vec![evidence(crit, CheckResult::Pass)],
+        )
+        .expect("pass evidence");
+    }
+    assert_eq!(h.obj_state().0, ObjectiveState::Active);
+    h.finish(&c, OutcomeKind::Retry, "you did not submit a result", "");
+    assert_eq!(h.obj_state().0, ObjectiveState::Completed);
+    assert_eq!(h.job(&v.id).state, JobState::Cancelled);
+}
+
 /// Crash recovery converges: an abandoned attempt's partial results are
 /// processed by the resumed attempt's terminal report, or as soon as the
 /// job is no longer wanted.

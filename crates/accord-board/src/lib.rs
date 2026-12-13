@@ -1,5 +1,4 @@
-//! Accord's pure judgments over a snapshot of one objective (port of the Go
-//! package `internal/board`): approval currency, baseline / plan / candidate
+//! Accord's pure judgments over a snapshot of one objective: approval currency, baseline / plan / candidate
 //! / evidence currency, per-criterion acceptance, readiness, phase derivation
 //! and the six views.
 //!

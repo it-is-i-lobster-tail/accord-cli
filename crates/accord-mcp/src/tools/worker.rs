@@ -219,7 +219,7 @@ pub(crate) fn specs() -> Vec<Spec> {
             "Ask the user a question",
             &[Op::QuestionAsk],
             WRITE,
-            "Ask the user to decide something only they can decide (an ambiguous requirement, a trade-off with product impact). Give 2–4 concrete options with consequences and your recommendation. Implementers and reviewers: with no blocks the question blocks your task. The user answers asynchronously; your job is re-run with the answer if it needs it. Do not ask about things you can find out yourself.",
+            "Ask the user to decide something only they can decide (an ambiguous requirement, a trade-off with product impact). Give 2–4 concrete options with consequences and your recommendation, or no options when only a free-text answer makes sense (one option is rejected). With no blocks the question blocks the whole objective; implementers and reviewers: with no blocks it blocks your task. The user answers asynchronously; your job is re-run with the answer if it needs it. Do not ask about things you can find out yourself.",
             || object(
                 vec![
                     ("title", string("The question, in one line.")),
@@ -229,8 +229,8 @@ pub(crate) fn specs() -> Vec<Spec> {
                     ),
                     (
                         "options",
-                        array_min(
-                            "The choices.",
+                        array(
+                            "The choices: at least two, or none (omit or []) for a free-text question.",
                             object(
                                 vec![
                                     ("key", string("Short machine key, e.g. \"keep_api\".")),
@@ -239,7 +239,6 @@ pub(crate) fn specs() -> Vec<Spec> {
                                 ],
                                 &["key", "label"],
                             ),
-                            1,
                         ),
                     ),
                     (
@@ -253,7 +252,7 @@ pub(crate) fn specs() -> Vec<Spec> {
                         )
                     ),
                 ],
-                &["title", "context", "options", "recommendation"],
+                &["title", "context", "recommendation"],
             ),
             ask_question
         ),

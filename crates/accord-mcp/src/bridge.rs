@@ -7,6 +7,12 @@
 //! requests) and reconnects after the service restarts. While the service is
 //! unreachable, `tools/call` returns an `isError` result with code
 //! `unavailable` and `tools/list` a JSON-RPC error saying so.
+//!
+//! With [`run_stdio_bridge_resolving`] the upstream is resolved again
+//! (`endpoint.json`) before every request, and when it carries an instance
+//! key the service's identity is checked ([`crate::verify_instance`])
+//! before the token is sent: a stale URL that another process now serves
+//! yields `unavailable`, never the token.
 
 use std::{sync::Arc, time::Duration};
 
@@ -39,15 +45,26 @@ pub enum BridgeError {
     Join(String),
 }
 
-/// Resolves the upstream `(url, bearer token)` each time the bridge
-/// (re)connects, so a service restarted on another port is followed. An
-/// `Err` is reported to the stdio host as-is (use code `unavailable`).
-pub type EndpointResolver =
-    Arc<dyn Fn() -> Result<(String, Option<String>), ToolError> + Send + Sync>;
+/// Where the bridge sends requests.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Upstream {
+    /// The MCP URL.
+    pub url: String,
+    /// The bearer token.
+    pub token: Option<String>,
+    /// The service's `endpoint.json` instance key: when set, the service at
+    /// `url` must prove it ([`crate::verify_instance`]) before each request.
+    pub instance_key: Option<String>,
+}
+
+/// Resolves the [`Upstream`] before every request, so a service restarted
+/// on another port is followed and a stopped one is noticed. An `Err` is
+/// reported to the stdio host as-is (use code `unavailable`).
+pub type EndpointResolver = Arc<dyn Fn() -> Result<Upstream, ToolError> + Send + Sync>;
 
 struct Bridge {
     resolve: EndpointResolver,
-    client: tokio::sync::Mutex<Option<Arc<Client>>>,
+    client: tokio::sync::Mutex<Option<(Arc<Client>, Upstream)>>,
     info: std::sync::Mutex<Option<ServerMeta>>,
 }
 
@@ -61,19 +78,35 @@ impl Bridge {
         }
     }
 
-    /// The current upstream client, connecting if needed.
+    /// The current upstream client, connecting if needed. The upstream is
+    /// resolved and (with an instance key) verified on every call; a client
+    /// for another upstream is dropped.
     async fn client(&self) -> Result<Arc<Client>, ToolError> {
         let mut slot = self.client.lock().await;
-        if let Some(c) = slot.as_ref()
+        let up = match (self.resolve)() {
+            Ok(up) => up,
+            Err(e) => {
+                *slot = None;
+                return Err(e);
+            }
+        };
+        if let Some(key) = &up.instance_key
+            && let Err(e) = crate::client::verify_instance(&up.url, key).await
+        {
+            *slot = None;
+            return Err(e);
+        }
+        if let Some((c, cur)) = slot.as_ref()
+            && *cur == up
             && !c.is_closed()
         {
             return Ok(c.clone());
         }
         *slot = None;
-        let (url, token) = (self.resolve)()?;
+        let url = up.url.clone();
         let connect = Client::connect_as(
             &url,
-            token.as_deref(),
+            up.token.as_deref(),
             "accord-mcp-bridge",
             env!("CARGO_PKG_VERSION"),
         );
@@ -86,7 +119,7 @@ impl Bridge {
         {
             *info = Some(meta);
         }
-        *slot = Some(c.clone());
+        *slot = Some((c.clone(), up));
         Ok(c)
     }
 
@@ -94,7 +127,7 @@ impl Bridge {
     /// reconnects.
     async fn reset(&self, failed: &Arc<Client>) {
         let mut slot = self.client.lock().await;
-        if slot.as_ref().is_some_and(|c| Arc::ptr_eq(c, failed)) {
+        if slot.as_ref().is_some_and(|(c, _)| Arc::ptr_eq(c, failed)) {
             *slot = None;
         }
     }
@@ -163,7 +196,16 @@ impl ServerHandler for Bridge {
     ) -> Result<CallToolResponse, ErrorData> {
         let c = match self.client().await {
             Ok(c) => c,
-            Err(e) => return Ok(error_result(&e).into()),
+            Err(mut e) => {
+                if e.code == codes::UNAVAILABLE && e.details.is_none() {
+                    e = e.with_details(Value::String(
+                        "The call was not sent. Retrying it (with the SAME request_id, if it has \
+                         one) is safe."
+                            .into(),
+                    ));
+                }
+                return Ok(error_result(&e).into());
+            }
         };
         let mut params = CallToolRequestParams::new(request.name.clone());
         params.arguments = request.arguments;
@@ -199,13 +241,20 @@ where
     R: AsyncRead + Send + Unpin + 'static,
     W: AsyncWrite + Send + Unpin + 'static,
 {
-    let resolve: EndpointResolver = Arc::new(move || Ok((url.clone(), bearer_token.clone())));
+    let resolve: EndpointResolver = Arc::new(move || {
+        Ok(Upstream {
+            url: url.clone(),
+            token: bearer_token.clone(),
+            instance_key: None,
+        })
+    });
     run_stdio_bridge_resolving(resolve, stdin, stdout).await
 }
 
-/// [`run_stdio_bridge`] with the upstream endpoint resolved on every
-/// (re)connect: the bridge starts (and answers `initialize`) even when the
-/// service is down, and follows it to a new URL after a restart.
+/// [`run_stdio_bridge`] with the upstream endpoint resolved before every
+/// request: the bridge starts (and answers `initialize`) even when the
+/// service is down, follows it to a new URL after a restart, and (given an
+/// instance key) sends the token only to the service that proves it.
 pub async fn run_stdio_bridge_resolving<R, W>(
     resolve: EndpointResolver,
     stdin: R,

@@ -1,4 +1,4 @@
-//! Workspace preparation per job kind (port of `workspace.go`), the
+//! Workspace preparation per job kind, the
 //! service's [`WorkspaceInspector`] over the task and integration
 //! worktrees, and what recovery observes in an interrupted attempt's
 //! workspace.

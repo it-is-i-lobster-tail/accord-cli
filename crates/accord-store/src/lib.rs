@@ -1,4 +1,4 @@
-//! Accord's durable state (port of the Go package `internal/store`): a
+//! Accord's durable state: a
 //! SQLite database (records, revisions, events, receipts, cursors,
 //! assignments, jobs, attempts, artifact index), a content-addressed
 //! artifact directory, and backups.
@@ -208,19 +208,59 @@ pub(crate) fn create_dir_private(dir: &Path) -> std::io::Result<()> {
     b.create(dir)
 }
 
+/// Creates `path` if missing and makes it mode 0600 on Unix (an existing
+/// file is tightened too). SQLite gives the `-wal` / `-shm` files it
+/// creates the database file's mode, so creating the database this way
+/// keeps all three private whatever the umask.
+pub(crate) fn private_file(path: &Path) -> std::io::Result<()> {
+    let mut o = std::fs::OpenOptions::new();
+    o.write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        o.mode(0o600);
+    }
+    let f = o.open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
+    drop(f);
+    Ok(())
+}
+
+/// Tightens the database file and any existing `-wal` / `-shm` files to
+/// 0600 (files from older builds may be 0644).
+fn private_db_files(path: &Path) -> std::io::Result<()> {
+    private_file(path)?;
+    for suffix in ["-wal", "-shm"] {
+        let mut p = path.as_os_str().to_owned();
+        p.push(suffix);
+        let p = PathBuf::from(p);
+        if p.exists() {
+            private_file(&p)?;
+        }
+    }
+    Ok(())
+}
+
 impl Store {
     /// Opens (creating if needed) the data directory `dir`: the database
     /// `<dir>/accord.sqlite3` (WAL, foreign keys on, busy timeout,
     /// synchronous NORMAL) with the embedded schema applied, and
-    /// `<dir>/artifacts/`. `clock` stamps every stored timestamp.
+    /// `<dir>/artifacts/`. The database and its `-wal` / `-shm` files are
+    /// mode 0600 on Unix. `clock` stamps every stored timestamp.
     pub fn open(dir: impl AsRef<Path>, clock: Arc<dyn Clock>) -> Result<Store> {
         let dir = dir.as_ref();
         create_dir_private(dir).map_err(|e| StoreError::io("create dir", e))?;
         let abs = std::path::absolute(dir).map_err(|e| StoreError::io("resolve dir", e))?;
         let artifacts = ArtifactStore::new(abs.join(ARTIFACTS_DIR))?;
         let path = abs.join(DB_FILE);
+        private_db_files(&path).map_err(|e| StoreError::io("create database file", e))?;
         let writer = open_conn(&path, false)?;
         migrate(&writer)?;
+        private_db_files(&path).map_err(|e| StoreError::io("database file mode", e))?;
         let mut readers = Vec::with_capacity(READ_POOL_SIZE);
         for _ in 0..READ_POOL_SIZE {
             readers.push(open_conn(&path, true)?);
@@ -350,6 +390,7 @@ fn migrate(conn: &Connection) -> Result<()> {
     // Columns new in the Rust port, for databases created by the Go build.
     for (table, column, decl) in [
         ("jobs", "attempt_base", "INTEGER NOT NULL DEFAULT 0"),
+        ("jobs", "abandoned", "INTEGER NOT NULL DEFAULT 0"),
         ("attempts", "token_hash", "TEXT NOT NULL DEFAULT ''"),
     ] {
         let n: i64 = conn.query_row(
@@ -362,6 +403,16 @@ fn migrate(conn: &Connection) -> Result<()> {
         }
     }
     conn.execute_batch("CREATE INDEX IF NOT EXISTS attempts_token_hash ON attempts(token_hash);")?;
+    // `assignments.token_hash` (Go schema) is unused: bearer tokens are
+    // attempt-scoped. Dropped so inserts that omit it work on old databases.
+    let n: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM pragma_table_info('assignments') WHERE name = 'token_hash'",
+        [],
+        |r| r.get(0),
+    )?;
+    if n > 0 {
+        conn.execute_batch("ALTER TABLE assignments DROP COLUMN token_hash")?;
+    }
     conn.execute_batch("BEGIN IMMEDIATE")?;
     let mut guard = TxGuard { conn, armed: true };
     let v: Option<String> = {

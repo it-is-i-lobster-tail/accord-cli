@@ -8,6 +8,7 @@ use axum::{
     http::{HeaderValue, StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
+    routing::get,
 };
 use rmcp::transport::streamable_http_server::{
     StreamableHttpServerConfig, StreamableHttpService, session::never::NeverSessionManager,
@@ -41,7 +42,15 @@ pub struct HttpOptions {
     /// After `shutdown` is cancelled, in-flight requests get this long to
     /// finish before their responses are cut off (default 10s).
     pub shutdown_grace: Duration,
+    /// This service start's secret (`endpoint.json` `instance_key`). When
+    /// set, `GET <path>/instance?nonce=<hex>` answers, without
+    /// authentication, `{"proof": instance_proof(key, nonce)}` so clients
+    /// can check who listens at a URL before sending a token.
+    pub instance_key: Option<String>,
 }
+
+/// Appended to the endpoint path for the instance proof route.
+pub const INSTANCE_ROUTE_SUFFIX: &str = "/instance";
 
 impl Default for HttpOptions {
     fn default() -> Self {
@@ -52,6 +61,7 @@ impl Default for HttpOptions {
             allowed_origins: Vec::new(),
             allow_non_loopback: false,
             shutdown_grace: Duration::from_secs(10),
+            instance_key: None,
         }
     }
 }
@@ -127,9 +137,67 @@ pub fn router<B: ToolBackend>(
         Arc::new(NeverSessionManager::default()),
         rmcp_config(opts, shutdown),
     );
-    Router::new()
+    let mcp = Router::new()
         .route_service(&opts.path, service)
-        .layer(middleware::from_fn_with_state(backend, auth_layer::<B>))
+        .layer(middleware::from_fn_with_state(backend, auth_layer::<B>));
+    let Some(key) = opts.instance_key.clone() else {
+        return mcp;
+    };
+    // Not behind the auth layer: it is how a client decides whether to send
+    // its token at all. It reveals nothing but a proof for the given nonce.
+    let hosts: Arc<Vec<String>> = Arc::new(opts.allowed_hosts.clone());
+    let key: Arc<str> = key.into();
+    mcp.route(
+        &format!("{}{INSTANCE_ROUTE_SUFFIX}", opts.path),
+        get(move |req: Request| {
+            let (key, hosts) = (key.clone(), hosts.clone());
+            async move { instance_route(&key, &hosts, &req) }
+        }),
+    )
+}
+
+/// `GET <path>/instance?nonce=<8–128 hex>` → `{"proof": …}`.
+fn instance_route(key: &str, extra_hosts: &[String], req: &Request) -> Response {
+    let host = req
+        .headers()
+        .get(header::HOST)
+        .and_then(|h| h.to_str().ok())
+        .unwrap_or_default();
+    if !host_allowed(host, extra_hosts) {
+        return (StatusCode::FORBIDDEN, "forbidden host").into_response();
+    }
+    let nonce = req
+        .uri()
+        .query()
+        .unwrap_or_default()
+        .split('&')
+        .find_map(|kv| kv.strip_prefix("nonce="))
+        .unwrap_or_default();
+    if !(8..=128).contains(&nonce.len()) || !nonce.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return (
+            StatusCode::BAD_REQUEST,
+            "nonce must be 8-128 hex characters",
+        )
+            .into_response();
+    }
+    let body = json!({ "proof": accord_core::config::instance_proof(key, nonce) }).to_string();
+    let mut resp = (StatusCode::OK, body).into_response();
+    resp.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    resp
+}
+
+/// Whether a `Host` header names loopback or one of `extra` (`name` or
+/// `name:port`).
+fn host_allowed(host: &str, extra: &[String]) -> bool {
+    let name = if let Some(rest) = host.strip_prefix('[') {
+        rest.split(']').next().unwrap_or_default()
+    } else {
+        host.rsplit_once(':').map_or(host, |(n, _)| n)
+    };
+    LOOPBACK_HOSTS.contains(&name) || extra.iter().any(|h| h == host || h == name)
 }
 
 /// Serve `backend` over Streamable HTTP until `shutdown` is cancelled.

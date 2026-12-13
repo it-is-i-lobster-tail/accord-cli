@@ -30,6 +30,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "accord-config"
+version = "0.1.0"
+dependencies = [
+ "accord-core",
+ "accord-plan",
+ "serde",
+ "serde-saphyr",
+ "serde_json",
+ "tempfile",
+ "time",
+ "tracing",
+]
+
+[[package]]
 name = "accord-core"
 version = "0.1.0"
 dependencies = [
@@ -1368,6 +1382,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "nohash-hasher"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2bf50223579dc7cdcfb3bfcacf7069ff68243f8c363f62ffa99cf000a6b9c451"
+
+[[package]]
 name = "nu-ansi-term"
 version = "0.50.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1831,11 +1851,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cc57e92db721674b093ae5f4381b58270e51703cb03c967c9b9cbb3a3195fe58"
 dependencies = [
  "annotate-snippets",
+ "base64",
  "encoding_rs_io",
  "granit-parser",
+ "nohash-hasher",
  "num-traits",
  "serde_core",
  "smallvec",
+ "zmij",
 ]
 
 [[package]]

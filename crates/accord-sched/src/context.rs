@@ -1,4 +1,4 @@
-//! What an executor knows about its job (port of `context.go`): the board
+//! What an executor knows about its job: the board
 //! it was computed from, the resolved subject records, the previous
 //! attempt's feedback and the prepared workspace. Prompt building is a pure
 //! function of it.

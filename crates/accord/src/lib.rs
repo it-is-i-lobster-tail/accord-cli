@@ -254,7 +254,7 @@ pub enum Cmd {
     /// get | put
     #[command(subcommand)]
     Artifact(ArtifactCmd),
-    /// Re-queue a failed or escalated job.
+    /// Re-queue a failed or cancelled job with a fresh attempt budget.
     Retry {
         /// Job ID.
         job: String,
@@ -731,13 +731,13 @@ impl App {
         }
     }
 
-    /// The service URL and token.
-    fn endpoint(&self) -> Result<(String, Option<String>)> {
+    /// The service URL, token and (from `endpoint.json`) instance key.
+    fn endpoint(&self) -> Result<(String, Option<String>, Option<String>)> {
         let home = self.data_dir();
-        let url = match &self.cli.url {
-            Some(u) => u.clone(),
+        let (url, key) = match &self.cli.url {
+            Some(u) => (u.clone(), None),
             None => match config::read_endpoint(&home) {
-                Ok(ep) => ep.url,
+                Ok(ep) => (ep.url, Some(ep.instance_key).filter(|k| !k.is_empty())),
                 Err(e) if e.code == accord_core::Code::NotFound => {
                     return Err(CliError::NotRunning(format!(
                         "no {}",
@@ -760,11 +760,15 @@ impl App {
                 Err(e) => return Err(CliError::Other(e.message)),
             },
         };
-        Ok((url, token))
+        Ok((url, token, key))
     }
 
     async fn client(&self) -> Result<Client> {
-        let (url, token) = self.endpoint()?;
+        let (url, token, key) = self.endpoint()?;
+        // Never send the token to whatever now listens on a stale URL.
+        if let Some(key) = &key {
+            accord_mcp::verify_instance(&url, key).await?;
+        }
         Ok(Client::connect(&url, token.as_deref()).await?)
     }
 
@@ -1268,17 +1272,16 @@ impl App {
         let url = self.cli.url.clone();
         let token = self.cli.token.clone().filter(|t| !t.trim().is_empty());
         let resolve: accord_mcp::EndpointResolver = Arc::new(move || {
-            let u = match &url {
-                Some(u) => u.clone(),
+            let (u, key) = match &url {
+                Some(u) => (u.clone(), None),
                 None => {
-                    config::read_endpoint(&home)
-                        .map_err(|e| {
-                            ToolError::new(
-                                codes::UNAVAILABLE,
-                                format!("accordd is not running ({}). {START_HINT}", e.message),
-                            )
-                        })?
-                        .url
+                    let ep = config::read_endpoint(&home).map_err(|e| {
+                        ToolError::new(
+                            codes::UNAVAILABLE,
+                            format!("accordd is not running ({}). {START_HINT}", e.message),
+                        )
+                    })?;
+                    (ep.url, Some(ep.instance_key).filter(|k| !k.is_empty()))
                 }
             };
             let t = match &token {
@@ -1290,7 +1293,11 @@ impl App {
                     )
                 })?),
             };
-            Ok((u, t))
+            Ok(accord_mcp::Upstream {
+                url: u,
+                token: t,
+                instance_key: key,
+            })
         });
         accord_mcp::run_stdio_bridge_resolving(resolve, tokio::io::stdin(), tokio::io::stdout())
             .await

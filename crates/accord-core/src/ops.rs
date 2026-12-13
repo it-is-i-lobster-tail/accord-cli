@@ -1,7 +1,6 @@
 //! Report operations: the [`Op`] set, every change payload, [`Change`],
 //! [`ReportRequest`], [`Receipt`], the persona permission matrix
-//! ([`permitted`]) and the terminal op of each job kind ([`terminal_ops`])
-//! (port of the report half of `internal/api/api.go`).
+//! ([`permitted`]) and the terminal op of each job kind ([`terminal_ops`]).
 //!
 //! There is exactly one mutation path: a report (request ID + expected
 //! revisions + changes), validated and applied atomically by the engine.

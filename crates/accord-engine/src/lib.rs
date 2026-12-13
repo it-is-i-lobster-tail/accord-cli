@@ -1,5 +1,6 @@
-//! Accord's service core (port of the Go coordinator, `internal/coord`, plus
-//! the MCP-era deltas of docs/RUST.md).
+//! Accord's service core: identities and permissions, the report protocol,
+//! the workflow that derives jobs from the board, reads, and the
+//! scheduler's write path (behaviour: docs/ARCHITECTURE.md).
 //!
 //! The [`Engine`] is the only way state changes: every mutation — a report
 //! ([`Engine::report`]), an attempt outcome ([`Engine::finish_attempt`]), a
@@ -18,7 +19,7 @@
 //!   approval / implementer / tester rules, read scope;
 //! * [`validation`] — payload and gate rules;
 //! * [`persona`] — role assignment and attempt tokens;
-//! * [`workflow`] — derivation and `advance` (port of `derive.go`);
+//! * [`workflow`] — derivation and `advance`;
 //! * [`events`] — event pages, cursors and post-commit dispatch;
 //! * [`report`] — the six-step check-in protocol;
 //! * [`runtime`] — the scheduler's write path.
@@ -354,6 +355,15 @@ impl Engine {
     /// User only.
     pub fn backup(&self, who: &Identity, dest_dir: &str) -> Result<BackupResult> {
         reads::backup(&self.inner, who, dest_dir)
+    }
+
+    /// Applies `retention.artifact_days`: deletes artifact blobs older than
+    /// that many days that no record (current data or any revision) and no
+    /// attempt log references (see `accord_store::Store::prune_artifacts`).
+    /// Returns how many were deleted; does nothing when `artifact_days` is 0
+    /// (keep forever). Run by `accordd` at start and then daily.
+    pub fn prune_artifacts(&self) -> Result<usize> {
+        reads::prune_artifacts(&self.inner)
     }
 
     // ------------------------------------------------------------ events

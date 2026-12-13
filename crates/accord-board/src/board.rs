@@ -1,5 +1,5 @@
 //! The snapshot, the typed record wrappers, `Board::load` and the plain
-//! accessors (port of `board.go`).
+//! accessors.
 
 use std::cmp::Ordering;
 use std::collections::HashMap;

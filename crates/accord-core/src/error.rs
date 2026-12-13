@@ -1,5 +1,4 @@
-//! The error type that crosses crate and wire boundaries (port of the error
-//! section of `internal/api/api.go`).
+//! The error type that crosses crate and wire boundaries.
 //!
 //! Errors travel as `{"code", "message", "details"}`. Crates use `thiserror`
 //! internally and convert to [`Error`] at their public boundary.

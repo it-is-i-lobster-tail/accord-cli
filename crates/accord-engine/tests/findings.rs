@@ -1,4 +1,4 @@
-//! Port of `findings_test.go`.
+//! Findings: automatic findings, routing and resolution.
 
 mod common;
 

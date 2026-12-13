@@ -227,6 +227,48 @@ fn init_error(url: &str, e: &ClientInitializeError) -> ToolError {
     }
 }
 
+/// Checks, without sending any credential, that the service at `url` knows
+/// `instance_key` (the `instance_key` of `endpoint.json`): it must answer a
+/// fresh nonce on `<url>/instance` with
+/// [`accord_core::config::instance_proof`]. Anything else — nothing
+/// listening, another program, another Accord service that took over a
+/// stale port — is `unavailable`, so a token is never sent to it.
+pub async fn verify_instance(url: &str, instance_key: &str) -> Result<(), ToolError> {
+    let nonce = accord_core::ids::random_hex(16);
+    let probe = format!(
+        "{}{}?nonce={nonce}",
+        url.trim_end_matches('/'),
+        crate::http::INSTANCE_ROUTE_SUFFIX
+    );
+    let stale = |why: &str| {
+        ToolError::new(
+            codes::UNAVAILABLE,
+            format!(
+                "the service at {url} is not the accordd of this data directory ({why}); is accordd running?"
+            ),
+        )
+    };
+    let resp = tokio::time::timeout(CONNECT_TIMEOUT, http_client()?.get(&probe).send())
+        .await
+        .map_err(|_| unavailable(url, &"timed out"))?
+        .map_err(|e| unavailable(url, &e))?;
+    if !resp.status().is_success() {
+        return Err(stale(&format!("instance check answered {}", resp.status())));
+    }
+    let body = tokio::time::timeout(CONNECT_TIMEOUT, resp.bytes())
+        .await
+        .map_err(|_| unavailable(url, &"timed out"))?
+        .map_err(|e| unavailable(url, &e))?;
+    let proof = serde_json::from_slice::<Value>(&body)
+        .ok()
+        .and_then(|v| v.get("proof").and_then(Value::as_str).map(str::to_owned));
+    if proof.as_deref() != Some(accord_core::config::instance_proof(instance_key, &nonce).as_str())
+    {
+        return Err(stale("wrong instance proof"));
+    }
+    Ok(())
+}
+
 pub(crate) fn unavailable(url: &str, e: &dyn std::fmt::Display) -> ToolError {
     ToolError::new(
         codes::UNAVAILABLE,

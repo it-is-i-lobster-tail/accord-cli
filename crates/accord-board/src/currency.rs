@@ -1,5 +1,5 @@
 //! Approval currency and baseline / plan / task / candidate / evidence
-//! currency (port of `currency.go`).
+//! currency.
 //!
 //! # Approval currency (Invariant 7)
 //!

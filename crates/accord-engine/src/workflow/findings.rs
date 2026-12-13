@@ -1,4 +1,4 @@
-//! Automatic findings, routing and resolution (port of `derive.go`).
+//! Automatic findings, routing and resolution.
 
 use accord_board::{Board, CriterionStatus};
 use accord_core::record::{
