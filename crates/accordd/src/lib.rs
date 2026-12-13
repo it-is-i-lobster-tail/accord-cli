@@ -203,7 +203,15 @@ fn create_private_dir(dir: &std::path::Path) -> std::io::Result<()> {
         use std::os::unix::fs::DirBuilderExt;
         b.mode(0o700);
     }
-    b.create(dir)
+    b.create(dir)?;
+    // DirBuilder's mode only applies to directories it creates; an existing
+    // data directory must be tightened too (the database is not 0600).
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
 }
 
 /// Takes the exclusive data-directory lock.
@@ -365,9 +373,12 @@ impl Service {
     pub async fn wait(mut self) -> Result<(), DaemonError> {
         let mut result = Ok(());
         tokio::select! {
+            biased;
             () = self.shutdown.cancelled() => {}
             r = &mut self.server => {
                 result = match r {
+                    // The server finishing as shutdown begins is the normal race.
+                    Ok(Ok(())) if self.shutdown.is_cancelled() => Ok(()),
                     Ok(Ok(())) => Err(DaemonError::Setup("HTTP server stopped unexpectedly".into())),
                     Ok(Err(e)) => Err(DaemonError::Setup(format!("HTTP server: {e}"))),
                     Err(e) => Err(DaemonError::Setup(format!("HTTP server task: {e}"))),

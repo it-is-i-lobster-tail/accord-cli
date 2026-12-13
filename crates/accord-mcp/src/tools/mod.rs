@@ -467,10 +467,47 @@ pub(crate) fn user_report(
         };
     }
     let rid = req.request_id.clone();
+    let retry = req.clone();
     match ctx.engine.report(ctx.who, req) {
         Ok(r) => Ok(json!({"request_id": rid, "receipt": to_json(&r)?})),
-        Err(e) => Err(with_request_id(engine_err(e), &rid)),
+        Err(e) => {
+            // A retry of an already-applied edit pins the record's NEW
+            // revision when the caller left `expected_rev` to us, so its
+            // content differs from the first call. Re-pin to the revisions
+            // the first call saw; if everything else is identical the engine
+            // replays the receipt, otherwise the reuse error stands.
+            if e.is(accord_core::Code::RequestIdReuse)
+                && args.int("expected_rev").is_none()
+                && let Some(r) = replay_with_original_pins(ctx, retry)
+            {
+                return Ok(json!({"request_id": rid, "receipt": to_json(&r)?}));
+            }
+            Err(with_request_id(engine_err(e), &rid))
+        }
     }
+}
+
+/// Resubmits `req` with each defaulted `expected_rev` set to the revision the
+/// original report with this request ID was computed against.
+fn replay_with_original_pins(
+    ctx: &Ctx<'_>,
+    mut req: ReportRequest,
+) -> Option<accord_core::Receipt> {
+    let rid = req.request_id.clone();
+    let stored = ctx
+        .engine
+        .query(|tx| Ok(tx.get_receipt(&rid)?))
+        .ok()
+        .flatten()?;
+    let first: accord_core::Receipt = serde_json::from_str(&stored.receipt).ok()?;
+    for c in &mut req.changes {
+        if c.id.is_empty() || c.expected_rev.is_none() {
+            continue;
+        }
+        let made = first.records.iter().find(|r| r.id == c.id)?;
+        c.expected_rev = Some(made.rev - 1);
+    }
+    ctx.engine.report(ctx.who, req).ok()
 }
 
 /// Wraps an error's details as `{request_id, details?}`.

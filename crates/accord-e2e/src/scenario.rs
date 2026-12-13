@@ -1,0 +1,298 @@
+//! The script a fake worker follows. The tests write it to a JSON file; the
+//! `fakeworker` binary reads it (path in [`ENV_VAR`]) and keeps its per-run
+//! state in a directory next to it. Shared by both so they agree on the
+//! format.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+/// Environment variable holding the scenario file path.
+pub const ENV_VAR: &str = "ACCORD_FAKE_SCENARIO";
+
+/// Job kinds as the fake worker names them (the service's strings).
+pub mod job {
+    pub const RESEARCH: &str = "research";
+    pub const DESIGN: &str = "design";
+    pub const CHALLENGE: &str = "challenge";
+    pub const PLAN: &str = "plan";
+    pub const PLAN_CHECK: &str = "plan_check";
+    pub const IMPLEMENT: &str = "implement";
+    pub const REVIEW: &str = "review";
+    pub const INTEGRATE: &str = "integrate";
+    pub const VERIFY: &str = "verify";
+}
+
+/// Misbehaviours a [`Crash`] entry can ask for.
+pub mod mode {
+    /// Check in, then exit with status 3 without reporting anything.
+    pub const EXIT: &str = "exit";
+    /// Check in, then print text that is not a report and exit 0.
+    pub const GARBAGE: &str = "garbage";
+    /// Do all the real work, claim success in the final message, never call
+    /// the terminal tool, exit 0.
+    pub const SILENT: &str = "silent";
+    /// Before working, call every tool the persona does not see and record
+    /// the error codes (the run then continues normally).
+    pub const OFF_PERSONA: &str = "off_persona";
+    /// Call the terminal tool a second time with identical arguments.
+    pub const DOUBLE: &str = "double";
+    /// Call the terminal tool a second time with different arguments.
+    pub const DOUBLE_DIFF: &str = "double_diff";
+    /// Report normally, then exit with status 7.
+    pub const EXIT_AFTER: &str = "exit_after";
+    /// Save the attempt token to `<state>/tokens/` so the test can replay it.
+    pub const STASH_TOKEN: &str = "stash_token";
+    /// Pass a bogus `commit` argument to the terminal tool first.
+    pub const BOGUS_COMMIT: &str = "bogus_commit";
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct QOption {
+    pub key: String,
+    pub label: String,
+    pub consequences: String,
+}
+
+/// A question the worker asks the user.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Question {
+    pub title: String,
+    pub context: String,
+    pub options: Vec<QOption>,
+    pub recommendation: String,
+    /// When true the question is scoped to the worker's own task
+    /// (`blocks=[task id]`); otherwise `blocks` is empty (for implementers
+    /// and reviewers the service then defaults it to their task anyway).
+    #[serde(default)]
+    pub blocks_task: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Section {
+    pub key: String,
+    pub title: String,
+    pub body: String,
+}
+
+/// What the architect proposes in its Nth design call (the last entry
+/// repeats).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct DesignRound {
+    pub sections: Vec<Section>,
+    pub rationale: String,
+    #[serde(default)]
+    pub questions: Vec<Question>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PlanTask {
+    pub key: String,
+    pub title: String,
+    pub description: String,
+    /// Substrings of criterion texts; the worker resolves them to the
+    /// criterion IDs it finds in its check-in.
+    pub criteria: Vec<String>,
+    #[serde(default)]
+    pub deps: Vec<String>,
+    #[serde(default)]
+    pub tests: String,
+}
+
+/// What the implementer does on its Nth call for one task (the last entry
+/// repeats).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ImplRound {
+    /// Path -> full content, written in the worktree.
+    #[serde(default)]
+    pub files: BTreeMap<String, String>,
+    /// Paths removed.
+    #[serde(default)]
+    pub delete: Vec<String>,
+    #[serde(default)]
+    pub summary: String,
+    #[serde(default)]
+    pub blocker: String,
+    /// Leave the work uncommitted: the service commits it on submit.
+    #[serde(default)]
+    pub no_commit: bool,
+    #[serde(default)]
+    pub questions: Vec<Question>,
+}
+
+/// A shell command the tester runs for every criterion whose text contains
+/// `match_`. Exit status 0 is a pass; anything else a fail.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Check {
+    #[serde(rename = "match")]
+    pub match_: String,
+    pub command: String,
+}
+
+/// Makes matching jobs block (after checking in, before doing anything)
+/// until the test creates `<state>/gates/<name>`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Gate {
+    pub job: String,
+    /// Task key prefix, implement/review only.
+    #[serde(default)]
+    pub key_prefix: String,
+    /// Let the first `skip` matching runs through.
+    #[serde(default)]
+    pub skip: i64,
+    pub name: String,
+}
+
+/// Makes the first `times` matching runs (0 = every run) misbehave; see
+/// [`mode`].
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Crash {
+    pub job: String,
+    #[serde(default)]
+    pub key_prefix: String,
+    #[serde(default)]
+    pub times: i64,
+    pub mode: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Scenario {
+    /// When non-empty every trace line records whether the job's prompt
+    /// contained it (used to follow a user's answer into later prompts).
+    #[serde(default)]
+    pub marker: String,
+    /// Makes reviewers and testers leave an uncommitted file in their
+    /// disposable checkout, which must never reach any candidate.
+    #[serde(default)]
+    pub scribble: bool,
+    #[serde(default)]
+    pub research_summary: String,
+    #[serde(default)]
+    pub design: Vec<DesignRound>,
+    /// Verdict of the Nth challenge call (the last repeats; default approve).
+    #[serde(default)]
+    pub challenger_verdicts: Vec<String>,
+    pub plan: Vec<PlanTask>,
+    #[serde(default)]
+    pub plan_check_verdicts: Vec<String>,
+    /// Keyed by task key; a key ending in `*` is a prefix match (used for
+    /// the coordinator's corrective tasks `fix-...`).
+    pub implement: BTreeMap<String, Vec<ImplRound>>,
+    /// Per task key (or prefix*): verdict of the Nth review of that task.
+    /// Reviewers also always run `make test` and challenge when it fails,
+    /// whatever the script says.
+    #[serde(default)]
+    pub review_verdicts: BTreeMap<String, Vec<String>>,
+    /// Per task key (or prefix*): whether the Nth review also opens a
+    /// blocking finding before submitting its verdict.
+    #[serde(default)]
+    pub review_blocking: BTreeMap<String, Vec<bool>>,
+    pub checks: Vec<Check>,
+    /// The tester opens a blocking code finding naming each criterion whose
+    /// check failed.
+    #[serde(default)]
+    pub open_findings: bool,
+    #[serde(default)]
+    pub gates: Vec<Gate>,
+    #[serde(default)]
+    pub crashes: Vec<Crash>,
+}
+
+impl Scenario {
+    /// Stores the scenario as JSON at `path` (creating its directory).
+    pub fn write(&self, path: &Path) -> std::io::Result<()> {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let b = serde_json::to_vec_pretty(self).map_err(std::io::Error::other)?;
+        std::fs::write(path, b)
+    }
+
+    /// Reads a scenario file.
+    pub fn load(path: &Path) -> std::io::Result<Scenario> {
+        let b = std::fs::read(path)?;
+        serde_json::from_slice(&b).map_err(std::io::Error::other)
+    }
+}
+
+/// One line of the fake worker's trace file (JSON lines), written when a
+/// run ends.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct TraceLine {
+    pub job: String,
+    pub persona: String,
+    pub provider: String,
+    pub session: String,
+    pub resume: bool,
+    pub workdir: String,
+    #[serde(default)]
+    pub task_id: String,
+    #[serde(default)]
+    pub task_key: String,
+    #[serde(default)]
+    pub round: i64,
+    /// `ok` when the run completed as scripted; otherwise the crash mode or
+    /// `error: ...`.
+    #[serde(default)]
+    pub mode: String,
+    /// Modifier modes that were active (see [`mode`]).
+    #[serde(default)]
+    pub modes: Vec<String>,
+    /// implement: files tracked in the worktree at the start.
+    #[serde(default)]
+    pub tree: Vec<String>,
+    #[serde(default)]
+    pub verdict: String,
+    #[serde(default)]
+    pub result: String,
+    #[serde(default)]
+    pub marker: bool,
+    /// verify: the prompt mentioned tasks or implementer summaries.
+    #[serde(default)]
+    pub leak: bool,
+    /// The prompt carried "Previous attempt" feedback.
+    #[serde(default)]
+    pub retry: bool,
+    /// implement: the prompt carried review feedback.
+    #[serde(default)]
+    pub feedback: bool,
+    /// The tool names the worker saw in `tools/list`.
+    #[serde(default)]
+    pub tools: Vec<String>,
+    /// off_persona: tool -> error code (or `ACCEPTED`).
+    #[serde(default)]
+    pub probes: BTreeMap<String, String>,
+    /// double/double_diff: how the second terminal call ended
+    /// (`replayed`, `accepted` or `error:<code>`).
+    #[serde(default)]
+    pub second_call: String,
+    /// bogus_commit: how the call with the bogus `commit` argument ended
+    /// (`error:<code>` or `accepted`) and the value used.
+    #[serde(default)]
+    pub bogus: String,
+    /// The commit the worker passed (bogus_commit) or HEAD it saw.
+    #[serde(default)]
+    pub bogus_commit: String,
+    /// The worktree HEAD at the time of the terminal call (implement,
+    /// integrate), when the worker committed or the tree was clean.
+    #[serde(default)]
+    pub head: String,
+    /// The accepted receipt's record IDs of the terminal call.
+    #[serde(default)]
+    pub records: Vec<String>,
+}
+
+/// The trace location for a scenario file path.
+pub fn trace_file(scenario_path: &Path) -> PathBuf {
+    dir_of(scenario_path).join("trace.jsonl")
+}
+
+/// Where the fake worker keeps counters, gates and stashed tokens.
+pub fn state_dir(scenario_path: &Path) -> PathBuf {
+    dir_of(scenario_path).join("state")
+}
+
+fn dir_of(p: &Path) -> PathBuf {
+    p.parent().map(Path::to_path_buf).unwrap_or_default()
+}

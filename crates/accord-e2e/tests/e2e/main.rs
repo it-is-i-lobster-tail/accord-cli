@@ -1,0 +1,17 @@
+//! Black-box end-to-end tests of Accord: the real `accordd`, the real
+//! `accord` CLI and scripted fake workers that speak MCP.
+//!
+//! Run with `cargo test -p accord-e2e` (the tests are I/O bound; more threads
+//! than cores help: `-- --test-threads=12`).
+
+mod defect;
+mod design;
+mod exception;
+mod failure;
+mod happy;
+mod harness;
+mod kv;
+mod mcp;
+mod misc;
+mod question;
+mod review;

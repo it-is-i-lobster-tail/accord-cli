@@ -45,6 +45,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "accord-e2e"
+version = "0.1.0"
+dependencies = [
+ "accord-core",
+ "accord-mcp",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "time",
+ "tokio",
+]
+
+[[package]]
 name = "accord-engine"
 version = "0.1.0"
 dependencies = [
@@ -130,6 +143,17 @@ dependencies = [
  "tempfile",
  "thiserror",
  "time",
+]
+
+[[package]]
+name = "accord-systest"
+version = "0.1.0"
+dependencies = [
+ "accord-mcp",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
 ]
 
 [[package]]

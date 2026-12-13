@@ -1,0 +1,279 @@
+//! A deterministic stand-in for a worker CLI (Claude Code / Codex), run by
+//! Accord's `script` provider kind. It is an MCP client: it reads the
+//! invocation JSON on stdin, connects to `ACCORD_MCP_URL` with the attempt
+//! token `ACCORD_MCP_TOKEN`, calls `accord_checkin`, plays the persona the
+//! check-in names and finishes with that job kind's terminal tool.
+//!
+//! Behaviour is steered by the JSON control file named in
+//! `ACCORD_FAKE_CONTROL` (re-read on every run):
+//!
+//! ```json
+//! {
+//!   "hang_kinds":         ["research"],  // block forever after check-in
+//!   "hang_after_submit":  ["design"],    // submit the result, then block forever
+//!   "ask_in":             "research",    // ask one user question (once per control dir)
+//!   "delay_ms":           0,             // sleep before acting
+//!   "dump_token":         false,         // write the attempt token to token-<kind>.txt
+//!   "skip_submit_kinds":  []             // exit 0 without calling the terminal tool
+//! }
+//! ```
+//!
+//! Every run appends a JSON line to `<control dir>/runs.jsonl`; a hung run
+//! writes `<control dir>/hung-<kind>.pid`.
+
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use accord_mcp::Client;
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct Control {
+    hang_kinds: Vec<String>,
+    hang_after_submit: Vec<String>,
+    ask_in: String,
+    delay_ms: u64,
+    dump_token: bool,
+    skip_submit_kinds: Vec<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct Invocation {
+    session_id: String,
+    resume: bool,
+    work_dir: PathBuf,
+}
+
+fn fatal(msg: impl std::fmt::Display) -> ! {
+    eprintln!("fakeworker: {msg}");
+    std::process::exit(1);
+}
+
+fn s<'a>(v: &'a Value, path: &[&str]) -> &'a str {
+    let mut cur = v;
+    for p in path {
+        cur = &cur[*p];
+    }
+    cur.as_str().unwrap_or_default()
+}
+
+async fn call(c: &Client, tool: &str, args: Value) -> Value {
+    match c.call(tool, args).await {
+        Ok(v) => v,
+        Err(e) => fatal(format!("{tool}: {}: {} {:?}", e.code, e.message, e.details)),
+    }
+}
+
+async fn hang(ctl_dir: &Path, kind: &str) -> ! {
+    let _ = std::fs::write(
+        ctl_dir.join(format!("hung-{kind}.pid")),
+        std::process::id().to_string(),
+    );
+    loop {
+        tokio::time::sleep(Duration::from_secs(3600)).await;
+    }
+}
+
+#[tokio::main]
+async fn main() {
+    let mut raw = String::new();
+    let _ = std::io::stdin().read_to_string(&mut raw);
+    let inv: Invocation = serde_json::from_str(&raw).unwrap_or_default();
+    let url =
+        std::env::var("ACCORD_MCP_URL").unwrap_or_else(|_| fatal("ACCORD_MCP_URL is not set"));
+    let token =
+        std::env::var("ACCORD_MCP_TOKEN").unwrap_or_else(|_| fatal("ACCORD_MCP_TOKEN is not set"));
+
+    let ctl_path = std::env::var("ACCORD_FAKE_CONTROL").unwrap_or_default();
+    let ctl_dir = Path::new(&ctl_path)
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_default();
+    let ctl: Control = std::fs::read(&ctl_path)
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default();
+
+    let client = match Client::connect_as(&url, Some(&token), "accord-fakeworker", "0").await {
+        Ok(c) => c,
+        Err(e) => fatal(format!("connect {url}: {}: {}", e.code, e.message)),
+    };
+    let checkin = call(&client, "accord_checkin", Value::Null).await;
+    let kind = s(&checkin, &["job", "kind"]).to_owned();
+    let subject = s(&checkin, &["job", "subject_id"]).to_owned();
+
+    if !ctl_path.is_empty() {
+        let line = json!({
+            "kind": kind, "pid": std::process::id(),
+            "provider": std::env::var("ACCORD_PROVIDER").unwrap_or_default(),
+            "session": inv.session_id, "resume": inv.resume,
+            "work_dir": inv.work_dir, "persona": s(&checkin, &["persona"]),
+            "job": s(&checkin, &["job", "id"]),
+        });
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(ctl_dir.join("runs.jsonl"))
+        {
+            let _ = writeln!(f, "{line}");
+        }
+    }
+    let hanging = ctl.hang_kinds.contains(&kind);
+    if hanging || ctl.dump_token {
+        let _ = std::fs::write(ctl_dir.join(format!("token-{kind}.txt")), &token);
+    }
+    if hanging {
+        hang(&ctl_dir, &kind).await;
+    }
+    if ctl.delay_ms > 0 {
+        tokio::time::sleep(Duration::from_millis(ctl.delay_ms)).await;
+    }
+
+    // Active criteria from the check-in.
+    let crits: Vec<String> = checkin["records"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|r| r["kind"] == "criterion")
+        .filter_map(|r| r["id"].as_str().map(str::to_owned))
+        .collect();
+
+    if ctl.ask_in == kind {
+        let marker = ctl_dir.join(format!("asked-{kind}"));
+        if std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(marker)
+            .is_ok()
+        {
+            call(
+                &client,
+                "accord_ask_question",
+                json!({
+                    "title": "Which flavour?",
+                    "context": "The repository could go either way.",
+                    "options": [
+                        {"key": "vanilla", "label": "Vanilla", "consequences": "boring but safe"},
+                        {"key": "chocolate", "label": "Chocolate", "consequences": "tastier"},
+                    ],
+                    "recommendation": "vanilla: safest",
+                }),
+            )
+            .await;
+        }
+    }
+
+    if ctl.skip_submit_kinds.contains(&kind) {
+        println!(
+            "{}",
+            json!({"session_id": inv.session_id, "final": "skipped"})
+        );
+        return;
+    }
+
+    match kind.as_str() {
+        "research" => {
+            call(
+                &client,
+                "accord_submit_brief",
+                json!({"summary": "The repository is tiny.", "body": "Fake research body.", "sources": []}),
+            )
+            .await;
+        }
+        "design" => {
+            call(
+                &client,
+                "accord_propose_design",
+                json!({
+                    "sections": [{"key": "overview", "title": "Overview", "body": "Do the thing, then check it."}],
+                    "rationale": "Meets every criterion by doing the thing.",
+                }),
+            )
+            .await;
+        }
+        "challenge" | "plan_check" | "review" => {
+            call(
+                &client,
+                "accord_submit_verdict",
+                json!({"verdict": "approve", "rationale": "Looks right."}),
+            )
+            .await;
+        }
+        "plan" => {
+            call(
+                &client,
+                "accord_submit_plan",
+                json!({"tasks": [{
+                    "key": "t1", "title": "Do the thing", "description": "Add the file.",
+                    "criteria": crits, "deps": [], "tests": "none",
+                }]}),
+            )
+            .await;
+        }
+        "implement" => {
+            let file = inv.work_dir.join(format!("{subject}.txt"));
+            if let Err(e) = std::fs::write(&file, "implemented by fakeworker\n") {
+                fatal(format!("write {}: {e}", file.display()));
+            }
+            call(
+                &client,
+                "accord_submit_task",
+                json!({"summary": "Added a file; nothing to test."}),
+            )
+            .await;
+        }
+        "integrate" => {
+            call(
+                &client,
+                "accord_record_candidate",
+                json!({"build_command": "true", "build_result": "pass", "environment": "fakeworker"}),
+            )
+            .await;
+        }
+        "verify" => {
+            let wanted: Vec<String> = checkin["job"]["input"]["criteria"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|c| c.as_str().map(str::to_owned))
+                .collect();
+            for c in &wanted {
+                let art = call(
+                    &client,
+                    "accord_put_artifact",
+                    json!({"name": "verify.log", "content": format!("verify done for {c}\n")}),
+                )
+                .await;
+                call(
+                    &client,
+                    "accord_record_evidence",
+                    json!({
+                        "criterion_id": c, "procedure": "pretend to run it", "result": "pass",
+                        "environment": "fakeworker", "details": "observed OK",
+                        "artifacts": [art],
+                    }),
+                )
+                .await;
+            }
+            call(
+                &client,
+                "accord_complete_verification",
+                json!({"summary": "verify done"}),
+            )
+            .await;
+        }
+        other => fatal(format!("unknown job kind {other:?}")),
+    }
+
+    if ctl.hang_after_submit.contains(&kind) {
+        hang(&ctl_dir, &kind).await;
+    }
+    println!(
+        "{}",
+        json!({"session_id": inv.session_id, "final": format!("fakeworker {kind} done")})
+    );
+}
