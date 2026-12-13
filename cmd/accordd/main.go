@@ -70,6 +70,17 @@ func run(args []string) error {
 		}
 	}
 
+	// One service per workspace, whatever socket it is asked to serve: hold
+	// an exclusive lock on the data directory for the life of the process.
+	lock, err := os.OpenFile(filepath.Join(dataDir, "accord.lock"), os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
+	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		return fmt.Errorf("another accordd is already serving %s", dataDir)
+	}
+
 	cfg, err := config.Load(dataDir)
 	if err != nil {
 		return fmt.Errorf("config: %w", err)

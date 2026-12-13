@@ -11,7 +11,7 @@ that record. Everything here is unproven or missing, not merely untidy.
 | Apps that take a loopback URL (`accord mcp --http`) | Implemented and tested at the HTTP level; not run inside an app. |
 | ChatGPT desktop | **Gap.** Needs a public HTTPS MCP URL, so the user must run a tunnel in front of `accord mcp --http`. ChatGPT connectors may accept only OAuth or no auth, in which case the static bearer token is unusable there. Unverified. |
 | Claude iOS / ChatGPT iOS | **Gap.** Same remote-URL requirement as above; unverified. |
-| Real Claude Code worker | Adapter flags checked against `claude --help` (2.1.x). See the test report in the PR for whether a live run was made. |
+| Real Claude Code worker | Adapter flags checked against `claude --help` (2.1.x) and exercised by one opt-in live test (`ACCORD_LIVE_CLAUDE=1`: new session with schema output, then resume). No full objective has been run with real workers. |
 | Real Codex worker | **Gap.** Codex CLI was not available with credentials. CLI flags were read from `codex exec --help` (0.177.x), but config-key value syntax and the JSONL event field layout are from memory and marked `UNVERIFIED` in `internal/provider/codex.go`. `codex exec resume` may not honour sandbox/working-directory flags. |
 
 ## Platform
