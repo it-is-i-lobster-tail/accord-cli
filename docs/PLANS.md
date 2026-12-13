@@ -183,7 +183,7 @@ phases:
 
 | `produces` | the author | the check judges | downstream |
 |---|---|---|---|
-| `document` | works in a read-only checkout and submits one document (title, summary, body) with `accord_submit_output` | that document revision | handed to later phases as `handoff` item `<phase id>`; included by default in every later phase |
+| `document` | works in a read-only checkout and submits one document (title, summary, body, optional `data` JSON object) with `accord_submit_output` | that document revision | handed to later phases as `handoff` item `<phase id>` (with `data` as JSON); included by default in every later phase |
 | `changes` | works in a writable worktree like an implementer; the service observes the commit | the commit, like a task review | merged into the integration candidate with the task commits; must come before `integrate` and `verify` |
 
 - Everything a built-in phase has applies unchanged: `agent`, `check` with
@@ -204,8 +204,14 @@ phases:
   accept exceptions.
 - Kind names follow the name rule and may not reuse a built-in name. Kinds
   are defined per plan; a kind wanted in several plans is repeated in each.
+- The agents of a `changes` phase run as implementer and reviewer of the
+  phase's task; the agents of a `document` phase as author and checker.
+  `network: true` applies to both agents of the phase.
+- Round limit when `check.max_rounds` is absent: the configured design
+  round limit for documents, the review cycle limit for changes.
 - The board shows each custom phase with its document or commit, verdicts
-  and approvals, under Design (documents before `implement`) or Work.
+  and approvals, under Design (documents before the first phase that
+  produces code) or Work.
 - The web editor has a Kinds section in the plan form; the kind menu of a
   phase lists built-in and custom kinds.
 

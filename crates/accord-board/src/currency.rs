@@ -166,9 +166,32 @@ impl Board {
                     }
                 }
             }
+            Kind::Output => {
+                if let Some(o) = self.output_by_id(&t.id)
+                    && t.rev < o.data.submitted_rev
+                {
+                    return Err(format!(
+                        "approval judged rev {} but output {} was resubmitted at rev {}",
+                        t.rev, t.id, o.data.submitted_rev
+                    ));
+                }
+            }
             other => return Err(format!("records of kind {other} cannot be approved")),
         }
         Ok(())
+    }
+
+    // ------------------------------------------------------------ output
+
+    /// Whether a custom phase's output is accepted: state approved with a
+    /// current approve-verdict approval from its checker, the user or the
+    /// coordinator.
+    pub fn output_approved(&self, o: &crate::board::Output) -> bool {
+        o.state == accord_core::record::OutputState::Approved
+            && has_persona(
+                &self.current_approvals(&o.rec.id),
+                &[Persona::Checker, Persona::User, Persona::Coordinator],
+            )
     }
 
     /// Approvals in state `recorded` that are no longer current. The engine
@@ -304,11 +327,11 @@ impl Board {
                 ));
             }
         }
-        if let Some(t) = self
-            .live_tasks()
-            .into_iter()
-            .find(|t| t.data.corrects_finding.is_empty() && !pinned.contains(t.rec.id.as_str()))
-        {
+        if let Some(t) = self.live_tasks().into_iter().find(|t| {
+            t.data.corrects_finding.is_empty()
+                && t.data.phase.is_empty()
+                && !pinned.contains(t.rec.id.as_str())
+        }) {
             return Err(format!("task {} is not in the plan", t.rec.id));
         }
         Ok(())

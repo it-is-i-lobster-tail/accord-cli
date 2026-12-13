@@ -12,14 +12,14 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 use crate::enums::{
-    Acceptance, Difficulty, HandoffItem, OnAttemptsExhausted, OnNoAccord, PhaseKind, Questions,
-    SelectionSource, SelectorMode,
+    Acceptance, Difficulty, Handoff, OnAttemptsExhausted, OnNoAccord, PhaseKind, PhaseKindRef,
+    Produces, Questions, SelectionSource, SelectorMode,
 };
 use crate::error::{PlanError, Problem, Result};
 use crate::library::PlanLibrary;
 use crate::projects::ProjectsSpec;
 use crate::selector::SelectorSpec;
-use crate::spec::{AgentSpec, PlanSpec, ProfilePick};
+use crate::spec::{AgentSpec, KindSpec, PlanSpec, ProfilePick};
 use crate::validate::check_composition;
 
 /// What to resolve. `None` fields come from the selector (its rules and
@@ -119,7 +119,42 @@ pub struct ResolvedCheck {
     pub on_no_accord: OnNoAccord,
     /// The checker's handoff; `None` = the kind's default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub handoff: Option<Vec<HandoffItem>>,
+    pub handoff: Option<Vec<Handoff>>,
+}
+
+/// The definition of a custom phase kind, carried by every phase of that
+/// kind in a resolved plan (so the objective never re-reads the plan file).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResolvedKind {
+    /// The kind's name.
+    pub name: String,
+    /// What it is for.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub description: String,
+    /// What the author produces.
+    pub produces: Produces,
+    /// What the author must do.
+    #[serde(default)]
+    pub instructions: String,
+    /// What the checker must judge.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub check_instructions: String,
+    /// Kind-level network access.
+    #[serde(default)]
+    pub network: bool,
+}
+
+impl ResolvedKind {
+    fn of(name: &str, k: &KindSpec) -> ResolvedKind {
+        ResolvedKind {
+            name: name.to_owned(),
+            description: k.description.clone(),
+            produces: k.produces,
+            instructions: k.instructions.clone(),
+            check_instructions: k.check_instructions.clone(),
+            network: k.network,
+        }
+    }
 }
 
 /// A phase that runs.
@@ -127,8 +162,12 @@ pub struct ResolvedCheck {
 pub struct ResolvedPhase {
     /// The phase id.
     pub id: String,
-    /// The kind.
-    pub kind: PhaseKind,
+    /// The kind: built in, or the name of a custom kind (then `custom`
+    /// carries its definition).
+    pub kind: PhaseKindRef,
+    /// The custom kind's definition (custom kinds only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom: Option<ResolvedKind>,
     /// Whether the plan marks it optional.
     #[serde(default)]
     pub optional: bool,
@@ -142,7 +181,7 @@ pub struct ResolvedPhase {
     pub human_approve: bool,
     /// The author's handoff; `None` = the kind's default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub handoff: Option<Vec<HandoffItem>>,
+    pub handoff: Option<Vec<Handoff>>,
     /// Whether agents may ask the user.
     pub questions: Questions,
     /// What happens when a job's attempts run out.
@@ -155,6 +194,29 @@ pub struct ResolvedPhase {
     /// loop only; there it defaults to `ask_human`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub on_no_accord: Option<OnNoAccord>,
+}
+
+impl ResolvedPhase {
+    /// Whether this phase is of a custom kind producing `what`.
+    pub fn produces(&self, what: Produces) -> bool {
+        self.custom.as_ref().is_some_and(|k| k.produces == what)
+    }
+
+    /// Whether this phase is of a custom kind producing a document.
+    pub fn is_document(&self) -> bool {
+        self.produces(Produces::Document)
+    }
+
+    /// Whether this phase is of a custom kind producing changes.
+    pub fn is_changes(&self) -> bool {
+        self.produces(Produces::Changes)
+    }
+
+    /// Whether this phase produces code: implement, or a custom kind that
+    /// produces changes.
+    pub fn produces_code(&self) -> bool {
+        self.kind == PhaseKind::Implement || self.is_changes()
+    }
 }
 
 /// The outcome of selection, stored on the objective (as JSON) and
@@ -182,7 +244,7 @@ pub struct ResolvedPlan {
 }
 
 impl ResolvedPlan {
-    /// The phase of `kind`, if present.
+    /// The phase of built-in `kind`, if present.
     pub fn phase(&self, kind: PhaseKind) -> Option<&ResolvedPhase> {
         self.phases.iter().find(|p| p.kind == kind)
     }
@@ -202,21 +264,65 @@ impl ResolvedPlan {
         self.phases.first()
     }
 
-    /// The earliest present phase whose kind is `kind` or later: where a
-    /// blocking finding affecting `kind` is routed.
+    /// The earliest present built-in phase whose kind is `kind` or later:
+    /// where a blocking finding affecting `kind` is routed (custom phases
+    /// are routed to by id: [`ResolvedPlan::phase_by_id`]).
     pub fn next_present_at_or_after(&self, kind: PhaseKind) -> Option<&ResolvedPhase> {
-        self.phases.iter().find(|p| p.kind >= kind)
+        self.phases
+            .iter()
+            .find(|p| p.kind.builtin().is_some_and(|k| k >= kind))
     }
 
-    /// The earliest present phase whose kind is after `kind` (whether or
-    /// not `kind` itself is present): what runs when `kind` is done.
+    /// The earliest present built-in phase whose kind is after `kind`
+    /// (whether or not `kind` itself is present).
     pub fn phase_after(&self, kind: PhaseKind) -> Option<&ResolvedPhase> {
-        self.phases.iter().find(|p| p.kind > kind)
+        self.phases
+            .iter()
+            .find(|p| p.kind.builtin().is_some_and(|k| k > kind))
     }
 
-    /// The kinds present, in order.
+    /// The built-in kinds present, in order (custom phases are left out).
     pub fn kinds(&self) -> Vec<PhaseKind> {
-        self.phases.iter().map(|p| p.kind).collect()
+        self.phases
+            .iter()
+            .filter_map(|p| p.kind.builtin())
+            .collect()
+    }
+
+    /// The position of the phase with `id` in the resolved order.
+    pub fn index_of(&self, id: &str) -> Option<usize> {
+        self.phases.iter().position(|p| p.id == id)
+    }
+
+    /// The phases before the phase with `id` (empty when unknown).
+    pub fn phases_before(&self, id: &str) -> &[ResolvedPhase] {
+        match self.index_of(id) {
+            Some(i) => &self.phases[..i],
+            None => &[],
+        }
+    }
+
+    /// The phase right after the phase with `id`: what runs when it is
+    /// done.
+    pub fn phase_after_id(&self, id: &str) -> Option<&ResolvedPhase> {
+        self.phases.get(self.index_of(id)? + 1)
+    }
+
+    /// The present phases of custom kinds, in order.
+    pub fn custom_phases(&self) -> impl Iterator<Item = &ResolvedPhase> {
+        self.phases.iter().filter(|p| p.custom.is_some())
+    }
+
+    /// Whether the plan produces code (implement, or a custom kind that
+    /// produces changes): then the result is an integration candidate.
+    pub fn produces_code(&self) -> bool {
+        self.phases.iter().any(ResolvedPhase::produces_code)
+    }
+
+    /// The last phase that produces code, if any: without an integrate
+    /// phase the service merges once it is done.
+    pub fn last_code_phase(&self) -> Option<&ResolvedPhase> {
+        self.phases.iter().rev().find(|p| p.produces_code())
     }
 }
 
@@ -236,7 +342,13 @@ pub(crate) fn skip_problems(spec: &PlanSpec, skips: &[String], path: &str) -> Ve
         .phases
         .iter()
         .filter(|p| !skips.contains(&p.id))
-        .map(|p| (format!("phases.{}", p.id), p.kind));
+        .map(|p| {
+            (
+                format!("phases.{}", p.id),
+                p.kind.clone(),
+                spec.kind_of(p).map(|k| k.produces),
+            )
+        });
     for p in check_composition(spec.acceptance, remaining, "phases") {
         out.push(Problem::new(
             path,
@@ -358,14 +470,35 @@ pub fn resolve(
             skipped.push(p.id.clone());
             continue;
         }
+        let custom = match &p.kind {
+            PhaseKindRef::Builtin(_) => None,
+            PhaseKindRef::Custom(name) => {
+                let k = spec.kinds.get(name).ok_or_else(|| {
+                    PlanError::invalid(
+                        format!("plan {:?}", spec.name),
+                        vec![Problem::new(
+                            "kinds",
+                            format!("kind {name:?} is not defined in kinds"),
+                        )],
+                    )
+                })?;
+                Some(ResolvedKind::of(name, k))
+            }
+        };
+        let kind_network = custom.as_ref().is_some_and(|k| k.network);
         let agent = defined_agent(spec, &p.agent)?;
-        let author = resolve_agent(&p.agent, agent, difficulty, levels, &p.tools, &p.tools_deny);
+        let mut author =
+            resolve_agent(&p.agent, agent, difficulty, levels, &p.tools, &p.tools_deny);
+        author.network |= kind_network;
         let check = match &p.check {
             None => None,
             Some(c) => {
                 let ca = defined_agent(spec, &c.agent)?;
+                let mut checker =
+                    resolve_agent(&c.agent, ca, difficulty, levels, &c.tools, &c.tools_deny);
+                checker.network |= kind_network;
                 Some(ResolvedCheck {
-                    agent: resolve_agent(&c.agent, ca, difficulty, levels, &c.tools, &c.tools_deny),
+                    agent: checker,
                     independent_provider: c.independent_provider,
                     max_rounds: c.max_rounds,
                     on_no_accord: c.on_no_accord,
@@ -376,7 +509,8 @@ pub fn resolve(
         let loop_ = p.kind.has_correction_loop();
         phases.push(ResolvedPhase {
             id: p.id.clone(),
-            kind: p.kind,
+            kind: p.kind.clone(),
+            custom,
             optional: p.optional,
             author,
             check,

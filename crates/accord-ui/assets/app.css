@@ -280,6 +280,9 @@ code { background: var(--surface-2); border: 1px solid var(--border); border-rad
 .tag { font-size: 11.5px; color: var(--text-3); border: 1px dashed var(--border-strong); border-radius: 10px; padding: 0 7px; line-height: 18px; white-space: nowrap; }
 .tag-accent { color: var(--accent-text); border: 1px solid var(--accent-border); background: var(--accent-soft); }
 .kind-chip { font-size: 11.5px; font-weight: 600; color: var(--text-2); background: var(--surface-2); border: 1px solid var(--border); border-radius: 5px; padding: 0 6px; line-height: 18px; white-space: nowrap; }
+.kind-chip-custom { color: var(--accent-text); background: var(--accent-soft); border-color: var(--accent-border); }
+.kind-card .agent-profile { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.kind-desc { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
 
 .banner { display: flex; gap: 10px; align-items: flex-start; padding: 10px 12px; border-radius: var(--radius-sm); border: 1px solid; font-size: 13px; line-height: 1.45; }
 .banner .icon { margin-top: 1px; }

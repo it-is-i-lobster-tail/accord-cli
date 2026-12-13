@@ -42,8 +42,8 @@ pub const CHECKIN: ToolSpec = ToolSpec {
 /// Opens a finding (`finding.open`); allowed at any time.
 pub const REPORT_FINDING: ToolSpec = ToolSpec {
     name: "accord_report_finding",
-    args: "{title, detail, route: code|interface|assumption|product, severity: blocking|non_blocking, criteria[], task_id}",
-    purpose: "records a problem you found (criteria: affected criterion IDs; task_id: the affected task or empty)",
+    args: "{title, detail, route: code|interface|assumption|product, severity: blocking|non_blocking, criteria[], task_id, phase}",
+    purpose: "records a problem you found (criteria: affected criterion IDs; task_id: the affected task or empty; phase: the id of a custom phase whose result is wrong, or empty — a blocking finding naming a phase reopens it)",
 };
 
 /// Asks the user a question (`question.ask`); allowed at any time.
@@ -67,7 +67,7 @@ pub const PROPOSE_DESIGN: ToolSpec = ToolSpec {
     purpose: "writes the sections you create or change (complete bodies), removes the listed section keys, and proposes the resulting set as the design baseline",
 };
 
-/// challenge / plan_check / review → `approval.submit`.
+/// challenge / plan_check / review / custom_check → `approval.submit`.
 pub const SUBMIT_VERDICT: ToolSpec = ToolSpec {
     name: "accord_submit_verdict",
     args: "{verdict: approve|challenge, rationale, conditions[]}",
@@ -123,6 +123,13 @@ pub const SELECT_PLAN: ToolSpec = ToolSpec {
     purpose: "reports how difficult the objective is (skip_phases: optional phases to skip, or empty); the rules map the difficulty to a plan",
 };
 
+/// custom (document phases) → `output.submit`.
+pub const SUBMIT_OUTPUT: ToolSpec = ToolSpec {
+    name: "accord_submit_output",
+    args: "{title, summary, body, data}",
+    purpose: "submits your phase's document (body in Markdown; data: an optional JSON object of structured results later phases receive as JSON, or omit it)",
+};
+
 /// The tools any worker may call at any time after checking in.
 pub const ANYTIME: [ToolSpec; 2] = [REPORT_FINDING, ASK_QUESTION];
 
@@ -140,12 +147,15 @@ pub fn terminal_tools(kind: JobKind) -> &'static [ToolSpec] {
     match kind {
         JobKind::Research => &[SUBMIT_BRIEF],
         JobKind::Design => &[PROPOSE_DESIGN],
-        JobKind::Challenge | JobKind::PlanCheck | JobKind::Review => &[SUBMIT_VERDICT],
+        JobKind::Challenge | JobKind::PlanCheck | JobKind::Review | JobKind::CustomCheck => {
+            &[SUBMIT_VERDICT]
+        }
         JobKind::Plan => &[SUBMIT_PLAN],
         JobKind::Implement => &[SUBMIT_TASK, BLOCK_TASK],
         JobKind::Integrate => &[RECORD_CANDIDATE],
         JobKind::Verify => &[COMPLETE_VERIFICATION],
         JobKind::Select => &[SELECT_PLAN],
+        JobKind::Custom => &[SUBMIT_OUTPUT],
     }
 }
 

@@ -1008,6 +1008,7 @@ fn finding_routed_past_absent_phase() {
                 severity: Severity::Blocking,
                 criteria: vec![c],
                 task_id: String::new(),
+                phase: String::new(),
             };
             out.insert(out.len() - 1, ch(Op::FindingOpen, &f));
             out
@@ -1055,6 +1056,7 @@ fn finding_routed_past_absent_phase() {
                             severity: Severity::Blocking,
                             criteria: vec![],
                             task_id: j.subject_id.clone(),
+                            phase: String::new(),
                         },
                     ),
                 );
@@ -1277,6 +1279,7 @@ phases:
                 severity: Severity::Blocking,
                 criteria: vec![c],
                 task_id: String::new(),
+                phase: String::new(),
             };
             out.insert(out.len() - 1, ch(Op::FindingOpen, &f));
             out

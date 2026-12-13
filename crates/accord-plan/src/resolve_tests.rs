@@ -148,7 +148,13 @@ fn agents_tools_and_phase_settings() {
     assert_eq!(p.author.tools_deny, ["X", "Y"]);
     assert_eq!(p.author.skills, ["house-style"]);
     assert!(p.author.network);
-    assert_eq!(p.handoff, Some(vec![HandoffItem::Task, HandoffItem::Diff]));
+    assert_eq!(
+        p.handoff,
+        Some(vec![
+            crate::HandoffItem::Task.into(),
+            crate::HandoffItem::Diff.into()
+        ])
+    );
     assert!(p.human_approve);
     assert_eq!(p.questions, Questions::Forbidden);
     let c = p.check.as_ref().unwrap();
@@ -682,4 +688,83 @@ fn preview_every_difficulty() {
     assert_eq!(p[2].resolved.as_ref().unwrap().skipped, ["research"]);
     assert!(p[3].resolved.as_ref().unwrap().skipped.is_empty());
     assert!(preview(&lib(), &SelectorSpec::default(), "nope", None).is_err());
+}
+
+const CUSTOM_PLAN: &str = "\
+version: 1
+name: custom
+acceptance: user
+kinds:
+  threat-model:
+    description: Threats.
+    produces: document
+    instructions: List threats.
+    check_instructions: Reject gaps.
+    network: true
+  docs: {produces: changes, instructions: Update docs.}
+agents:
+  a: {profile: claude}
+  b: {profile: codex}
+phases:
+  - {id: design, kind: design, agent: a}
+  - {id: threats, kind: threat-model, agent: a, optional: true, check: {agent: b}}
+  - {id: implement, kind: implement, agent: a}
+  - {id: docs, kind: docs, agent: b}
+";
+
+#[test]
+fn custom_phases_carry_their_kind() {
+    let l = with_plan(CUSTOM_PLAN);
+    let r = resolve(&l, &SelectorSpec::default(), &sel("custom", None, None)).unwrap();
+    assert_eq!(r.kinds(), vec![PhaseKind::Design, PhaseKind::Implement]);
+    let t = r.phase_by_id("threats").unwrap();
+    assert_eq!(t.kind, PhaseKindRef::Custom("threat-model".into()));
+    let k = t.custom.as_ref().unwrap();
+    assert_eq!(k.produces, Produces::Document);
+    assert_eq!(k.check_instructions, "Reject gaps.");
+    assert!(t.is_document() && !t.produces_code());
+    // Kind-level network reaches the phase's agents.
+    assert!(t.author.network && t.check.as_ref().unwrap().agent.network);
+    assert!(r.phase_by_id("docs").unwrap().is_changes());
+    assert!(r.produces_code());
+    assert_eq!(r.last_code_phase().unwrap().id, "docs");
+    assert_eq!(r.index_of("implement"), Some(2));
+    assert_eq!(r.phases_before("implement").len(), 2);
+    assert_eq!(r.phase_after_id("threats").unwrap().id, "implement");
+    assert!(r.phase_after_id("docs").is_none());
+    assert_eq!(r.custom_phases().count(), 2);
+    // Routing by built-in kind skips custom phases.
+    assert_eq!(
+        r.next_present_at_or_after(PhaseKind::Breakdown).unwrap().id,
+        "implement"
+    );
+    // The stored form round-trips.
+    let back: ResolvedPlan = serde_json::from_value(serde_json::to_value(&r).unwrap()).unwrap();
+    assert_eq!(back, r);
+}
+
+#[test]
+fn skipping_custom_phases() {
+    let l = with_plan(CUSTOM_PLAN);
+    let r = resolve(
+        &l,
+        &SelectorSpec::default(),
+        &sel("custom", None, Some(&["threats"])),
+    )
+    .unwrap();
+    assert!(r.phase_by_id("threats").is_none());
+    assert_eq!(r.skipped, vec!["threats".to_owned()]);
+    // Skipping the only code phase under integrate/verify is illegal.
+    let y = "version: 1\nname: solo\nacceptance: none\nkinds:\n  docs: {produces: changes, instructions: x}\nagents: {a: {profile: claude}}\nphases:\n  - {id: docs, kind: docs, agent: a, optional: true}\n  - {id: verify, kind: verify, agent: a}\n";
+    let l = with_plan(y);
+    let e = resolve(
+        &l,
+        &SelectorSpec::default(),
+        &sel("solo", None, Some(&["docs"])),
+    )
+    .unwrap_err();
+    assert!(
+        e.to_string().contains("skipping leaves an invalid plan"),
+        "{e}"
+    );
 }

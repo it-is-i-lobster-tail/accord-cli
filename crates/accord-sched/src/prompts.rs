@@ -13,7 +13,7 @@ use accord_core::record::{
     Verdict,
 };
 use accord_core::{JobKind, Persona, Record};
-use accord_plan::HandoffItem;
+use accord_plan::{Handoff, HandoffItem};
 use accord_provider::Access;
 
 use crate::context::JobContext;
@@ -33,6 +33,8 @@ pub(crate) fn build(jc: &JobContext<'_>) -> (String, String) {
         JobKind::Integrate => integrate(jc),
         JobKind::Verify => verify(jc),
         JobKind::Select => select(jc),
+        JobKind::Custom => custom(jc),
+        JobKind::CustomCheck => custom_check(jc),
     };
     (system_prompt(jc), prompt)
 }
@@ -81,6 +83,15 @@ fn persona_role(p: Persona) -> &'static str {
              for this repository, so that Accord runs a plan that fits: judge by blast radius and uncertainty, not by \
              line count."
         }
+        Persona::Author => {
+            "You are the author of one phase of this objective's plan: a phase of a custom kind that \
+             produces a document. You write that document so that the phases after yours can rely on it."
+        }
+        Persona::Checker => {
+            "You are the checker of one phase of this objective's plan: a phase of a custom kind that \
+             produces a document. You judge the exact revision submitted for you; agreement is not the goal, a \
+             document the later phases can rely on is."
+        }
         Persona::User | Persona::Coordinator => "",
     }
 }
@@ -122,6 +133,14 @@ fn persona_must_not(p: Persona) -> &'static [&'static str] {
         Persona::Selector => &[
             "Do not create, modify or delete files.",
             "Do not start on the objective itself: only judge its difficulty.",
+        ],
+        Persona::Author => &[
+            "Do not create, modify or delete files in the repository.",
+            "Do not do the work of other phases; write your phase's document.",
+        ],
+        Persona::Checker => &[
+            "Do not create, modify or delete files.",
+            "Do not rewrite the document yourself; state conditions.",
         ],
         Persona::User | Persona::Coordinator => &[],
     }
@@ -213,6 +232,26 @@ fn system_prompt(jc: &JobContext<'_>) -> String {
             x.agent
         );
     }
+    if let Some(k) = &x.kind {
+        let _ = write!(
+            b,
+            "\n\nYour phase \"{}\" is of the custom kind \"{}\"",
+            x.phase_id, k.name
+        );
+        if k.description.trim().is_empty() {
+            b.push('.');
+        } else {
+            let _ = write!(b, ": {}", k.description.trim());
+        }
+        let what = if crate::planned::is_checker(kind) {
+            k.check_instructions.trim()
+        } else {
+            k.instructions.trim()
+        };
+        if !what.is_empty() {
+            let _ = write!(b, "\n\nWhat the kind asks of you:\n{what}");
+        }
+    }
     if !x.instructions.trim().is_empty() {
         let _ = write!(
             b,
@@ -257,7 +296,7 @@ fn system_prompt(jc: &JobContext<'_>) -> String {
 /// lists handoff items only those are placed in the prompt (items listed
 /// but not part of the kind's default are appended at the end).
 #[derive(Default)]
-struct P(String, Option<Vec<HandoffItem>>, Vec<HandoffItem>);
+struct P(String, Option<Vec<Handoff>>, Vec<HandoffItem>);
 
 impl P {
     fn new(jc: &JobContext<'_>) -> P {
@@ -269,7 +308,57 @@ impl P {
         if !self.2.contains(&it) {
             self.2.push(it);
         }
-        self.1.as_ref().is_none_or(|l| l.contains(&it))
+        self.1
+            .as_ref()
+            .is_none_or(|l| l.iter().any(|h| h.item() == Some(it)))
+    }
+
+    /// Whether the document of earlier phase `id` goes into the prompt:
+    /// by default every earlier custom document does; a handoff list
+    /// names the ones it wants.
+    fn want_phase(&self, id: &str) -> bool {
+        self.1
+            .as_ref()
+            .is_none_or(|l| l.iter().any(|h| h.phase() == Some(id)))
+    }
+
+    /// The approved documents of earlier custom phases the handoff wants,
+    /// with their structured data as JSON.
+    fn custom_documents(&mut self, jc: &JobContext<'_>) {
+        let Some(plan) = jc.board.plan() else {
+            return;
+        };
+        for id in &jc.extras.earlier {
+            let Some(p) = plan.phase_by_id(id).filter(|p| p.is_document()) else {
+                continue;
+            };
+            if !self.want_phase(id) {
+                continue;
+            }
+            let Some(o) = jc.board.output_for_phase(id) else {
+                continue;
+            };
+            if !jc.board.output_approved(o) {
+                continue;
+            }
+            let kind = p
+                .custom
+                .as_ref()
+                .map(|k| k.name.as_str())
+                .unwrap_or_default();
+            self.section(&format!(
+                "Document of phase {id} ({kind}): {} ({} rev {})",
+                o.data.title, o.rec.id, o.rec.rev
+            ));
+            if !o.data.summary.trim().is_empty() {
+                self.line(format!("Summary: {}\n", o.data.summary.trim()));
+            }
+            self.line(&o.data.body);
+            if let Some(d) = &o.data.data {
+                let s = serde_json::to_string_pretty(d).unwrap_or_default();
+                self.line(format!("\nStructured data (JSON):\n```json\n{s}\n```"));
+            }
+        }
     }
 
     fn task(&mut self, text: &str) {
@@ -513,7 +602,7 @@ impl P {
         let Some(list) = self.1.clone() else {
             return;
         };
-        for it in list {
+        for it in list.iter().filter_map(Handoff::item) {
             if self.2.contains(&it) {
                 continue;
             }
@@ -631,6 +720,7 @@ impl P {
     }
 
     fn finish(mut self, jc: &JobContext<'_>) -> String {
+        self.custom_documents(jc);
         self.handoff_extras(jc);
         self.workspace(jc);
         self.extras(jc);
@@ -1083,6 +1173,100 @@ fn verify(jc: &JobContext<'_>) -> String {
         ));
     }
     b.user_answers(jc, "", &[], true);
+    b.finish(jc)
+}
+
+/// The author of a custom `document` phase writes its document, read-only.
+fn custom(jc: &JobContext<'_>) -> String {
+    let mut b = P::new(jc);
+    let x = &jc.extras;
+    let kind = x.kind.as_ref().map(|k| k.name.as_str()).unwrap_or_default();
+    b.task(&format!(
+        "Write the document of phase {} (custom kind {kind}) as the kind's instructions in your system prompt ask, \
+         and submit it with `{}`: a title, a one-paragraph summary, the document itself in Markdown as `body`, and \
+         optionally `data`, a JSON object with structured results the later phases receive as JSON. The repository \
+         is checked out read-only in the working directory. Address every challenge to your previous document and \
+         every open finding about this phase explicitly.",
+        x.phase_id,
+        tools::SUBMIT_OUTPUT.name
+    ));
+    b.objective(jc);
+    b.criteria(&jc.active_criteria());
+    b.brief(jc);
+    if let Some(bl) = &jc.baseline {
+        b.sections(
+            &format!(
+                "Approved design baseline {} (rev {})",
+                bl.rec.id, bl.rec.rev
+            ),
+            &jc.baseline_sections(bl),
+        );
+    }
+    if let Some(o) = &jc.output {
+        b.section(&format!(
+            "Your previous document {} (round {}, {})",
+            o.rec.id, o.data.round, o.state
+        ));
+        b.line(format!("Title: {}\n\n{}", o.data.title, o.data.body));
+        b.challenges(
+            "Challenges to your previous document",
+            &approvals_for(jc, &o.rec.id),
+        );
+    }
+    let fs: Vec<&accord_board::Finding> = jc
+        .board
+        .findings()
+        .iter()
+        .filter(|f| {
+            f.data.phase == x.phase_id
+                && matches!(f.state, FindingState::Open | FindingState::Routed)
+        })
+        .collect();
+    b.findings("Open findings about this phase", &fs);
+    b.user_answers(jc, "", &jc.active_criterion_ids(), false);
+    b.finish(jc)
+}
+
+/// The checker of a custom `document` phase judges one revision.
+fn custom_check(jc: &JobContext<'_>) -> String {
+    let mut b = P::new(jc);
+    let Some(o) = &jc.output else {
+        return String::new();
+    };
+    let x = &jc.extras;
+    let kind = x.kind.as_ref().map(|k| k.name.as_str()).unwrap_or_default();
+    b.task(&format!(
+        "Judge document {} (rev {}, round {}) of phase {} (custom kind {kind}) as the kind's check instructions in \
+         your system prompt ask. Approve only if the later phases can rely on it; otherwise challenge it with \
+         concrete conditions that would make you approve. Report specific problems as findings naming the phase. \
+         Record your verdict with `{}`.",
+        o.rec.id,
+        o.rec.rev,
+        o.data.round,
+        x.phase_id,
+        tools::SUBMIT_VERDICT.name
+    ));
+    b.objective(jc);
+    b.criteria(&jc.active_criteria());
+    if let Some(bl) = &jc.baseline {
+        b.sections(
+            &format!(
+                "Approved design baseline {} (rev {})",
+                bl.rec.id, bl.rec.rev
+            ),
+            &jc.baseline_sections(bl),
+        );
+    }
+    b.section(&format!("Document under review: {}", o.data.title));
+    if !o.data.summary.trim().is_empty() {
+        b.line(format!("Summary: {}\n", o.data.summary.trim()));
+    }
+    b.line(&o.data.body);
+    if let Some(d) = &o.data.data {
+        let s = serde_json::to_string_pretty(d).unwrap_or_default();
+        b.line(format!("\nStructured data (JSON):\n```json\n{s}\n```"));
+    }
+    b.user_answers(jc, "", &jc.active_criterion_ids(), false);
     b.finish(jc)
 }
 

@@ -3,14 +3,14 @@
 
 use accord_core::ops::{
     ApprovalSubmit, BaselinePropose, CandidateRecord, EvidenceRecord, FindingOpen, JobRetry,
-    ObjectiveCreate, ObjectiveSetPlan, ObjectiveUpdate, PlanPropose, PlanSelect, QuestionAsk,
-    Reason, SectionPut, SectionRemove, TaskSubmit, VerifyComplete,
+    ObjectiveCreate, ObjectiveSetPlan, ObjectiveUpdate, OutputSubmit, PlanPropose, PlanSelect,
+    QuestionAsk, Reason, SectionPut, SectionRemove, TaskSubmit, VerifyComplete,
 };
 use accord_core::record::{
     Answer, Approval, ApprovalState, BaselineState, Brief, BriefState, Criterion, CriterionState,
     Escalation, EvidenceState, Exception, ExceptionState, FindingState, Kind, Objective,
-    ObjectiveState, Phase, PlanState, QuestionState, Readiness, Section, SectionState, TaskState,
-    Verdict,
+    ObjectiveState, OutputState, Phase, PlanState, QuestionState, Readiness, Section, SectionState,
+    TaskState, Verdict,
 };
 use accord_core::{Change, Code, Error, ObservedCommit, Op, Record, Result};
 
@@ -369,7 +369,55 @@ pub(crate) fn apply(w: &mut Wtx<'_, '_>, i: usize, ch: &Change) -> Result<()> {
                 ApprovalEffect::TaskChallenged(id, st, d) => {
                     w.update(&id, st.as_str(), &*d, &actor)?;
                 }
+                ApprovalEffect::OutputApproved(id, round) => {
+                    if let Some(o) = b.output_by_id(&id) {
+                        let mut d = o.data.clone();
+                        d.accepted_round = round;
+                        w.update(&id, OutputState::Approved.as_str(), &d, &actor)?;
+                    }
+                }
+                ApprovalEffect::OutputChallenged(id) => {
+                    w.set_state(&id, OutputState::Challenged.as_str(), &actor)?;
+                }
                 ApprovalEffect::None => {}
+            }
+            Ok(())
+        }
+        Op::OutputSubmit => {
+            require_no_id(ch)?;
+            let p: OutputSubmit = ch.decode()?;
+            let b = w.board()?;
+            let Some(job) = w.agent.as_ref().map(|a| a.job.clone()) else {
+                return Err(Error::forbidden(
+                    "output.submit is the custom phase author's terminal op",
+                ));
+            };
+            let phase_id = crate::plan::job_phase_id(job.input.as_ref()).unwrap_or_default();
+            let Some(phase) = b
+                .plan()
+                .and_then(|pl| crate::plan::job_phase(pl, job.kind, Some(phase_id)))
+                .cloned()
+            else {
+                return Err(Error::gate(format!(
+                    "the objective's plan no longer has phase {phase_id:?}"
+                )));
+            };
+            let (out, existing) = validation::output_submit(&b, &phase, &p)?;
+            match existing {
+                Some(r) => {
+                    w.update(&r.id, OutputState::Proposed.as_str(), &out, &actor)?;
+                }
+                None => {
+                    let id = w.change_id(Kind::Output, i, 0);
+                    w.create(
+                        &id,
+                        Kind::Output,
+                        &phase.id,
+                        OutputState::Proposed.as_str(),
+                        &out,
+                        &actor,
+                    )?;
+                }
             }
             Ok(())
         }
@@ -483,7 +531,11 @@ pub(crate) fn apply(w: &mut Wtx<'_, '_>, i: usize, ch: &Change) -> Result<()> {
             let p: QuestionAsk = ch.decode()?;
             let b = w.board()?;
             if let Some(a) = &w.agent
-                && crate::permission::questions_forbidden(b.plan(), a.job.kind)
+                && crate::permission::questions_forbidden(
+                    b.plan(),
+                    a.job.kind,
+                    crate::plan::job_phase_id(a.job.input.as_ref()),
+                )
             {
                 return Err(Error::forbidden(
                     "the plan forbids questions in this phase; decide yourself and state your assumptions",
@@ -641,6 +693,7 @@ fn objective_create(w: &mut Wtx<'_, '_>, i: usize, ch: &Change, actor: &str) -> 
         repo_path: top,
         base_branch: branch,
         phase: Phase::Research,
+        phase_id: String::new(),
         status_reason: String::new(),
         readiness: Readiness::NotReady,
         overrides: p.overrides.clone(),

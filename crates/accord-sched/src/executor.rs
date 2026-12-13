@@ -82,7 +82,7 @@ fn prepare_attempt(
     };
     let feedback = prior_feedback(&board, &c.job, &c.attempt);
     let config_dir = eng.plan_snapshot().ok().and_then(|s| s.config_dir);
-    let extras = match crate::planned::plan_extras(&board, c.job.kind, config_dir.as_deref()) {
+    let extras = match crate::planned::plan_extras(&board, &c.job, config_dir.as_deref()) {
         Ok(x) => x,
         Err(e) => return done(OutcomeKind::Failed, "", e),
     };
@@ -99,6 +99,7 @@ fn prepare_attempt(
         baseline: subjects.baseline,
         plan: subjects.plan,
         candidate: subjects.candidate,
+        output: subjects.output,
         feedback,
         lookup: &lookup,
         ws: Workspace::default(),

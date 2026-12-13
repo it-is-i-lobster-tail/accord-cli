@@ -521,6 +521,7 @@ async fn corrective_task_starts_from_failing_candidate() {
                                 severity: Severity::Blocking,
                                 criteria: vec![crit],
                                 task_id: String::new(),
+                                phase: String::new(),
                             };
                             changes.insert(changes.len() - 1, ch(Op::FindingOpen, &f));
                             c.report(changes).await.map_err(err)?;
@@ -1249,9 +1250,15 @@ fn tool_names_per_job_kind() {
     use accord_sched::tools::*;
     assert_eq!(terminal_names(JobKind::Research), "accord_submit_brief");
     assert_eq!(terminal_names(JobKind::Design), "accord_propose_design");
-    for k in [JobKind::Challenge, JobKind::PlanCheck, JobKind::Review] {
+    for k in [
+        JobKind::Challenge,
+        JobKind::PlanCheck,
+        JobKind::Review,
+        JobKind::CustomCheck,
+    ] {
         assert_eq!(terminal_names(k), "accord_submit_verdict");
     }
+    assert_eq!(terminal_names(JobKind::Custom), "accord_submit_output");
     assert_eq!(terminal_names(JobKind::Plan), "accord_submit_plan");
     assert_eq!(
         terminal_names(JobKind::Implement),
@@ -1274,6 +1281,8 @@ fn tool_names_per_job_kind() {
         JobKind::Implement,
         JobKind::Integrate,
         JobKind::Verify,
+        JobKind::Custom,
+        JobKind::CustomCheck,
     ] {
         assert_eq!(terminal_tools(k).len(), k.terminal_ops().len(), "{k}");
     }

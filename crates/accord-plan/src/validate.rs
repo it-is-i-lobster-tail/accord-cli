@@ -8,7 +8,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-use crate::enums::{Acceptance, PhaseKind};
+use crate::enums::{Acceptance, Handoff, PhaseKind, PhaseKindRef, Produces};
 use crate::error::Problem;
 use crate::files;
 use crate::spec::{PLAN_VERSION, PhaseSpec, PlanSpec, ProfileChoice, ProfilePick};
@@ -145,6 +145,23 @@ impl PlanSpec {
             }
         }
 
+        for (name, kind) in &self.kinds {
+            let base = format!("kinds.{name}");
+            check_name(&base, "kind name", name, &mut out);
+            if PhaseKind::STRS.contains(&name.as_str()) {
+                out.push(Problem::new(
+                    base.clone(),
+                    format!("kind name {name:?} is a built-in kind; choose another name"),
+                ));
+            }
+            if kind.instructions.trim().is_empty() {
+                out.push(Problem::new(
+                    format!("{base}.instructions"),
+                    "a custom kind needs instructions: what its author must do",
+                ));
+            }
+        }
+
         let mut ids: BTreeMap<&str, usize> = BTreeMap::new();
         let mut kinds: BTreeMap<PhaseKind, usize> = BTreeMap::new();
         let mut last: Option<PhaseKind> = None;
@@ -157,36 +174,64 @@ impl PlanSpec {
                     format!("phase id {:?} repeats phases[{first}]", phase.id),
                 ));
             }
-            if let Some(first) = kinds.insert(phase.kind, i) {
-                out.push(Problem::new(
-                    format!("{base}.kind"),
-                    format!("phase kind {} repeats phases[{first}]", phase.kind),
-                ));
-            } else if let Some(prev) = last.filter(|prev| phase.kind < *prev) {
-                out.push(Problem::new(
-                    format!("{base}.kind"),
-                    format!(
-                        "phase kind {} comes after {prev}; phases must be in the order {}",
-                        phase.kind,
-                        PhaseKind::STRS.join(", ")
-                    ),
-                ));
+            match &phase.kind {
+                PhaseKindRef::Builtin(kind) => {
+                    let kind = *kind;
+                    if let Some(first) = kinds.insert(kind, i) {
+                        out.push(Problem::new(
+                            format!("{base}.kind"),
+                            format!("phase kind {kind} repeats phases[{first}]"),
+                        ));
+                    } else if let Some(prev) = last.filter(|prev| kind < *prev) {
+                        out.push(Problem::new(
+                            format!("{base}.kind"),
+                            format!(
+                                "phase kind {kind} comes after {prev}; built-in kinds must be in the order {}",
+                                PhaseKind::STRS.join(", ")
+                            ),
+                        ));
+                    }
+                    last = Some(last.map_or(kind, |l| l.max(kind)));
+                }
+                PhaseKindRef::Custom(name) => match self.kinds.get(name) {
+                    None => out.push(Problem::new(
+                        format!("{base}.kind"),
+                        format!(
+                            "kind {name:?} is neither built in ({}) nor defined in kinds",
+                            PhaseKind::STRS.join(", ")
+                        ),
+                    )),
+                    Some(k) => {
+                        if k.produces == Produces::Changes
+                            && let Some(after) = last.filter(|l| *l >= PhaseKind::Integrate)
+                        {
+                            out.push(Problem::new(
+                                format!("{base}.kind"),
+                                format!(
+                                    "kind {name:?} produces changes, so its phase must come before {after}"
+                                ),
+                            ));
+                        }
+                    }
+                },
             }
-            last = Some(last.map_or(phase.kind, |l| l.max(phase.kind)));
-            self.check_phase(&base, phase, &mut out);
+            self.check_phase(i, &base, phase, &mut out);
         }
         out.extend(check_composition(
             self.acceptance,
-            self.phases
-                .iter()
-                .enumerate()
-                .map(|(i, p)| (format!("phases[{i}]"), p.kind)),
+            self.phases.iter().enumerate().map(|(i, p)| {
+                (
+                    format!("phases[{i}]"),
+                    p.kind.clone(),
+                    self.kind_of(p).map(|k| k.produces),
+                )
+            }),
             "phases",
         ));
         out
     }
 
-    fn check_phase(&self, base: &str, phase: &PhaseSpec, out: &mut Vec<Problem>) {
+    fn check_phase(&self, index: usize, base: &str, phase: &PhaseSpec, out: &mut Vec<Problem>) {
         if !self.agents.contains_key(&phase.agent) {
             out.push(Problem::new(
                 format!("{base}.agent"),
@@ -196,7 +241,7 @@ impl PlanSpec {
         check_tools(&format!("{base}.tools"), &phase.tools, out);
         check_tools(&format!("{base}.tools_deny"), &phase.tools_deny, out);
         if let Some(h) = &phase.handoff {
-            check_handoff(&format!("{base}.handoff"), h, out);
+            self.check_handoff(index, &format!("{base}.handoff"), h, out);
         }
         if let Some(check) = &phase.check {
             let cbase = format!("{base}.check");
@@ -221,7 +266,7 @@ impl PlanSpec {
             check_tools(&format!("{cbase}.tools"), &check.tools, out);
             check_tools(&format!("{cbase}.tools_deny"), &check.tools_deny, out);
             if let Some(h) = &check.handoff {
-                check_handoff(&format!("{cbase}.handoff"), h, out);
+                self.check_handoff(index, &format!("{cbase}.handoff"), h, out);
             }
         }
         if !phase.kind.has_correction_loop() {
@@ -254,11 +299,13 @@ impl PlanSpec {
 }
 
 /// Checks the set of phase kinds against each other and `acceptance`:
-/// there are phases; breakdown/integrate/verify need implement; evidence
-/// needs verify. `empty_path` locates the "no phases" problem.
+/// there are phases; breakdown needs implement; integrate and verify need
+/// something that produces code (implement or a custom kind that produces
+/// changes); evidence needs verify. `empty_path` locates the "no phases"
+/// problem. Each phase is `(path, kind, what its custom kind produces)`.
 pub(crate) fn check_composition(
     acceptance: Acceptance,
-    phases: impl Iterator<Item = (String, PhaseKind)>,
+    phases: impl Iterator<Item = (String, PhaseKindRef, Option<Produces>)>,
     empty_path: &str,
 ) -> Vec<Problem> {
     let phases: Vec<_> = phases.collect();
@@ -267,13 +314,24 @@ pub(crate) fn check_composition(
         out.push(Problem::new(empty_path, "a plan needs at least one phase"));
         return out;
     }
-    let has = |k: PhaseKind| phases.iter().any(|(_, pk)| *pk == k);
+    let has = |k: PhaseKind| phases.iter().any(|(_, pk, _)| *pk == k);
+    let changes = phases.iter().any(|(_, _, p)| *p == Some(Produces::Changes));
     if !has(PhaseKind::Implement) {
-        for (path, kind) in &phases {
-            if kind.requires_implement() {
+        for (path, kind, _) in &phases {
+            let Some(kind) = kind.builtin() else {
+                continue;
+            };
+            if kind == PhaseKind::Breakdown {
                 out.push(Problem::new(
                     format!("{path}.kind"),
                     format!("a {kind} phase requires an implement phase"),
+                ));
+            } else if kind.requires_implement() && !changes {
+                out.push(Problem::new(
+                    format!("{path}.kind"),
+                    format!(
+                        "a {kind} phase requires an implement phase (or a custom kind that produces changes)"
+                    ),
                 ));
             }
         }
@@ -335,14 +393,39 @@ fn check_tools(path: &str, tools: &[String], out: &mut Vec<Problem>) {
     }
 }
 
-fn check_handoff(path: &str, items: &[crate::enums::HandoffItem], out: &mut Vec<Problem>) {
-    let mut seen = BTreeSet::new();
-    for (i, h) in items.iter().enumerate() {
-        if !seen.insert(*h) {
-            out.push(Problem::new(
-                format!("{path}[{i}]"),
-                format!("handoff item {h} is listed twice"),
-            ));
+impl PlanSpec {
+    /// Handoff entries: no repeats; a phase id must name an earlier phase of
+    /// a custom `document` kind.
+    fn check_handoff(&self, index: usize, path: &str, items: &[Handoff], out: &mut Vec<Problem>) {
+        let mut seen = BTreeSet::new();
+        for (i, h) in items.iter().enumerate() {
+            if !seen.insert(h) {
+                out.push(Problem::new(
+                    format!("{path}[{i}]"),
+                    format!("handoff item {h} is listed twice"),
+                ));
+                continue;
+            }
+            let Some(id) = h.phase() else {
+                continue;
+            };
+            let earlier = self.phases.iter().take(index).find(|p| p.id == id);
+            let ok = earlier
+                .and_then(|p| self.kind_of(p))
+                .is_some_and(|k| k.produces == Produces::Document);
+            if !ok {
+                let why = match earlier {
+                    Some(_) => format!("phase {id:?} does not produce a document"),
+                    None if self.phase_by_id(id).is_some() => {
+                        format!("phase {id:?} comes later; only earlier phases can be handed off")
+                    }
+                    None => format!(
+                        "unknown handoff item {id:?}: not a built-in item ({}) nor an earlier phase of a document kind",
+                        crate::enums::HandoffItem::STRS.join(", ")
+                    ),
+                };
+                out.push(Problem::new(format!("{path}[{i}]"), why));
+            }
         }
     }
 }
@@ -586,6 +669,222 @@ phases:
             .replace("max_rounds: 2", "max_rounds: 0")
             .replace("agent: a}", "agent: zz}");
         assert!(problems(&y).len() >= 3);
+    }
+
+    const CUSTOM: &str = "\
+version: 1
+name: t
+acceptance: evidence
+kinds:
+  threat-model:
+    description: Threats.
+    produces: document
+    instructions: List threats.
+    check_instructions: Reject gaps.
+  docs:
+    produces: changes
+    instructions: Update docs.
+agents:
+  a: {profile: claude}
+  b: {profile: [codex, claude]}
+phases:
+  - {id: design, kind: design, agent: a}
+  - {id: threats, kind: threat-model, agent: a, check: {agent: b, max_rounds: 2}, human: {approve: true}}
+  - {id: implement, kind: implement, agent: a, handoff: [task, threats]}
+  - {id: docs, kind: docs, agent: a, check: {agent: b}}
+  - {id: verify, kind: verify, agent: b}
+";
+
+    #[test]
+    fn custom_kinds_are_valid() {
+        assert_eq!(problems(CUSTOM), vec![]);
+    }
+
+    #[test]
+    fn custom_kind_names() {
+        let y = CUSTOM
+            .replace("  docs:\n", "  Docs:\n")
+            .replace("kind: docs", "kind: Docs");
+        assert!(
+            has(&problems(&y), "kinds.Docs", "must match"),
+            "{:?}",
+            problems(&y)
+        );
+        let y = CUSTOM
+            .replace("  docs:\n", "  design:\n")
+            .replace("kind: docs", "kind: design");
+        let ps = problems(&y);
+        assert!(has(&ps, "kinds.design", "is a built-in kind"), "{ps:?}");
+    }
+
+    #[test]
+    fn custom_kind_needs_instructions() {
+        let y = CUSTOM.replace("    instructions: Update docs.\n", "");
+        let ps = problems(&y);
+        assert!(
+            has(&ps, "kinds.docs.instructions", "needs instructions"),
+            "{ps:?}"
+        );
+    }
+
+    #[test]
+    fn undefined_kind() {
+        let y = CUSTOM.replace("kind: threat-model", "kind: threat-modle");
+        let ps = problems(&y);
+        assert!(
+            has(
+                &ps,
+                "phases[1].kind",
+                "\"threat-modle\" is neither built in"
+            ),
+            "{ps:?}"
+        );
+    }
+
+    #[test]
+    fn unused_kind_is_allowed() {
+        let y = CUSTOM.replace(
+            "  docs:\n",
+            "  spare:\n    produces: document\n    instructions: x\n  docs:\n",
+        );
+        assert_eq!(problems(&y), vec![]);
+    }
+
+    #[test]
+    fn custom_phases_go_anywhere_but_builtins_keep_order() {
+        // A document phase first and last is fine.
+        let y = CUSTOM.replace(
+            "  - {id: design, kind: design, agent: a}\n",
+            "  - {id: pre, kind: threat-model, agent: a}\n  - {id: design, kind: design, agent: a}\n",
+        ) + "  - {id: notes, kind: threat-model, agent: a}\n";
+        assert_eq!(problems(&y), vec![]);
+        // Built-ins still keep their relative order around custom phases.
+        let y = CUSTOM.replace("  - {id: design, kind: design, agent: a}\n", "")
+            + "  - {id: design, kind: design, agent: a}\n";
+        let ps = problems(&y);
+        assert!(has(&ps, "phases[4].kind", "comes after verify"), "{ps:?}");
+        // ... and at most once each.
+        let y = CUSTOM.replace(
+            "  - {id: docs, kind: docs",
+            "  - {id: implement2, kind: implement, agent: a}\n  - {id: docs, kind: docs",
+        );
+        let ps = problems(&y);
+        assert!(has(&ps, "phases[3].kind", "repeats phases[2]"), "{ps:?}");
+    }
+
+    #[test]
+    fn changes_kind_must_precede_integrate_and_verify() {
+        let y = CUSTOM.replace(
+            "  - {id: docs, kind: docs, agent: a, check: {agent: b}}\n",
+            "",
+        ) + "  - {id: docs, kind: docs, agent: a}\n";
+        let ps = problems(&y);
+        assert!(
+            has(&ps, "phases[4].kind", "must come before verify"),
+            "{ps:?}"
+        );
+    }
+
+    #[test]
+    fn changes_kind_stands_in_for_implement() {
+        let y = "version: 1\nname: t\nacceptance: evidence\nkinds:\n  docs: {produces: changes, instructions: x}\n  note: {produces: document, instructions: y}\nagents: {a: {profile: claude}}\nphases:\n  - {id: docs, kind: docs, agent: a}\n  - {id: integrate, kind: integrate, agent: a}\n  - {id: verify, kind: verify, agent: a}\n";
+        assert_eq!(problems(y), vec![]);
+        // A document kind does not produce code.
+        let y = y.replace("kind: docs", "kind: note");
+        let ps = problems(&y);
+        assert!(
+            has(&ps, "phases[1].kind", "integrate phase requires"),
+            "{ps:?}"
+        );
+        assert!(
+            has(&ps, "phases[2].kind", "verify phase requires"),
+            "{ps:?}"
+        );
+        // Breakdown still needs implement.
+        let y = "version: 1\nname: t\nacceptance: none\nkinds:\n  docs: {produces: changes, instructions: x}\nagents: {a: {profile: claude}}\nphases:\n  - {id: b, kind: breakdown, agent: a}\n  - {id: docs, kind: docs, agent: a}\n";
+        assert!(has(
+            &problems(y),
+            "phases[0].kind",
+            "breakdown phase requires"
+        ));
+    }
+
+    #[test]
+    fn only_custom_phases() {
+        let y = "version: 1\nname: t\nacceptance: user\nkinds:\n  note: {produces: document, instructions: y}\nagents: {a: {profile: claude}}\nphases:\n  - {id: one, kind: note, agent: a}\n  - {id: two, kind: note, agent: a, handoff: [objective, one]}\n";
+        assert_eq!(problems(y), vec![]);
+        assert_eq!(
+            problems(&y.replace("acceptance: user", "acceptance: none")),
+            vec![]
+        );
+        let ps = problems(&y.replace("acceptance: user", "acceptance: evidence"));
+        assert!(has(&ps, "acceptance", "requires a verify phase"), "{ps:?}");
+    }
+
+    #[test]
+    fn checks_on_custom_kinds_and_misplaced_fields() {
+        let y = CUSTOM.replace(
+            "  - {id: docs, kind: docs, agent: a, check: {agent: b}}",
+            "  - {id: docs, kind: docs, agent: a, check: {agent: b, max_rounds: 0}, max_correction_rounds: 2}",
+        );
+        let ps = problems(&y);
+        assert!(!ps.iter().any(|p| p.path == "phases[3].check"), "{ps:?}");
+        assert!(
+            has(&ps, "phases[3].check.max_rounds", "at least 1"),
+            "{ps:?}"
+        );
+        assert!(
+            has(&ps, "phases[3].max_correction_rounds", "only a verify"),
+            "{ps:?}"
+        );
+    }
+
+    #[test]
+    fn handoff_of_custom_documents() {
+        // A later phase cannot be handed off.
+        let y = CUSTOM.replace(
+            "  - {id: design, kind: design, agent: a}",
+            "  - {id: design, kind: design, agent: a, handoff: [threats]}",
+        );
+        let ps = problems(&y);
+        assert!(has(&ps, "phases[0].handoff[0]", "comes later"), "{ps:?}");
+        // A changes phase has no document.
+        let y = CUSTOM.replace(
+            "  - {id: verify, kind: verify, agent: b}",
+            "  - {id: verify, kind: verify, agent: b, handoff: [docs]}",
+        );
+        let ps = problems(&y);
+        assert!(
+            has(&ps, "phases[4].handoff[0]", "does not produce a document"),
+            "{ps:?}"
+        );
+        // Unknown names are reported with the built-in list.
+        let y = CUSTOM.replace(
+            "handoff: [task, threats]",
+            "handoff: [task, nope, threats, threats]",
+        );
+        let ps = problems(&y);
+        assert!(
+            has(&ps, "phases[2].handoff[1]", "unknown handoff item"),
+            "{ps:?}"
+        );
+        assert!(has(&ps, "phases[2].handoff[3]", "twice"), "{ps:?}");
+        // Check handoff too.
+        let y = CUSTOM.replace(
+            "check: {agent: b}}",
+            "check: {agent: b, handoff: [threats, diff]}}",
+        );
+        assert_eq!(problems(&y), vec![]);
+    }
+
+    #[test]
+    fn content_hash_follows_kind_definitions() {
+        let a = PlanSpec::from_yaml(CUSTOM).unwrap();
+        let b = PlanSpec::from_yaml(&CUSTOM.replace("List threats.", "List all threats.")).unwrap();
+        assert_ne!(a.content_hash(), b.content_hash());
+        // Plans without kinds hash as before (no `kinds` key).
+        let base = PlanSpec::from_yaml(BASE).unwrap();
+        assert!(!base.canonical_json().contains("kinds"));
     }
 
     #[test]

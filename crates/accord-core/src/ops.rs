@@ -81,6 +81,9 @@ string_enum! {
         PlanSelect = "plan.select",
         /// User: re-plan an objective that is not completed.
         ObjectiveSetPlan = "objective.set_plan",
+        /// [`OutputSubmit`]: the author of a custom `document` phase submits
+        /// its document (terminal for `custom`).
+        OutputSubmit = "output.submit",
     }
 }
 
@@ -97,6 +100,8 @@ const ALL_AGENTS_AND_USER: &[Persona] = &[
     P::Reviewer,
     P::Integrator,
     P::Tester,
+    P::Author,
+    P::Checker,
 ];
 const ALL_AGENTS: &[Persona] = &[
     P::Researcher,
@@ -107,6 +112,8 @@ const ALL_AGENTS: &[Persona] = &[
     P::Reviewer,
     P::Integrator,
     P::Tester,
+    P::Author,
+    P::Checker,
 ];
 
 /// The persona permission matrix (Go `api.Permitted`, plus
@@ -116,7 +123,8 @@ const ALL_AGENTS: &[Persona] = &[
 /// Agents can never add, update or remove criteria, dismiss findings, accept
 /// exceptions or answer questions. `approval.submit` is further restricted
 /// by target kind (baseline → challenger, user; plan → architect, user;
-/// task → the task's reviewer assignment, user; candidate → user), and
+/// task → the task's reviewer assignment, user; output → its phase's
+/// checker assignment, user; candidate → user), and
 /// `task.submit` / `task.block` to the task's implementer assignment.
 pub const fn permitted(op: Op) -> &'static [Persona] {
     match op {
@@ -133,7 +141,14 @@ pub const fn permitted(op: Op) -> &'static [Persona] {
         Op::BriefPut => &[P::Researcher],
         Op::SectionPut | Op::SectionRemove | Op::BaselinePropose => &[P::Architect],
         Op::PlanPropose => &[P::Planner],
-        Op::ApprovalSubmit => &[P::Challenger, P::Architect, P::Reviewer, P::User],
+        Op::ApprovalSubmit => &[
+            P::Challenger,
+            P::Architect,
+            P::Reviewer,
+            P::Checker,
+            P::User,
+        ],
+        Op::OutputSubmit => &[P::Author],
         Op::TaskSubmit | Op::TaskBlock => &[P::Implementer],
         Op::CandidateRecord => &[P::Integrator],
         Op::EvidenceRecord | Op::VerifyComplete => &[P::Tester],
@@ -164,6 +179,8 @@ pub const fn terminal_ops(kind: JobKind) -> &'static [Op] {
         JobKind::Integrate => &[Op::CandidateRecord],
         JobKind::Verify => &[Op::VerifyComplete],
         JobKind::Select => &[Op::PlanSelect],
+        JobKind::Custom => &[Op::OutputSubmit],
+        JobKind::CustomCheck => &[Op::ApprovalSubmit],
     }
 }
 
@@ -292,6 +309,7 @@ impl Change {
             Op::VerifyComplete => D::VerifyComplete(self.decode()?),
             Op::PlanSelect => D::PlanSelect(self.decode()?),
             Op::ObjectiveSetPlan => D::ObjectiveSetPlan(self.decode()?),
+            Op::OutputSubmit => D::OutputSubmit(self.decode()?),
         })
     }
 }
@@ -329,6 +347,7 @@ pub enum ChangeData {
     VerifyComplete(VerifyComplete),
     PlanSelect(PlanSelect),
     ObjectiveSetPlan(ObjectiveSetPlan),
+    OutputSubmit(OutputSubmit),
 }
 
 impl ChangeData {
@@ -365,6 +384,7 @@ impl ChangeData {
             D::VerifyComplete(_) => Op::VerifyComplete,
             D::PlanSelect(_) => Op::PlanSelect,
             D::ObjectiveSetPlan(_) => Op::ObjectiveSetPlan,
+            D::OutputSubmit(_) => Op::OutputSubmit,
         }
     }
 
@@ -405,6 +425,7 @@ impl ChangeData {
             D::VerifyComplete(p) => enc(p),
             D::PlanSelect(p) => enc(p),
             D::ObjectiveSetPlan(p) => enc(p),
+            D::OutputSubmit(p) => enc(p),
         }
     }
 }
@@ -690,6 +711,32 @@ pub struct FindingOpen {
     /// Affected task.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub task_id: String,
+    /// The custom phase the finding is about (a phase id of the
+    /// objective's plan); a blocking finding then reopens that phase.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub phase: String,
+}
+
+/// `output.submit`: the document of a custom `document` phase. The phase is
+/// the submitting job's; `phase`, if given, must name it.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct OutputSubmit {
+    /// The phase id (optional; defaults to the job's phase).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub phase: String,
+    /// Title.
+    #[serde(default)]
+    pub title: String,
+    /// One-paragraph summary.
+    #[serde(default)]
+    pub summary: String,
+    /// The document, in Markdown.
+    #[serde(default)]
+    pub body: String,
+    /// Optional structured data (a JSON object), stored with the document
+    /// and passed to later phases as JSON.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data: Option<Value>,
 }
 
 /// `question.ask`.

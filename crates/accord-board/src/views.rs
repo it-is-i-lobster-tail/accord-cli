@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, HashMap};
 
 use accord_core::record::{
     Answer, ApprovalState, ArtifactRef, BaselineState, BriefState, CandidateState, CheckResult,
-    Escalation, ExceptionState, FindingState, Kind, ObjectiveState, Phase, PlanState,
+    Escalation, ExceptionState, FindingState, Kind, ObjectiveState, OutputState, Phase, PlanState,
     QuestionOption, QuestionState, Readiness, Record, Ref, Route, SectionState, Severity, Source,
     TaskCommit, TaskState, Verdict,
 };
@@ -398,6 +398,20 @@ pub struct OverviewView {
     pub cursor: i64,
 }
 
+/// A custom phase in the plan summary.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CustomPhaseSummary {
+    /// Phase ID.
+    pub id: String,
+    /// Custom kind name.
+    pub kind: String,
+    /// `document` or `changes`.
+    pub produces: String,
+    /// The kind's description.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub description: String,
+}
+
 /// The objective's resolved plan, as the overview shows it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct PlanSummary {
@@ -416,6 +430,10 @@ pub struct PlanSummary {
     pub acceptance: String,
     /// Phase ids that run, in order.
     pub phases: Vec<String>,
+    /// Custom phases: phase ID to the custom kind it uses and what that
+    /// kind produces.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub custom_phases: Vec<CustomPhaseSummary>,
     /// Phase ids skipped.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub skipped: Vec<String>,
@@ -517,6 +535,17 @@ impl Board {
             project: p.project.clone().unwrap_or_default(),
             acceptance: p.acceptance.as_str().to_owned(),
             phases: p.phases.iter().map(|x| x.id.clone()).collect(),
+            custom_phases: p
+                .custom_phases()
+                .filter_map(|x| {
+                    x.custom.as_ref().map(|k| CustomPhaseSummary {
+                        id: x.id.clone(),
+                        kind: k.name.clone(),
+                        produces: k.produces.as_str().to_owned(),
+                        description: k.description.clone(),
+                    })
+                })
+                .collect(),
             skipped: p.skipped.clone(),
             config_commit: self
                 .obj
@@ -680,6 +709,7 @@ impl Board {
                     "Verification is in progress.".to_owned()
                 }
             }
+            Phase::Custom => self.custom_next(),
             Phase::Done => {
                 if ready == Readiness::ReadyWithExceptions {
                     "Ready with accepted exceptions; the coordinator will mark the objective complete."
@@ -688,6 +718,47 @@ impl Board {
                     "Ready; the coordinator will mark the objective complete.".to_owned()
                 }
             }
+        }
+    }
+}
+
+impl Board {
+    /// What happens next in the open custom phase.
+    fn custom_next(&self) -> String {
+        let Some(p) = self.open_phase().filter(|p| p.kind.is_custom()) else {
+            return "A custom phase is in progress.".to_owned();
+        };
+        let limit = self.phase_round_limit(p);
+        if p.is_changes() {
+            let tasks = self.phase_tasks(&p.id);
+            return match tasks.first() {
+                None => format!("Phase {}: the service is opening its task.", p.id),
+                Some(t) if t.state == TaskState::InReview => format!(
+                    "Phase {}: the checker is reviewing task {} (cycle {}/{limit}).",
+                    p.id, t.rec.id, t.data.review_cycles
+                ),
+                Some(t) => format!(
+                    "Phase {}: the author is working on task {} ({}).",
+                    p.id, t.rec.id, t.state
+                ),
+            };
+        }
+        match self.output_for_phase(&p.id) {
+            None => format!(
+                "Phase {}: the author is writing its document (round 1/{limit}).",
+                p.id
+            ),
+            Some(o) if o.state == OutputState::Proposed => format!(
+                "Phase {}: the checker is reviewing output {} rev {} (round {}/{limit}).",
+                p.id, o.rec.id, o.rec.rev, o.data.round
+            ),
+            Some(o) => format!(
+                "Phase {}: the author is revising output {} after it was {} (next round {}/{limit}).",
+                p.id,
+                o.rec.id,
+                o.state,
+                o.data.round + 1
+            ),
         }
     }
 }
@@ -783,8 +854,42 @@ pub struct BaselineItem {
     pub verdicts: Vec<VerdictItem>,
 }
 
+/// A custom phase's document as shown in the design or work view.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct OutputItem {
+    /// Output ID.
+    pub id: String,
+    /// The custom phase's ID.
+    pub phase: String,
+    /// The phase's custom kind.
+    pub kind: String,
+    /// Rev.
+    pub rev: i64,
+    /// `"n/max"`.
+    pub round: String,
+    /// State.
+    pub state: OutputState,
+    /// Approved at its current revision by a current verdict.
+    pub approved: bool,
+    /// Title.
+    pub title: String,
+    /// Summary.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub summary: String,
+    /// Body.
+    pub body: String,
+    /// Structured data, when the author gave some.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub data: Option<serde_json::Value>,
+    /// The author.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub author: Option<WorkerItem>,
+    /// Approvals and challenges.
+    pub verdicts: Vec<VerdictItem>,
+}
+
 /// The `design` view.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct DesignView {
     /// `"design"`.
     pub view: ViewName,
@@ -805,6 +910,10 @@ pub struct DesignView {
     /// Whether there is an approved current design.
     #[serde(rename = "has_approved_current_design")]
     pub has_approved_design: bool,
+    /// Documents of custom phases that come before the first phase that
+    /// changes code (or every document when no phase changes code).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub outputs: Vec<OutputItem>,
     /// Snapshot cursor.
     pub cursor: i64,
 }
@@ -825,6 +934,47 @@ impl Board {
                 state: a.state,
             })
             .collect()
+    }
+
+    /// Documents of custom phases, in plan order: those before the first
+    /// phase that changes code (`early`) or those after it.
+    fn output_items(&self, early: bool) -> Vec<OutputItem> {
+        let Some(plan) = self.plan() else {
+            return Vec::new();
+        };
+        let first_code = plan.phases.iter().position(|p| p.produces_code());
+        let mut out = Vec::new();
+        for (i, p) in plan.phases.iter().enumerate() {
+            if !p.is_document() {
+                continue;
+            }
+            let before = first_code.is_none_or(|fc| i < fc);
+            if before != early {
+                continue;
+            }
+            let Some(o) = self.output_for_phase(&p.id) else {
+                continue;
+            };
+            out.push(OutputItem {
+                id: o.rec.id.clone(),
+                phase: p.id.clone(),
+                kind: p.kind.to_string(),
+                rev: o.rec.rev,
+                round: format!("{}/{}", o.data.round, self.phase_round_limit(p)),
+                state: o.state,
+                approved: self.output_approved(o),
+                title: o.data.title.clone(),
+                summary: o.data.summary.clone(),
+                body: o.data.body.clone(),
+                data: o.data.data.clone(),
+                author: self.worker_for_subject(
+                    Persona::Author,
+                    &format!("{}:{}", self.objective.id, p.id),
+                ),
+                verdicts: self.verdicts(&o.rec.id),
+            });
+        }
+        out
     }
 
     /// Renders the `design` view.
@@ -890,6 +1040,7 @@ impl Board {
             baselines,
             approved_baseline_id: ab.map(|b| b.rec.id.clone()).unwrap_or_default(),
             has_approved_design: ab.is_some(),
+            outputs: self.output_items(true),
             cursor: self.cursor,
         }
     }
@@ -1115,6 +1266,9 @@ pub struct TaskItem {
     /// Key.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub key: String,
+    /// The custom phase whose task this is (empty for work tasks).
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub phase: String,
     /// Rev.
     pub rev: i64,
     /// Title.
@@ -1203,6 +1357,9 @@ pub struct WorkView {
     /// The current candidate.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub current_candidate_id: String,
+    /// Documents of custom phases after the first phase that changes code.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub outputs: Vec<OutputItem>,
     /// Jobs whose subject is not a task.
     pub other_jobs: Vec<TaskJobItem>,
     /// Snapshot cursor.
@@ -1211,9 +1368,13 @@ pub struct WorkView {
 
 impl Board {
     fn worker(&self, p: Persona, task_id: &str) -> Option<WorkerItem> {
+        self.worker_for_subject(p, task_id)
+    }
+
+    fn worker_for_subject(&self, p: Persona, subject: &str) -> Option<WorkerItem> {
         let mut best: Option<&Assignment> = None;
         for a in &self.assignments {
-            if a.persona != p || a.subject_id != task_id {
+            if a.persona != p || a.subject_id != subject {
                 continue;
             }
             let better = match best {
@@ -1309,6 +1470,7 @@ impl Board {
                 TaskItem {
                     id: t.rec.id.clone(),
                     key: t.rec.key.clone(),
+                    phase: t.data.phase.clone(),
                     rev: t.rec.rev,
                     title: t.data.title.clone(),
                     state: t.state,
@@ -1317,11 +1479,7 @@ impl Board {
                     criteria: t.data.criteria.clone(),
                     branch: t.data.branch.clone(),
                     candidate_commit: t.data.candidate_commit.clone(),
-                    review_cycles: format!(
-                        "{}/{}",
-                        t.data.review_cycles,
-                        self.round_limit(accord_plan::PhaseKind::Implement)
-                    ),
+                    review_cycles: format!("{}/{}", t.data.review_cycles, self.task_round_limit(t)),
                     corrects_finding: t.data.corrects_finding.clone(),
                     summary: truncate(&t.data.summary, 240),
                     implementer: self.worker(Persona::Implementer, &t.rec.id),
@@ -1384,6 +1542,7 @@ impl Board {
             tasks,
             candidates,
             current_candidate_id: cc.map(|c| c.rec.id.clone()).unwrap_or_default(),
+            outputs: self.output_items(false),
             other_jobs,
             cursor: self.cursor,
         }

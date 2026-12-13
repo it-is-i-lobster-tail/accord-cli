@@ -61,6 +61,10 @@ async function newPage(browser, scheme, problems, width = 1440, height = 900) {
   return page;
 }
 
+async function noToastDev(page) {
+  await page.waitForFunction(() => !document.querySelector('.toast.show'), null, { timeout: 10000 }).catch(() => {});
+}
+
 async function shot(page, name) {
   await page.waitForTimeout(250);
   await page.screenshot({ path: path.join(shots, `${name}.png`) });
@@ -213,6 +217,113 @@ async function shot(page, name) {
     await page.goto(`${base}#/selector`);
     await page.locator('table.rules').waitFor();
     await shot(page, 'selector-light');
+
+    console.log('custom kinds');
+    await page.goto(`${base}#/plans/docs`);
+    await yaml.waitFor();
+    await page.waitForFunction(() => document.querySelector('.code-text')?.value.includes('name: docs'));
+    const seeded = page.locator('.kind-card', { hasText: 'release-notes' });
+    check(await seeded.isVisible(), 'the seeded docs plan shows its custom kind');
+    check((await seeded.locator('.agent-used').textContent()) === 'notes', 'the kind card names the phase using it');
+    check(await page.locator('.phase-card', { hasText: 'notes' }).locator('.kind-chip-custom').isVisible(), 'a custom phase has a custom kind chip');
+
+    await page.goto(`${base}#/plans/new`);
+    await yaml.waitFor();
+    await page.waitForFunction(() => document.querySelector('.code-text')?.value.includes('name: new-plan'));
+    const planName = page.locator('.form-section').first().getByLabel('Name', { exact: true });
+    await planName.fill('secure');
+    const kindsSection = page.locator('.form-section', { has: page.getByRole('heading', { name: 'Kinds', exact: true }) });
+    check(await kindsSection.getByText('No custom kinds.').isVisible(), 'kinds section starts empty');
+    await page.getByRole('button', { name: 'Add kind' }).click();
+    await page.waitForFunction(() => /\nkinds:\n  kind-1:\n    produces: document\n/.test(document.querySelector('.code-text').value));
+    check(true, 'adding a kind writes `kinds:` to the YAML');
+    let card = page.locator('.kind-card').first();
+    const kindName = card.getByLabel('Name', { exact: true });
+    await kindName.fill('threat-model');
+    await kindName.press('Tab');
+    await page.waitForFunction(() => document.querySelector('.code-text').value.includes('  threat-model:'));
+    check(!(await yaml.inputValue()).includes('kind-1'), 'renaming the kind renames it in the YAML');
+    card = page.locator('.kind-card', { hasText: 'threat-model' });
+    await card.getByLabel('Instructions', { exact: true }).waitFor();
+    const instrError = page.locator('[data-path="kinds.threat-model.instructions"] .field-error');
+    await instrError.waitFor();
+    check((await instrError.textContent()).includes('instructions'), 'a kind without instructions shows the problem at its field');
+    check(await page.getByRole('button', { name: 'Save', exact: true }).isDisabled(), 'save disabled while the kind is incomplete');
+    await card.getByLabel('Description', { exact: true }).fill('Threat model for the change.');
+    await card.getByLabel('Instructions', { exact: true }).fill('List assets, entry points and trust boundaries.');
+    await card.getByLabel('Check instructions', { exact: true }).fill('Reject if a trust boundary has no threat.');
+    await card.getByText('A commit', { exact: true }).click();
+    await page.waitForFunction(() => document.querySelector('.code-text').value.includes('produces: changes'));
+    await card.getByText('A document', { exact: true }).click();
+    await page.waitForFunction(() => document.querySelector('.code-text').value.includes('produces: document'));
+    check(true, 'the produces control switches between a document and a commit');
+    await card.getByText('Network access').click();
+    await page.waitForFunction(() => {
+      const v = document.querySelector('.code-text').value;
+      return v.includes('    description: Threat model for the change.\n    produces: document\n    instructions: List assets')
+        && v.includes('    check_instructions: Reject if a trust boundary has no threat.\n    network: true');
+    });
+    check(true, 'the kind fields are written in order');
+    await page.waitForFunction(() => document.querySelector('.problems-ok')?.textContent.includes('Valid'));
+
+    const kindMenu = page.getByLabel('Kind of the new phase');
+    const groups = await kindMenu.locator('optgroup').evaluateAll((gs) => gs.map((g) => g.label));
+    check(groups.join(',') === 'Built-in,Custom', 'the kind menu lists built-in kinds, then custom ones');
+    await kindMenu.selectOption('threat-model');
+    await page.getByRole('button', { name: 'Add phase' }).click();
+    // Appended after implement (a document may go anywhere).
+    const custom = page.locator('[data-path="phases[1]"]');
+    await custom.locator('.phase-id', { hasText: 'threat-model' }).waitFor();
+    check(await custom.getByText('A document. Threat model for the change.').isVisible(), 'a custom phase says what it produces');
+    await custom.getByRole('button', { name: 'Move threat-model up' }).click();
+    await page.waitForFunction(() => /phases:\n  - id: threat-model\n    kind: threat-model\n/.test(document.querySelector('.code-text').value));
+    check(true, 'the custom phase moved before implement');
+    const impl = page.locator('[data-path="phases[1]"]');
+    const chip = impl.getByRole('button', { name: 'threat-model', exact: true });
+    check(await chip.isVisible(), 'later phases offer the earlier document as a handoff chip');
+    check((await page.locator('[data-path="phases[0]"]').getByRole('button', { name: 'threat-model', exact: true }).count()) === 0, 'a phase does not offer its own document');
+    await chip.click();
+    await page.waitForFunction(() => document.querySelector('.code-text').value.includes('handoff: [threat-model]'));
+    check(true, 'the handoff chip writes the phase id');
+    await page.waitForFunction(() => !document.querySelector('.page-actions .btn-primary').disabled);
+    await shot(page, 'plan-custom-phases-light');
+    await kindsSection.scrollIntoViewIfNeeded();
+    await page.waitForTimeout(200);
+    await kindsSection.screenshot({ path: path.join(shots, 'kinds-section-light.png') });
+
+    await page.getByRole('tab', { name: 'Preview' }).click();
+    await page.locator('.pv-table').waitFor();
+    const pvText = await page.locator('.pv-table tbody').textContent();
+    check(pvText.includes('threat-model') && pvText.includes('produces a document'), 'the preview shows the custom phase');
+    await shot(page, 'plan-custom-preview-light');
+    await page.getByRole('tab', { name: 'YAML' }).click();
+
+    await page.getByRole('button', { name: 'Save', exact: true }).click();
+    await page.getByLabel('Message (optional)').fill('Secure plan with a threat model');
+    await page.locator('dialog').getByRole('button', { name: 'Save' }).click();
+    await page.waitForFunction(() => location.hash === '#/plans/secure');
+    await page.waitForFunction(() => document.querySelector('.code-text')?.value.includes('kinds:'));
+    check((await yaml.inputValue()).includes('  threat-model:'), 'the saved plan keeps its kinds');
+    await noToastDev(page);
+    await page.getByRole('link', { name: 'History' }).click();
+    await page.locator('.commit').first().waitFor();
+    check((await page.locator('.commit .commit-msg').first().textContent()) === 'Secure plan with a threat model', 'the save is first in history');
+    await page.locator('.diff-lines').first().waitFor();
+    check(await page.locator('.dl-add', { hasText: 'produces: document' }).isVisible(), 'the diff shows the kind');
+
+    const dk = await newPage(browser, 'dark', problems);
+    await dk.goto(`${base}#token=${token}`);
+    await dk.locator('.plan-card').first().waitFor();
+    await dk.goto(`${base}#/plans/secure`);
+    await dk.locator('.kind-card').first().waitFor();
+    await dk.locator('.kind-card summary').first().click();
+    await dk.waitForTimeout(300);
+    await shot(dk, 'plan-custom-phases-dark');
+    const dkKinds = dk.locator('.form-section', { has: dk.getByRole('heading', { name: 'Kinds', exact: true }) });
+    await dkKinds.scrollIntoViewIfNeeded();
+    await dk.waitForTimeout(200);
+    await dkKinds.screenshot({ path: path.join(shots, 'kinds-section-dark.png') });
+    await dk.close();
 
     check((await cspViolations(page)).length === 0, 'no CSP violations (light)');
 

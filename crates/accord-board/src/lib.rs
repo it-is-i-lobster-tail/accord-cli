@@ -37,13 +37,15 @@ pub use acceptance::{CriterionAcceptance, CriterionStatus, Gap, GapKind};
 pub use accord_core::service::ViewName;
 pub use board::{
     Approval, Baseline, Board, Brief, Candidate, Criterion, Decision, Evidence, Exception, Finding,
-    Plan, Question, Section, State, Task,
+    Output, Plan, Question, Section, State, Task,
 };
-pub use plan::{OPT_ACCEPT, OPT_APPROVE, OPT_REJECT, builtin_default_plan, phase_of};
+pub use plan::{
+    OPT_ACCEPT, OPT_APPROVE, OPT_REJECT, builtin_default_plan, phase_of, phase_of_phase,
+};
 pub use views::{
     AcceptanceItem, AcceptanceView, AttemptItem, BaselineItem, BriefItem, Budget, CandidateItem,
-    DecisionItem, DecisionsView, DesignView, EvidenceItem, ExceptionItem, FindingGroup,
-    FindingItem, FindingsView, JobItem, OverviewView, PlanDecisionItem, PlanItem, PlanSummary,
-    QuestionItem, RecordRef, SectionItem, TaskItem, TaskJobItem, VerdictItem, View, WorkView,
-    WorkerItem,
+    CustomPhaseSummary, DecisionItem, DecisionsView, DesignView, EvidenceItem, ExceptionItem,
+    FindingGroup, FindingItem, FindingsView, JobItem, OutputItem, OverviewView, PlanDecisionItem,
+    PlanItem, PlanSummary, QuestionItem, RecordRef, SectionItem, TaskItem, TaskJobItem,
+    VerdictItem, View, WorkView, WorkerItem,
 };

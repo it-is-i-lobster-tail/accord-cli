@@ -8,12 +8,13 @@
 const DIFFS = ['default', 'trivial', 'small', 'medium', 'large'];
 
 const ORDERS = {
-  plan: ['version', 'name', 'description', 'use_when', 'acceptance', 'defaults', 'agents', 'phases'],
+  plan: ['version', 'name', 'description', 'use_when', 'acceptance', 'defaults', 'kinds', 'agents', 'phases'],
+  kind: ['description', 'produces', 'instructions', 'check_instructions', 'network'],
   defaults: ['questions', 'on_attempts_exhausted'],
   agent: ['description', 'instructions', 'profile', 'tools', 'tools_deny', 'skills', 'network'],
   profile: DIFFS,
   phase: ['id', 'kind', 'agent', 'optional', 'handoff', 'tools', 'tools_deny', 'skills', 'check', 'human', 'max_correction_rounds', 'on_no_accord'],
-  check: ['agent', 'independent_provider', 'max_rounds', 'on_no_accord', 'tools'],
+  check: ['agent', 'independent_provider', 'max_rounds', 'on_no_accord', 'tools', 'tools_deny', 'handoff'],
   human: ['approve'],
   selector: ['version', 'mode', 'default_plan', 'default_difficulty', 'agent', 'confirm', 'agent_levels', 'may_skip_optional', 'rules'],
   selectorAgent: ['profile', 'instructions'],
@@ -28,7 +29,9 @@ function shapeOf(doc, path) {
   const p = path.map((s) => (typeof s === 'number' ? '#' : s));
   const at = (...xs) => p.length === xs.length && xs.every((x, i) => x === '*' || x === p[i]);
   if (doc === 'plan') {
-    if (p.length === 0) return { order: ORDERS.plan, blankBefore: ['acceptance', 'defaults', 'agents', 'phases'] };
+    if (p.length === 0) return { order: ORDERS.plan, blankBefore: ['acceptance', 'defaults', 'kinds', 'agents', 'phases'] };
+    if (at('kinds', '*')) return { order: ORDERS.kind };
+    if (at('kinds')) return { blankBetween: true };
     if (at('defaults')) return { order: ORDERS.defaults };
     if (at('agents', '*')) return { order: ORDERS.agent };
     if (at('agents', '*', 'profile')) return { order: ORDERS.profile };

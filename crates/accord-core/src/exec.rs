@@ -40,8 +40,18 @@ string_enum! {
         /// Judges an objective's difficulty so the selector can choose its
         /// plan (`select` jobs).
         Selector = "selector",
+        /// Writes the document of a phase of a custom `document` kind
+        /// (`custom` jobs).
+        Author = "author",
+        /// Judges the document of a phase of a custom `document` kind
+        /// (`custom_check` jobs).
+        Checker = "checker",
     }
 }
+
+/// The personas of custom `document` phases: the author and the checker.
+/// (Custom `changes` phases run as implementer and reviewer.)
+pub const CUSTOM_PERSONAS: [Persona; 2] = [Persona::Author, Persona::Checker];
 
 /// The worker personas of the phase roles, in pipeline order (Go
 /// `model.AgentPersonas`). The selector is an agent persona too but runs no
@@ -301,6 +311,10 @@ string_enum! {
         Verify = "verify",
         /// selector → difficulty judgement for plan selection.
         Select = "select",
+        /// author → the document of a custom `document` phase.
+        Custom = "custom",
+        /// checker → verdict on the document of a custom `document` phase.
+        CustomCheck = "custom_check",
     }
 }
 
@@ -318,6 +332,8 @@ impl JobKind {
             JobKind::Integrate => Persona::Integrator,
             JobKind::Verify => Persona::Tester,
             JobKind::Select => Persona::Selector,
+            JobKind::Custom => Persona::Author,
+            JobKind::CustomCheck => Persona::Checker,
         }
     }
 
@@ -354,7 +370,8 @@ pub struct Job {
     pub objective_id: String,
     /// Kind.
     pub kind: JobKind,
-    /// Record the job acts on (task, baseline, plan, candidate, objective).
+    /// Record the job acts on (task, baseline, plan, candidate, output,
+    /// objective).
     pub subject_id: String,
     /// Revision of the subject when queued.
     #[serde(default)]

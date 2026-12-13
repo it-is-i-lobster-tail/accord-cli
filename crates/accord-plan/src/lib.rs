@@ -37,8 +37,8 @@ mod validate;
 mod yaml;
 
 pub use enums::{
-    Acceptance, Confirm, Difficulty, HandoffItem, OnAttemptsExhausted, OnNoAccord, PhaseKind,
-    Questions, SelectionSource, SelectorMode,
+    Acceptance, Confirm, Difficulty, Handoff, HandoffItem, OnAttemptsExhausted, OnNoAccord,
+    PhaseKind, PhaseKindRef, Produces, Questions, SelectionSource, SelectorMode,
 };
 pub use error::{PlanError, Problem, Result};
 pub use library::{
@@ -47,16 +47,17 @@ pub use library::{
 };
 pub use projects::{PROJECTS_VERSION, ProjectSpec, ProjectsSpec, normalize_repo_path};
 pub use resolve::{
-    ExplicitSelection, PlanDecision, PreviewEntry, ResolvedAgent, ResolvedCheck, ResolvedPhase,
-    ResolvedPlan, ResolvedProfile, Selection, SelectorReport, UserInput, decide, preview, resolve,
+    ExplicitSelection, PlanDecision, PreviewEntry, ResolvedAgent, ResolvedCheck, ResolvedKind,
+    ResolvedPhase, ResolvedPlan, ResolvedProfile, Selection, SelectorReport, UserInput, decide,
+    preview, resolve,
 };
 pub use selector::{
     DEFAULT_PLAN, DEFAULT_SELECTOR_PROFILE, SELECTOR_VERSION, SelectorAgent, SelectorAgentOverride,
     SelectorOverride, SelectorRule, SelectorSpec,
 };
 pub use spec::{
-    AgentSpec, CheckSpec, HumanSpec, PLAN_VERSION, PROFILE_ASK, PhaseSpec, PlanDefaults, PlanSpec,
-    ProfileByDifficulty, ProfileChoice, ProfilePick,
+    AgentSpec, CheckSpec, HumanSpec, KindSpec, PLAN_VERSION, PROFILE_ASK, PhaseSpec, PlanDefaults,
+    PlanSpec, ProfileByDifficulty, ProfileChoice, ProfilePick,
 };
 pub use validate::{ConfigContext, FnContext, ValidationContext};
 

@@ -19,6 +19,12 @@
         "on_attempts_exhausted": {"$ref": "#/$defs/on_attempts_exhausted"}
       }
     },
+    "kinds": {
+      "type": ["object", "null"],
+      "propertyNames": {"$ref": "#/$defs/name", "not": {"enum": ["research", "design", "breakdown", "implement", "integrate", "verify"]}},
+      "additionalProperties": {"$ref": "#/$defs/kind"},
+      "description": "Custom phase kinds this plan defines; phases use them like built-in kinds."
+    },
     "agents": {
       "type": ["object", "null"],
       "propertyNames": {"$ref": "#/$defs/name"},
@@ -27,7 +33,7 @@
     "phases": {
       "type": ["array", "null"],
       "items": {"$ref": "#/$defs/phase"},
-      "description": "Ordered by kind; ids unique; each kind at most once."
+      "description": "Ordered; ids unique; built-in kinds in kind order and at most once each; custom kinds anywhere (a changes kind before integrate and verify)."
     }
   },
   "$defs": {
@@ -35,8 +41,13 @@
     "tools": {"type": ["array", "null"], "items": {"type": "string", "minLength": 1}},
     "handoff": {
       "type": ["array", "null"],
-      "items": {"enum": ["objective", "criteria", "brief", "design", "decisions", "work_plan", "task", "diff", "findings", "evidence", "answers"]},
-      "description": "What is placed in the agent's prompt; absent = the kind's default set."
+      "items": {
+        "anyOf": [
+          {"enum": ["objective", "criteria", "brief", "design", "decisions", "work_plan", "task", "diff", "findings", "evidence", "answers"]},
+          {"$ref": "#/$defs/name", "description": "The id of an earlier phase of a custom document kind: its accepted document."}
+        ]
+      },
+      "description": "What is placed in the agent's prompt; absent = the kind's default set (which includes every earlier custom document)."
     },
     "questions": {"enum": ["allowed", "forbidden"]},
     "on_attempts_exhausted": {"enum": ["ask_human", "fail"]},
@@ -65,6 +76,18 @@
           "description": "A profile per difficulty; default is the fallback."
         }
       ]
+    },
+    "kind": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["produces", "instructions"],
+      "properties": {
+        "description": {"type": "string"},
+        "produces": {"enum": ["document", "changes"], "description": "document: one document submitted with accord_submit_output (read-only checkout); changes: a commit in a task worktree, merged into the candidate."},
+        "instructions": {"type": "string", "minLength": 1, "description": "What the author must do."},
+        "check_instructions": {"type": "string", "description": "What the checker must judge, when the phase has a check."},
+        "network": {"type": "boolean", "description": "Network access for the phase's agents."}
+      }
     },
     "agent": {
       "type": "object",
@@ -100,13 +123,18 @@
       "required": ["id", "kind", "agent"],
       "properties": {
         "id": {"$ref": "#/$defs/name"},
-        "kind": {"enum": ["research", "design", "breakdown", "implement", "integrate", "verify"]},
+        "kind": {
+          "anyOf": [
+            {"enum": ["research", "design", "breakdown", "implement", "integrate", "verify"]},
+            {"$ref": "#/$defs/name", "description": "A kind defined under kinds."}
+          ]
+        },
         "agent": {"$ref": "#/$defs/name"},
         "optional": {"type": "boolean"},
         "handoff": {"$ref": "#/$defs/handoff"},
         "tools": {"$ref": "#/$defs/tools"},
         "tools_deny": {"$ref": "#/$defs/tools"},
-        "check": {"oneOf": [{"type": "null"}, {"$ref": "#/$defs/check"}], "description": "Only for design, breakdown and implement."},
+        "check": {"oneOf": [{"type": "null"}, {"$ref": "#/$defs/check"}], "description": "Only for design, breakdown, implement and custom kinds."},
         "human": {
           "oneOf": [
             {"type": "null"},

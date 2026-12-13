@@ -15,7 +15,12 @@ pub const OPT_REJECT: &str = "reject";
 /// The option key of an accepting answer to an `acceptance` question.
 pub const OPT_ACCEPT: &str = "accept";
 
-/// The objective phase a plan phase kind runs in.
+/// The objective phase a plan phase runs in (`custom` for custom kinds).
+pub fn phase_of_phase(phase: &ResolvedPhase) -> Phase {
+    phase.kind.builtin().map_or(Phase::Custom, phase_of)
+}
+
+/// The objective phase a built-in plan phase kind runs in.
 pub const fn phase_of(kind: PhaseKind) -> Phase {
     match kind {
         PhaseKind::Research => Phase::Research,
@@ -74,6 +79,44 @@ impl Board {
         }
     }
 
+    /// How many author submissions the check of `phase` may reject: the
+    /// plan's `max_rounds`, else the configured limit of the kind (custom
+    /// document kinds use the design round limit, changes kinds the review
+    /// cycle limit).
+    pub fn phase_round_limit(&self, phase: &ResolvedPhase) -> i64 {
+        if let Some(k) = phase.kind.builtin() {
+            return self.round_limit(k);
+        }
+        if let Some(n) = phase.check.as_ref().and_then(|c| c.max_rounds) {
+            return i64::from(n);
+        }
+        if phase.is_changes() {
+            self.limits.max_review_cycles
+        } else {
+            self.limits.max_design_rounds
+        }
+    }
+
+    /// How many review cycles a task may use: its custom phase's limit,
+    /// else the implement phase's.
+    pub fn task_round_limit(&self, t: &crate::board::Task) -> i64 {
+        match self.task_phase(t) {
+            Some(p) if p.kind.is_custom() => self.phase_round_limit(p),
+            _ => self.round_limit(PhaseKind::Implement),
+        }
+    }
+
+    /// The plan phase a task belongs to: its custom `changes` phase, else
+    /// the implement phase.
+    pub fn task_phase(&self, t: &crate::board::Task) -> Option<&ResolvedPhase> {
+        let plan = self.plan.as_ref()?;
+        if t.data.phase.is_empty() {
+            plan.phase(PhaseKind::Implement)
+        } else {
+            plan.phase_by_id(&t.data.phase)
+        }
+    }
+
     /// How many correction rounds verification may send back: the verify
     /// phase's `max_correction_rounds`, else the configured limit.
     pub fn correction_limit(&self) -> i64 {
@@ -89,7 +132,22 @@ impl Board {
     /// while the phase has no accepted result.
     pub fn approval_subjects(&self, phase: &ResolvedPhase) -> Vec<String> {
         let id = &phase.id;
-        match phase.kind {
+        let Some(kind) = phase.kind.builtin() else {
+            if phase.is_changes() {
+                return self
+                    .phase_tasks(id)
+                    .into_iter()
+                    .filter(|t| self.task_approved(t))
+                    .map(|t| format!("{id}:{}@{}", t.rec.id, t.data.candidate_commit))
+                    .collect();
+            }
+            return self
+                .output_for_phase(id)
+                .filter(|o| self.output_approved(o))
+                .map(|o| vec![format!("{id}:{}@{}", o.rec.id, o.data.submitted_rev)])
+                .unwrap_or_default();
+        };
+        match kind {
             PhaseKind::Research => self
                 .brief()
                 .filter(|_| self.has_current_brief())
@@ -104,7 +162,7 @@ impl Board {
                 .map(|p| vec![format!("{id}:{}@{}", p.rec.id, p.rec.rev)])
                 .unwrap_or_default(),
             PhaseKind::Implement => self
-                .live_tasks()
+                .work_tasks()
                 .into_iter()
                 .filter(|t| self.task_approved(t))
                 .map(|t| format!("{id}:{}@{}", t.rec.id, t.data.candidate_commit))
@@ -156,7 +214,7 @@ impl Board {
     /// result. `None` while there is nothing to accept.
     pub fn acceptance_subject(&self) -> Option<String> {
         let plan = self.plan.as_ref()?;
-        if plan.has(PhaseKind::Implement) {
+        if plan.produces_code() {
             return self
                 .current_candidate()
                 .map(|c| format!("acceptance:{}@{}", c.rec.id, c.data.commit));
@@ -177,12 +235,21 @@ impl Board {
     /// Whether `phase` produced its accepted result (ignoring the user's
     /// approval of it).
     pub fn phase_result_done(&self, phase: &ResolvedPhase) -> bool {
-        match phase.kind {
+        let Some(kind) = phase.kind.builtin() else {
+            if phase.is_changes() {
+                let tasks = self.phase_tasks(&phase.id);
+                return !tasks.is_empty() && tasks.iter().all(|t| self.task_approved(t));
+            }
+            return self
+                .output_for_phase(&phase.id)
+                .is_some_and(|o| self.output_approved(o));
+        };
+        match kind {
             PhaseKind::Research => self.has_current_brief(),
             PhaseKind::Design => self.approved_baseline().is_some(),
             PhaseKind::Breakdown => self.approved_plan().is_some(),
             PhaseKind::Implement => {
-                let live = self.live_tasks();
+                let live = self.work_tasks();
                 self.approved_plan().is_some()
                     && !live.is_empty()
                     && live.iter().all(|t| self.task_approved(t))

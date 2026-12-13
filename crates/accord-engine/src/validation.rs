@@ -34,13 +34,13 @@ use accord_board::Board;
 use accord_core::config::{Config, ConfigOverrides};
 use accord_core::ops::{
     ApprovalSubmit, BaselinePropose, CandidateRecord, EvidenceRecord, FindingOpen, ObjectiveCreate,
-    ObjectiveUpdate, PlanPropose, PlanTask, QuestionAsk, SectionPut, TaskSubmit,
+    ObjectiveUpdate, OutputSubmit, PlanPropose, PlanTask, QuestionAsk, SectionPut, TaskSubmit,
 };
 use accord_core::record::{
     Answer, ArtifactRef, Baseline, BaselineState, Brief, Candidate, CandidateState, CheckResult,
     Criterion, CriterionState, Escalation, Evidence, Exception, Finding, FindingState, Kind,
-    ObjectiveState, Plan, PlanState, Question, QuestionOption, QuestionState, Severity, Task,
-    TaskCommit, TaskState, Verdict,
+    ObjectiveState, Output, OutputState, Plan, PlanState, Question, QuestionOption, QuestionState,
+    Severity, Task, TaskCommit, TaskState, Verdict,
 };
 use accord_core::{Error, JobState, ObservedCommit, Persona, Ref, Result};
 
@@ -510,6 +510,10 @@ pub enum ApprovalEffect {
     /// The task goes back (implementing, or escalated at the bound) with
     /// these data.
     TaskChallenged(String, TaskState, Box<Task>),
+    /// A custom phase's document is approved in this round.
+    OutputApproved(String, i64),
+    /// A custom phase's document is challenged.
+    OutputChallenged(String),
     /// Nothing (candidate verdicts are records only).
     None,
 }
@@ -709,13 +713,29 @@ pub fn approval_submit(
             } else {
                 let mut d = t.data.clone();
                 d.review_cycles += 1;
-                let bound = b.round_limit(accord_plan::PhaseKind::Implement) * (1 + review_grants);
+                let bound = b.task_round_limit(t) * (1 + review_grants);
                 let st = if d.review_cycles >= bound {
                     TaskState::Escalated
                 } else {
                     TaskState::Implementing
                 };
                 ApprovalEffect::TaskChallenged(t.rec.id.clone(), st, Box::new(d))
+            }
+        }
+        Kind::Output => {
+            let Some(o) = b.output_by_id(&tr.id) else {
+                return Err(Error::not_found(format!("output {} not found", tr.id)));
+            };
+            if o.state != OutputState::Proposed {
+                return Err(Error::gate(format!(
+                    "output {} is {}, not proposed",
+                    o.rec.id, o.state
+                )));
+            }
+            if approve {
+                ApprovalEffect::OutputApproved(o.rec.id.clone(), o.data.round)
+            } else {
+                ApprovalEffect::OutputChallenged(o.rec.id.clone())
             }
         }
         Kind::Candidate => {
@@ -738,6 +758,66 @@ pub fn approval_submit(
         }
     };
     Ok((appr, effect))
+}
+
+// ---------------------------------------------------------------- outputs
+
+/// `output.submit`: the document of the custom `document` phase `phase`
+/// (the submitting job's): title and body; `data`, if any, a JSON object;
+/// `p.phase`, if given, names the job's phase. The phase's document must
+/// not be proposed (under check) or approved. Returns the new document
+/// (round and submitted revision set) and the existing record to update,
+/// if any.
+pub fn output_submit(
+    b: &Board,
+    phase: &accord_plan::ResolvedPhase,
+    p: &OutputSubmit,
+) -> Result<(Output, Option<Ref>)> {
+    if !phase.is_document() {
+        return Err(Error::invalid(format!(
+            "phase {} does not produce a document",
+            phase.id
+        )));
+    }
+    if !p.phase.is_empty() && p.phase != phase.id {
+        return Err(Error::invalid(format!(
+            "this job is for phase {}, not {}",
+            phase.id, p.phase
+        )));
+    }
+    if blank(&p.title) {
+        return Err(Error::invalid("a document needs a title"));
+    }
+    if blank(&p.body) {
+        return Err(Error::invalid("a document needs a body"));
+    }
+    if p.data.as_ref().is_some_and(|v| !v.is_object()) {
+        return Err(Error::invalid("data must be a JSON object"));
+    }
+    let existing = b.output_for_phase(&phase.id);
+    let (round, rev, accepted) = match existing {
+        None => (1, 1, 0),
+        Some(o) => {
+            if matches!(o.state, OutputState::Proposed | OutputState::Approved) {
+                return Err(Error::gate(format!(
+                    "phase {}'s document {} is {}; nothing to submit now",
+                    phase.id, o.rec.id, o.state
+                )));
+            }
+            (o.data.round + 1, o.rec.rev + 1, o.data.accepted_round)
+        }
+    };
+    let out = Output {
+        phase: phase.id.clone(),
+        title: p.title.trim().to_owned(),
+        summary: p.summary.clone(),
+        body: p.body.clone(),
+        data: p.data.clone(),
+        round,
+        submitted_rev: rev,
+        accepted_round: accepted,
+    };
+    Ok((out, existing.map(|o| o.rec.to_ref())))
 }
 
 // ---------------------------------------------------------------- tasks
@@ -1040,6 +1120,17 @@ pub fn finding_open(b: &Board, who: Caller<'_>, p: &FindingOpen, source: &str) -
     if !p.task_id.is_empty() && b.task_by_id(&p.task_id).is_none() {
         return Err(Error::invalid(format!("task {} does not exist", p.task_id)));
     }
+    if !p.phase.is_empty()
+        && !b
+            .plan()
+            .and_then(|pl| pl.phase_by_id(&p.phase))
+            .is_some_and(|ph| ph.kind.is_custom())
+    {
+        return Err(Error::invalid(format!(
+            "phase {:?} is not a custom phase of the objective's plan",
+            p.phase
+        )));
+    }
     Ok(Finding {
         title: p.title.clone(),
         detail: p.detail.clone(),
@@ -1047,6 +1138,7 @@ pub fn finding_open(b: &Board, who: Caller<'_>, p: &FindingOpen, source: &str) -
         severity: p.severity,
         criteria: p.criteria.clone(),
         task_id: p.task_id.clone(),
+        phase: p.phase.clone(),
         candidate_id: match who.verifies {
             Some(id) => id.to_owned(),
             None => b

@@ -40,6 +40,7 @@ fn nb_finding(title: &str) -> Change {
             severity: Severity::NonBlocking,
             criteria: vec![],
             task_id: String::new(),
+            phase: String::new(),
         },
     )
 }
@@ -395,6 +396,7 @@ fn approve_with_blocking_finding_is_downgraded() {
             severity: Severity::Blocking,
             criteria: vec![],
             task_id: task.clone(),
+            phase: String::new(),
         },
     );
     let a = approve_change(&h, &task, &commit);
@@ -432,6 +434,7 @@ fn approve_with_blocking_finding_is_downgraded() {
             severity: Severity::Blocking,
             criteria: vec![],
             task_id: task.clone(),
+            phase: String::new(),
         },
     );
     agent_report(&mut h, &c.who, "dg-2", vec![f]).expect("finding");
@@ -464,6 +467,7 @@ fn approve_with_blocking_finding_is_downgraded() {
                 severity: Severity::Blocking,
                 criteria: vec![],
                 task_id: task.clone(),
+                phase: String::new(),
             },
         ),
         a,
@@ -519,6 +523,7 @@ fn verify_complete_rules() {
             severity: Severity::NonBlocking,
             criteria: vec![crits[1].clone()],
             task_id: String::new(),
+            phase: String::new(),
         },
     );
     agent_report(&mut h, &c.who, "v-4", vec![f, done()]).expect("complete");

@@ -195,7 +195,7 @@ async fn main() {
             )
             .await;
         }
-        "challenge" | "plan_check" | "review" => {
+        "challenge" | "plan_check" | "review" | "custom_check" => {
             call(
                 &client,
                 "accord_submit_verdict",
@@ -263,6 +263,23 @@ async fn main() {
                 &client,
                 "accord_complete_verification",
                 json!({"summary": "verify done"}),
+            )
+            .await;
+        }
+        "custom" => {
+            let phase = checkin["job"]["input"]["phase"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned();
+            call(
+                &client,
+                "accord_submit_output",
+                json!({
+                    "title": format!("{phase} document"),
+                    "summary": "Written by the fake worker.",
+                    "body": format!("Fake document of phase {phase}."),
+                    "data": {"phase": phase},
+                }),
             )
             .await;
         }

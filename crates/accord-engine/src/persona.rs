@@ -54,9 +54,9 @@ pub(crate) struct Role {
     pub(crate) per: Persona,
     pub(crate) agent: String,
     pub(crate) profile: ResolvedProfile,
-    /// The phase kind and whether the role checks the author (`None`: the
+    /// The phase id and whether the role checks the author (`None`: the
     /// selector).
-    pub(crate) phase: Option<(PhaseKind, bool)>,
+    pub(crate) phase: Option<(String, bool)>,
 }
 
 /// The profiles a role may run on: the plan's candidates that exist in
@@ -160,9 +160,10 @@ pub fn revoke_attempt_token(at: &mut Attempt) {
 }
 
 impl Wtx<'_, '_> {
-    /// The role that runs jobs of `kind` under the objective's plan; `None`
-    /// when the plan has no such role (or is still being selected).
-    pub(crate) fn role_for(&self, b: &Board, kind: JobKind) -> Option<Role> {
+    /// The role that runs jobs of `kind` under the objective's plan (for
+    /// custom phases' jobs, the phase `phase` names); `None` when the plan
+    /// has no such role (or is still being selected).
+    pub(crate) fn role_for(&self, b: &Board, kind: JobKind, phase: Option<&str>) -> Option<Role> {
         if kind == JobKind::Select {
             let sel = b.objective_data().selection.as_ref()?;
             let profile = sel
@@ -178,12 +179,14 @@ impl Wtx<'_, '_> {
             });
         }
         let plan = b.plan()?;
-        let agent = crate::plan::job_agent(plan, kind)?;
+        let ph = crate::plan::job_phase(plan, kind, phase)?;
+        let checker = crate::plan::is_checker(kind);
+        let agent = crate::plan::phase_agent(ph, checker)?;
         Some(Role {
             per: kind.persona(),
             agent: agent.name.clone(),
             profile: agent.profile.clone(),
-            phase: crate::plan::job_role(kind),
+            phase: Some((ph.id.clone(), checker)),
         })
     }
 
@@ -191,30 +194,23 @@ impl Wtx<'_, '_> {
     /// (any agent of the persona when `agent` is the persona's name).
     pub(crate) fn role_by_persona(&self, b: &Board, per: Persona, agent: &str) -> Option<Role> {
         if per == Persona::Selector {
-            return self.role_for(b, JobKind::Select);
+            return self.role_for(b, JobKind::Select, None);
         }
         let plan = b.plan()?;
         let mut fallback = None;
-        for k in [
-            PhaseKind::Research,
-            PhaseKind::Design,
-            PhaseKind::Breakdown,
-            PhaseKind::Implement,
-            PhaseKind::Integrate,
-            PhaseKind::Verify,
-        ] {
+        for p in &plan.phases {
             for checker in [false, true] {
-                if crate::plan::persona_of(k, checker) != Some(per) {
+                if crate::plan::phase_persona(p, checker) != Some(per) {
                     continue;
                 }
-                let Some(a) = crate::plan::agent_of(plan, k, checker) else {
+                let Some(a) = crate::plan::phase_agent(p, checker) else {
                     continue;
                 };
                 let role = Role {
                     per,
                     agent: a.name.clone(),
                     profile: a.profile.clone(),
-                    phase: Some((k, checker)),
+                    phase: Some((p.id.clone(), checker)),
                 };
                 if a.name == agent {
                     return Some(role);
@@ -228,18 +224,30 @@ impl Wtx<'_, '_> {
     /// The provider the role must not use (the author's, when the phase's
     /// check requires an independent provider), or empty.
     pub(crate) fn exclusion(&self, b: &Board, role: &Role, subject: &str) -> String {
-        let Some((kind, true)) = role.phase else {
+        let Some((phase_id, true)) = &role.phase else {
             return String::new();
         };
-        let independent = b
-            .plan_phase(kind)
-            .and_then(|p| p.check.as_ref())
-            .is_some_and(|c| c.independent_provider);
+        let Some(phase) = b.plan().and_then(|p| p.phase_by_id(phase_id)) else {
+            return String::new();
+        };
+        let independent = phase.check.as_ref().is_some_and(|c| c.independent_provider);
         if !independent {
             return String::new();
         }
-        match kind {
-            PhaseKind::Design => {
+        if phase.is_document() {
+            return self
+                .active_assignment(b, Persona::Author, subject, None)
+                .map(|a| a.provider)
+                .unwrap_or_default();
+        }
+        if phase.is_changes() {
+            return self
+                .active_assignment(b, Persona::Implementer, subject, None)
+                .map(|a| a.provider)
+                .unwrap_or_default();
+        }
+        match phase.kind.builtin() {
+            Some(PhaseKind::Design) => {
                 if let Some(a) = self.active_assignment(b, Persona::Architect, &self.obj_id, None) {
                     return a.provider;
                 }
@@ -252,11 +260,11 @@ impl Wtx<'_, '_> {
                 }
                 String::new()
             }
-            PhaseKind::Breakdown => self
+            Some(PhaseKind::Breakdown) => self
                 .active_assignment(b, Persona::Planner, &self.obj_id, None)
                 .map(|a| a.provider)
                 .unwrap_or_default(),
-            PhaseKind::Implement => self
+            Some(PhaseKind::Implement) => self
                 .active_assignment(b, Persona::Implementer, subject, None)
                 .map(|a| a.provider)
                 .unwrap_or_default(),

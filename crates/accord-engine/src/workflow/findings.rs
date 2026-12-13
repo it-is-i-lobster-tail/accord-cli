@@ -2,8 +2,8 @@
 
 use accord_board::{Board, CriterionStatus};
 use accord_core::record::{
-    BaselineState, BriefState, CandidateState, Escalation, Finding, FindingState, Kind, Question,
-    QuestionState, Route, Severity, Task, TaskState,
+    BaselineState, BriefState, CandidateState, Escalation, Finding, FindingState, Kind,
+    OutputState, Question, QuestionState, Route, Severity, Task, TaskState,
 };
 use accord_core::{EventType, Result};
 use std::collections::HashSet;
@@ -29,9 +29,41 @@ fn affected(route: Route) -> Option<PhaseKind> {
 pub(crate) fn route_target(b: &Board, route: Route) -> Option<PhaseKind> {
     let kind = affected(route)?;
     let plan = b.plan()?;
-    plan.next_present_at_or_after(kind)
-        .map(|p| p.kind)
-        .filter(|k| *k <= PhaseKind::Implement)
+    let found = plan
+        .next_present_at_or_after(kind)
+        .and_then(|p| p.kind.builtin())
+        .filter(|k| *k <= PhaseKind::Implement);
+    // Without an implement phase, code goes to the last custom phase that
+    // produces changes (its corrective tasks run in that phase).
+    if found.is_none() && kind == PhaseKind::Implement && plan.produces_code() {
+        return Some(PhaseKind::Implement);
+    }
+    found
+}
+
+/// The custom `changes` phase corrective code tasks belong to: none when
+/// the plan has an implement phase, else its last `changes` phase.
+fn code_phase(b: &Board) -> String {
+    let Some(plan) = b.plan() else {
+        return String::new();
+    };
+    if plan.has(PhaseKind::Implement) {
+        return String::new();
+    }
+    plan.last_code_phase()
+        .filter(|p| p.is_changes())
+        .map(|p| p.id.clone())
+        .unwrap_or_default()
+}
+
+/// The custom phase of the objective's plan a finding is about, if any.
+fn custom_target<'b>(b: &'b Board, f: &Finding) -> Option<&'b accord_plan::ResolvedPhase> {
+    if f.phase.is_empty() {
+        return None;
+    }
+    b.plan()?
+        .phase_by_id(&f.phase)
+        .filter(|p| p.kind.is_custom())
 }
 
 /// The commit a corrective task builds on: the commit of the candidate the
@@ -75,12 +107,41 @@ fn coordinator_finding(
         severity: Severity::Blocking,
         criteria,
         task_id: String::new(),
+        phase: String::new(),
         candidate_id,
         source: COORDINATOR.to_owned(),
         corrective_task_id: String::new(),
         question_id: String::new(),
         resolution: String::new(),
     }
+}
+
+/// How a routed finding about custom phase `phase` is resolved, once it
+/// is: the phase's document approved after the finding, or its corrective
+/// task approved.
+fn custom_resolution(
+    b: &Board,
+    f: &accord_board::Finding,
+    phase: &accord_plan::ResolvedPhase,
+) -> Option<String> {
+    if phase.is_document() {
+        let o = b.output_for_phase(&phase.id)?;
+        if !b.output_approved(o) || o.rec.updated_at <= f.rec.updated_at {
+            return None;
+        }
+        return Some(format!(
+            "The document of phase {} ({}, round {}) was approved after this finding",
+            phase.id, o.rec.id, o.data.round
+        ));
+    }
+    let t = b.task_by_id(&f.data.corrective_task_id)?;
+    if !b.task_approved(t) {
+        return None;
+    }
+    Some(format!(
+        "Corrective task {} of phase {} was approved",
+        t.rec.id, phase.id
+    ))
 }
 
 impl Wtx<'_, '_> {
@@ -182,6 +243,11 @@ impl Wtx<'_, '_> {
                 continue;
             }
             let mut d = f.data.clone();
+            if let Some(phase) = custom_target(b, &d).cloned() {
+                self.route_to_custom(b, f, &phase, &mut d)?;
+                self.update(&f.rec.id, FindingState::Routed.as_str(), &d, COORDINATOR)?;
+                return Ok(true);
+            }
             let target = route_target(b, d.route);
             match target {
                 Some(PhaseKind::Implement) => {
@@ -204,6 +270,7 @@ impl Wtx<'_, '_> {
                         let phase = b
                             .plan_phase(PhaseKind::Verify)
                             .or_else(|| b.plan_phase(PhaseKind::Implement))
+                            .or_else(|| b.plan().and_then(|p| p.last_code_phase()))
                             .cloned();
                         let Some(phase) = phase else {
                             continue;
@@ -245,6 +312,7 @@ impl Wtx<'_, '_> {
                             .into(),
                         corrects_finding: f.rec.id.clone(),
                         base_commit: correction_base(b, &d.candidate_id),
+                        phase: code_phase(b),
                         ..Default::default()
                     };
                     let mut key = format!("fix-{}", f.rec.id);
@@ -326,6 +394,65 @@ impl Wtx<'_, '_> {
         Ok(false)
     }
 
+    /// Routes a blocking finding about custom phase `phase`: its document
+    /// goes back to the author (a new revision follows), or a corrective
+    /// task of the `changes` phase is opened, built on the phase's latest
+    /// commit.
+    fn route_to_custom(
+        &mut self,
+        b: &Board,
+        f: &accord_board::Finding,
+        phase: &accord_plan::ResolvedPhase,
+        d: &mut Finding,
+    ) -> Result<()> {
+        if phase.is_document() {
+            if let Some(o) = b.output_for_phase(&phase.id)
+                && o.state != OutputState::Reopened
+            {
+                self.set_state(&o.rec.id, OutputState::Reopened.as_str(), COORDINATOR)?;
+            }
+            return Ok(());
+        }
+        let base = b
+            .phase_tasks(&phase.id)
+            .iter()
+            .rev()
+            .find(|t| !t.data.candidate_commit.is_empty())
+            .map(|t| t.data.candidate_commit.clone())
+            .unwrap_or_else(|| correction_base(b, &d.candidate_id));
+        let task = Task {
+            title: format!("Fix: {}", d.title),
+            description: d.detail.clone(),
+            criteria: d.criteria.clone(),
+            tests: String::new(),
+            corrects_finding: f.rec.id.clone(),
+            base_commit: base,
+            phase: phase.id.clone(),
+            ..Default::default()
+        };
+        let mut key = format!("fix-{}", f.rec.id);
+        let mut n = 2;
+        while self
+            .tx
+            .get_record_by_key(&self.obj_id, Kind::Task, &key)
+            .is_ok()
+        {
+            key = format!("fix-{}-{n}", f.rec.id);
+            n += 1;
+        }
+        let id = self.derived_id(Kind::Task.id_prefix());
+        let tr = self.create(
+            &id,
+            Kind::Task,
+            &key,
+            TaskState::Pending.as_str(),
+            &task,
+            COORDINATOR,
+        )?;
+        d.corrective_task_id = tr.id;
+        Ok(())
+    }
+
     /// Supersedes every baseline that is not already superseded (the
     /// design is reopened).
     pub(crate) fn supersede_design(&mut self, b: &Board) -> Result<()> {
@@ -349,6 +476,14 @@ impl Wtx<'_, '_> {
                 continue;
             }
             let mut d = f.data.clone();
+            if let Some(phase) = custom_target(b, &d) {
+                let Some(res) = custom_resolution(b, f, phase) else {
+                    continue;
+                };
+                d.resolution = res;
+                self.update(&f.rec.id, FindingState::Resolved.as_str(), &d, COORDINATOR)?;
+                return Ok(true);
+            }
             let target = if d.route == Route::Code && !d.corrective_task_id.is_empty() {
                 Some(PhaseKind::Implement)
             } else if !d.question_id.is_empty() {

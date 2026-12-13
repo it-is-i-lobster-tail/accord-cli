@@ -26,6 +26,14 @@ description: d
 use_when: u
 acceptance: evidence
 defaults: {questions: forbidden, on_attempts_exhausted: fail}
+kinds:
+  threat-model:
+    description: d
+    produces: document
+    instructions: i
+    check_instructions: c
+    network: true
+  docs: {produces: changes, instructions: i}
 agents:
   a:
     description: d
@@ -58,6 +66,14 @@ phases:
       tools: [t]
       tools_deny: [u]
       handoff: [diff]
+  - id: docs
+    kind: docs
+    agent: a
+    check: {agent: b}
+  - id: threats
+    kind: threat-model
+    agent: a
+    handoff: [objective]
   - id: verify
     kind: verify
     agent: b
@@ -85,7 +101,13 @@ fn plan_schema_rejects_what_the_parser_rejects() {
     let s = validator(PLAN_SCHEMA);
     for bad in [
         MAXIMAL.replace("network: true", "network: true\n    extra: 1"),
-        MAXIMAL.replace("kind: verify", "kind: deploy"),
+        MAXIMAL.replace("kind: verify", "kind: Deploy"),
+        MAXIMAL.replace("  docs: {produces: changes", "  design: {produces: changes"),
+        MAXIMAL.replace("produces: changes", "produces: code"),
+        MAXIMAL.replace(
+            "  docs: {produces: changes, instructions: i}",
+            "  docs: {produces: changes}",
+        ),
         MAXIMAL.replace("max_rounds: 2", "max_rounds: 0"),
         MAXIMAL.replace("version: 1", "version: 2"),
         MAXIMAL.replace("name: max", "name: Max"),
@@ -155,6 +177,11 @@ fn guide_mentions_every_field_and_builtin() {
         "name: full",
         "name: standard",
         "name: quick",
+        "kinds:",
+        "produces: document",
+        "produces: changes",
+        "check_instructions",
+        "accord_submit_output",
     ] {
         assert!(g.contains(word), "{word}");
     }

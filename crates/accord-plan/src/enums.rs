@@ -103,9 +103,10 @@ plan_enum! {
     /// What a phase produces. Phases of a plan appear in this order, each
     /// kind at most once.
     ///
-    /// The set is closed for now (whether plans may define their own kinds
-    /// is undecided); code should use the predicates below and the `Ord`
-    /// order rather than matching on variants.
+    /// These are the built-in kinds. A plan may define more under `kinds`
+    /// (see [`PhaseKindRef`] and [`crate::KindSpec`]); code should use the
+    /// predicates below and the `Ord` order rather than matching on
+    /// variants.
     pub enum PhaseKind("phase kind") {
         /// Produces the research brief.
         Research = "research",
@@ -146,6 +147,111 @@ impl PhaseKind {
     /// (`max_correction_rounds`, phase-level `on_no_accord`): verify.
     pub fn has_correction_loop(self) -> bool {
         matches!(self, PhaseKind::Verify)
+    }
+}
+
+plan_enum! {
+    /// What the author of a custom phase kind produces.
+    pub enum Produces("produces") {
+        /// One document (title, summary, body), submitted with
+        /// `accord_submit_output`, worked out in a read-only checkout.
+        Document = "document",
+        /// A commit in a writable task worktree, merged into the
+        /// integration candidate with the task commits.
+        Changes = "changes",
+    }
+}
+
+/// The kind of a phase as written in a plan: one of the six built-in
+/// kinds or the name of a kind the plan defines under `kinds`. On the wire
+/// it is the kind's name, so files written before custom kinds stay valid.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum PhaseKindRef {
+    /// A built-in kind.
+    Builtin(PhaseKind),
+    /// A kind defined in the plan's `kinds`.
+    Custom(String),
+}
+
+impl PhaseKindRef {
+    /// The built-in kind, if this is one.
+    pub fn builtin(&self) -> Option<PhaseKind> {
+        match self {
+            PhaseKindRef::Builtin(k) => Some(*k),
+            PhaseKindRef::Custom(_) => None,
+        }
+    }
+
+    /// The custom kind's name, if this is one.
+    pub fn custom(&self) -> Option<&str> {
+        match self {
+            PhaseKindRef::Builtin(_) => None,
+            PhaseKindRef::Custom(n) => Some(n),
+        }
+    }
+
+    /// Whether this is a custom kind.
+    pub fn is_custom(&self) -> bool {
+        matches!(self, PhaseKindRef::Custom(_))
+    }
+
+    /// The kind's name.
+    pub fn as_str(&self) -> &str {
+        match self {
+            PhaseKindRef::Builtin(k) => k.as_str(),
+            PhaseKindRef::Custom(n) => n,
+        }
+    }
+
+    /// Whether a phase of this kind may have a `check`: the checkable
+    /// built-in kinds and every custom kind.
+    pub fn is_checkable(&self) -> bool {
+        self.builtin().is_none_or(PhaseKind::is_checkable)
+    }
+
+    /// Whether this is the built-in verify kind (correction loop).
+    pub fn has_correction_loop(&self) -> bool {
+        self.builtin().is_some_and(PhaseKind::has_correction_loop)
+    }
+}
+
+impl From<PhaseKind> for PhaseKindRef {
+    fn from(k: PhaseKind) -> Self {
+        PhaseKindRef::Builtin(k)
+    }
+}
+
+impl From<&str> for PhaseKindRef {
+    fn from(s: &str) -> Self {
+        s.parse::<PhaseKind>().map_or_else(
+            |_| PhaseKindRef::Custom(s.to_owned()),
+            PhaseKindRef::Builtin,
+        )
+    }
+}
+
+impl PartialEq<PhaseKind> for PhaseKindRef {
+    fn eq(&self, other: &PhaseKind) -> bool {
+        self.builtin() == Some(*other)
+    }
+}
+
+impl ::std::fmt::Display for PhaseKindRef {
+    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl ::serde::Serialize for PhaseKindRef {
+    fn serialize<S: ::serde::Serializer>(&self, s: S) -> ::std::result::Result<S::Ok, S::Error> {
+        s.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> ::serde::Deserialize<'de> for PhaseKindRef {
+    fn deserialize<D: ::serde::Deserializer<'de>>(d: D) -> ::std::result::Result<Self, D::Error> {
+        let s = <::std::borrow::Cow<'de, str> as ::serde::Deserialize>::deserialize(d)?;
+        Ok(PhaseKindRef::from(s.as_ref()))
     }
 }
 
@@ -245,6 +351,81 @@ plan_enum! {
     }
 }
 
+/// An entry of a `handoff` list: a built-in item, or the id of an earlier
+/// phase of a custom `document` kind (its accepted document). On the wire
+/// it is the item's name or the phase id; built-in item names win.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Handoff {
+    /// A built-in item.
+    Item(HandoffItem),
+    /// The accepted document of the custom phase with this id.
+    Phase(String),
+}
+
+impl Handoff {
+    /// The wire string.
+    pub fn as_str(&self) -> &str {
+        match self {
+            Handoff::Item(i) => i.as_str(),
+            Handoff::Phase(p) => p,
+        }
+    }
+
+    /// The built-in item, if this is one.
+    pub fn item(&self) -> Option<HandoffItem> {
+        match self {
+            Handoff::Item(i) => Some(*i),
+            Handoff::Phase(_) => None,
+        }
+    }
+
+    /// The phase id, if this names a phase.
+    pub fn phase(&self) -> Option<&str> {
+        match self {
+            Handoff::Item(_) => None,
+            Handoff::Phase(p) => Some(p),
+        }
+    }
+}
+
+impl From<HandoffItem> for Handoff {
+    fn from(i: HandoffItem) -> Self {
+        Handoff::Item(i)
+    }
+}
+
+impl From<&str> for Handoff {
+    fn from(s: &str) -> Self {
+        s.parse::<HandoffItem>()
+            .map_or_else(|_| Handoff::Phase(s.to_owned()), Handoff::Item)
+    }
+}
+
+impl PartialEq<HandoffItem> for Handoff {
+    fn eq(&self, other: &HandoffItem) -> bool {
+        self.item() == Some(*other)
+    }
+}
+
+impl ::std::fmt::Display for Handoff {
+    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl ::serde::Serialize for Handoff {
+    fn serialize<S: ::serde::Serializer>(&self, s: S) -> ::std::result::Result<S::Ok, S::Error> {
+        s.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> ::serde::Deserialize<'de> for Handoff {
+    fn deserialize<D: ::serde::Deserializer<'de>>(d: D) -> ::std::result::Result<Self, D::Error> {
+        let s = <::std::borrow::Cow<'de, str> as ::serde::Deserialize>::deserialize(d)?;
+        Ok(Handoff::from(s.as_ref()))
+    }
+}
+
 plan_enum! {
     /// How the selector chooses a plan.
     pub enum SelectorMode("selector mode") {
@@ -341,6 +522,20 @@ mod tests {
         assert!(PhaseKind::Verify.requires_implement());
         assert!(!PhaseKind::Design.requires_implement());
         assert!(PhaseKind::Verify.has_correction_loop());
+    }
+
+    #[test]
+    fn kind_refs_and_handoff_round_trip() {
+        let k: PhaseKindRef = serde_json::from_str("\"design\"").unwrap();
+        assert_eq!(k, PhaseKind::Design);
+        let c: PhaseKindRef = serde_json::from_str("\"threat-model\"").unwrap();
+        assert_eq!(c.custom(), Some("threat-model"));
+        assert!(c.is_checkable() && !c.has_correction_loop());
+        assert_eq!(serde_json::to_string(&c).unwrap(), "\"threat-model\"");
+        let h: Handoff = serde_json::from_str("\"brief\"").unwrap();
+        assert_eq!(h, HandoffItem::Brief);
+        let h: Handoff = serde_json::from_str("\"threats\"").unwrap();
+        assert_eq!(h.phase(), Some("threats"));
     }
 
     #[test]

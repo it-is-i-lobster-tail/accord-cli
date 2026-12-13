@@ -44,7 +44,10 @@ mod tests {
     }
 
     fn kinds(spec: &PlanSpec) -> Vec<PhaseKind> {
-        spec.phases.iter().map(|p| p.kind).collect()
+        spec.phases
+            .iter()
+            .filter_map(|p| p.kind.builtin())
+            .collect()
     }
 
     #[test]

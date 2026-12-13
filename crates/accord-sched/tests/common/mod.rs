@@ -451,6 +451,25 @@ pub fn default_changes(
             )]
         }
         JobKind::Verify => verify_changes(job, &[]),
+        JobKind::Custom => {
+            let phase = job
+                .input
+                .as_ref()
+                .and_then(|v| v["phase"].as_str())
+                .unwrap_or_default()
+                .to_owned();
+            vec![ch(
+                Op::OutputSubmit,
+                &accord_core::ops::OutputSubmit {
+                    phase: String::new(),
+                    title: format!("DOC-TITLE-{phase}"),
+                    summary: format!("DOC-SUMMARY-{phase}"),
+                    body: format!("DOC-BODY-{phase}"),
+                    data: Some(serde_json::json!({"marker": format!("DOC-DATA-{phase}")})),
+                },
+            )]
+        }
+        JobKind::CustomCheck => vec![approve(&job.subject_id, "", "document is fine")],
         JobKind::Select => vec![ch(
             Op::PlanSelect,
             &accord_core::ops::PlanSelect {

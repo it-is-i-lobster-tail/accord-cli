@@ -19,6 +19,7 @@ fn finding(title: &str, detail: &str, route: Route, severity: Severity) -> Findi
         severity,
         criteria: vec![],
         task_id: String::new(),
+        phase: String::new(),
     }
 }
 
@@ -162,6 +163,7 @@ fn interface_finding_reopens_design() {
         first_n(1, |_, j| {
             let f = FindingOpen {
                 task_id: j.subject_id.clone(),
+                phase: String::new(),
                 ..finding(
                     "API shape is wrong",
                     "exporter needs a writer interface",

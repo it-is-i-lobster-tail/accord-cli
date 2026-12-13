@@ -1353,6 +1353,7 @@ fn report_finding(ctx: &Ctx<'_>, a: &Args) -> Result<Value, ToolError> {
         },
         criteria: a.list("criteria"),
         task_id: a.trimmed("task_id"),
+        phase: String::new(),
     };
     let req = ReportRequest {
         objective_id: a.trimmed("objective_id"),

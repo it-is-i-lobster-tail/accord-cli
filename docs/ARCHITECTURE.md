@@ -321,6 +321,15 @@ needs, cursor, instructions, `terminal_tools`), `accord_board`,
 | review | reviewer | — | `accord_submit_verdict` (`approval.submit` on the task at its candidate commit) |
 | integrate | integrator | — | `accord_record_candidate` (`candidate.record`) |
 | verify | tester | `accord_record_evidence` (`evidence.record`, one per criterion) | `accord_complete_verification` (`verify.complete`) |
+| custom | author (a custom `document` phase) | — | `accord_submit_output` (`output.submit`: title, summary, body, optional `data` object) |
+| custom_check | checker (of a custom `document` phase) | — | `accord_submit_verdict` (`approval.submit` on the output at its current rev) |
+
+A custom `changes` phase reuses implement/review: its task (key
+`phase-<id>`, `phase` = the phase id) is run by the phase's agent as
+implementer and checked by its check agent as reviewer. Custom jobs carry
+`{"phase": <id>}` in their input; check-in also lists `output` records.
+`accord_report_finding` takes an optional `phase` (a custom phase id) to send
+a finding back to that phase.
 
 `accord_ask_question` is withheld (MCP list, engine, provider deny list
 and prompt) when the job's phase has `questions: forbidden`.
@@ -351,13 +360,15 @@ then block the task). Errors carry a hint (re-check in, fix arguments, stop).
 | — on a plan | | latest plan, state proposed → approved (its `planned` tasks → `pending`) / challenged |
 | — on a task | | state in_review and `candidate_commit` equals the task's → approved; challenge → implementing with `review_cycles+1`, or escalated at `max_review_cycles × (1 + continue grants)` |
 | — on a candidate | | optional commit must match; recorded only (no effect on readiness) |
+| — on an output | | the phase's checker assignment (subject `<obj>:<phase>`; provider ≠ the author's when the check has `independent_provider`) or user; output proposed → approved (`accepted_round` = round) / challenged. The approval binds to the exact output revision |
+| `output.submit` | the phase's author (custom job) | the job's phase is a custom `document` phase (`phase`, if given, must match); title and body non-blank; `data`, if given, a JSON object (stored, not schema-checked); the phase's output (record `out_…`, key = phase id) not proposed or approved. Creates it or writes a new revision: round + 1, `submitted_rev`, state proposed |
 | `plan.propose` | planner | current approved baseline and no current approved plan; ≥ 1 task; unique keys (no `~r`), titles; criteria active; deps name other plan tasks, acyclic; every active required criterion covered. A live non-corrective earlier task with the same key and content is carried over; other live non-corrective tasks are cancelled; new tasks `planned` (key suffixed `~r<round>` if taken) |
 | `task.submit` | the task's implementer | task implementing; commit, base and branch from the inspector (worker values ignored; payload used only if the worktree does not exist); commit non-empty and ≠ base when the base is known → in_review |
 | `task.block` | the task's implementer | reason; task implementing → blocked (a `task_blocked` question follows) |
 | `candidate.record` | integrator | commit/branch observed; the integration HEAD must contain every approved task commit (`gate` otherwise); every live task approved at its current commit and listed exactly once at that commit, nothing else listed; environment defaults to the objective's. pass → built, fail → build_failed; all earlier non-superseded candidates → superseded |
 | `evidence.record` | tester | procedure; criterion active (`criterion_rev`, if given, must be current); candidate = the verify job's subject, which must be built (`candidate_id`, if given, must match); valid artifact sha256s. Immutable |
 | `verify.complete` | tester | every required active criterion lacking current evidence on the job's candidate before this attempt has evidence from this attempt, or is named by a finding or question of this attempt (an objective-wide question covers all) |
-| `finding.open` | anyone | title; criteria active; task exists. Candidate = the verify job's subject for a tester, else the current candidate |
+| `finding.open` | anyone | title; criteria active; task exists; `phase`, if given, names a custom phase of the plan. Candidate = the verify job's subject for a tester, else the current candidate |
 | `finding.resolve` / `finding.dismiss` | user | finding open or routed; its unapproved corrective task is cancelled and its open product question withdrawn |
 | `question.ask` | agents | title; no options (free-text question) or ≥ 2, keys/labels unique and non-blank; `blocks` name tasks or criteria of the objective (empty = objective-wide; for implement/review jobs the tool fills in the job's task) |
 | `question.answer` | user | question open; an existing option key or text; escalations with options need a key (except `task_blocked`, `product_finding`) |
@@ -406,9 +417,32 @@ the `accord-config` repository; default: built-in plans, no selector, i.e.
   phase is done; `acceptance: none` completes when the last phase is done.
 - **Findings** go to the earliest present phase at or after the one they
   affect (code → implement, interface → design, assumption → research);
-  beyond implement → the user.
+  beyond implement → the user. A finding naming a custom `phase` goes to
+  that phase: a document is reopened (the author writes a new revision; the
+  finding resolves when a newer revision is approved), a changes phase gets
+  a corrective task tagged with the phase (based on its latest commit).
+  Code findings in a plan without `implement` get a corrective task in the
+  last changes phase.
 - `on_attempts_exhausted: fail` fails the objective when a job fails for
   good instead of raising `job_failed`.
+- **Custom phase kinds** (`kinds:`; each resolved phase carries its kind
+  definition, so the content hash changes with it). Phases run in plan
+  order: a custom phase starts when every earlier phase is done (generic
+  ordered-phase rule) and its result is its record — `document`: the
+  `output` record approved at its latest round; `changes`: its phase task
+  approved. Prompts get the kind's `instructions` (author) or
+  `check_instructions` (checker) after the persona role and before the
+  agent's instructions; kind `network: true` opens the network for both.
+  Later phases receive approved earlier documents (all by default; with an
+  explicit `handoff`, only the listed phase ids), `data` as JSON. A changes
+  phase task starts `pending` on every approved task (its worktree merges
+  them) and is merged into the candidate like any task; without an
+  `implement` phase it covers every active criterion and the service
+  integrates after the last changes phase. Rounds: `check.max_rounds`, else
+  `max_design_rounds` (documents) / `max_review_cycles` (changes); a
+  document beyond it raises `output_rounds` (or applies `on_no_accord`).
+  `acceptance: user|none` completes after the last phase, custom ones
+  included.
 
 ## Workflow (`advance`)
 
@@ -455,6 +489,9 @@ record-changing step, repeated to a fixpoint:
 | implement | task pending with all deps approved → assign implementer and reviewer, task → implementing; task implementing | `implement:<task>:<review_cycles>[:a<n>]` | task, round, answers naming it, review challenges, corrected finding |
 | review | task in_review | `review:<task>:<commit>[:a<n>]` | task, commit, round, answers |
 | integrate | all live tasks approved, no non-superseded candidate (built or build_failed) with exactly those commits | `integrate:<obj>:<hash16(task@commit…)>:<n candidates>` | task commits |
+| custom (document) | every earlier phase done; the phase's output is missing, challenged or reopened | `custom:<obj>:<phase>:<round>`; escalate `output_rounds` at the round limit | `{phase}` |
+| custom_check | the phase has a check and its output is proposed | `custom_check:<output>:<submitted_rev>` | `{phase}` |
+| custom (changes) | every earlier phase done, no live phase task → create task `phase-<id>`; then implement/review as above | as implement/review | `{phase}` |
 | verify | current candidate with a required criterion lacking current evidence | `verify:<cand>:<hash16(crit@rev…)>` (a live verify job for the candidate keeps its key) | candidate, commit, all lacking criteria, environment |
 
    Tasks blocked by an open question get no jobs. `:a<n>` = n answered
@@ -506,6 +543,7 @@ kind and subject):
 | `phase_approval` | approve, reject (or text = reject) | approve: the next phase starts; reject: the phase reopens |
 | `acceptance` | accept, reject (or text = reject) | accept: completed; reject: work reopens with the text |
 | `task_blocked` | continue (guidance text), stop | task → implementing, blocker cleared, answer passed to the implementer |
+| `output_rounds` | continue, accept, stop (or text) | as `design_rounds`, for one custom document phase (subject `<obj>:<phase>`) |
 | `job_failed`, `no_progress` | retry, stop | retry: job re-queued with a fresh attempt budget |
 | `product_finding` | none (text) | finding resolved with the answer |
 | `manual_model` | one per eligible profile | assignment created on the chosen profile |
@@ -536,8 +574,9 @@ prompt.
   is created — candidates filtered — and again at `approval.submit`); plan
   checker ≠ planner's (at assignment). No eligible profile → objective `blocked`.
 - Assignment subjects: the objective (researcher, architect, challenger,
-  planner, integrator), the task (implementer, reviewer), the candidate
-  (tester). An active assignment is reused across rounds and retries (same
+  planner, integrator), the task (implementer, reviewer; also the agents of
+  a custom changes phase), the candidate (tester), `<obj>:<phase>` (author
+  and checker of a custom document phase). An active assignment is reused across rounds and retries (same
   provider session); the tester gets a fresh assignment for every new verify
   job. Implementer and reviewer are assigned together when a task starts.
 - Built-in `full`: researcher, architect, planner, integrator `claude`;
@@ -586,7 +625,13 @@ criterion or finding gap named by an accepted exception. Else `not_ready`.
 
 **Phase**: research (no current brief) → design (no approved baseline) →
 planning (no approved plan) → implementation (a live task not approved) →
-integration (no current candidate) → verification (not ready) → done.
+integration (no current candidate) → verification (not ready) → done. A
+custom phase in progress shows as phase `custom` with the objective's
+`phase_id`. Outputs: current while approved at their latest round and not
+reopened; an unapproved document of a present phase is a readiness gap. The
+board lists outputs (Design view: documents before the first code-producing
+phase, Work view: later ones) and phase tasks with their `phase`; the
+overview's plan summary lists the custom phases.
 
 ## Scheduler and executor (`accord-sched`)
 
@@ -614,6 +659,7 @@ cancels the executor and leaves the attempt to recovery.
 | review | `review-<task>` | detached at the candidate commit, recreated each run, removed afterwards; diff stat vs task base | write (discarded) |
 | integrate | `integration`, branch `accord/<obj>/integration` | from base branch head; the executor merges approved task commits in dependency order and leaves conflicts to the integrator | write |
 | verify | `verify-<cand>` | detached at the candidate commit, recreated each run; verification env `setup` commands run first (failure → retry), env vars set | write |
+| custom, custom_check | `read-<assignment>` | detached at base branch head | read-only; network when the kind says so |
 
 **Executor** (one task per attempt): context (job subject must still be
 actionable, else `Rejected`/gate) → workspace (errors → `Retry`) → prompt
@@ -667,6 +713,7 @@ instance's live leases by the gap and appends `service.resumed`.
 | reviewer | disposable checkout, write | — | build/test tools, git read |
 | integrator | integration worktree, write | — | build/test tools, git read, `git add/commit/merge` |
 | tester | fresh verify checkout, write | — | build/test tools, git read |
+| author, checker (custom document phase) | read-only checkout | kind `network` | — |
 
 Build/test tools: `go build/test/vet/run`, `gofmt`, `make`, `npm test/run/ci`,
 `npx`, `yarn`, `pnpm`, `cargo build/test/run/check`, `pytest`,

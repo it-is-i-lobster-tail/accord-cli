@@ -160,17 +160,23 @@ pub fn allowed_ops_in_plan(
     plan: Option<&accord_plan::ResolvedPlan>,
     persona: Persona,
     kind: JobKind,
+    phase: Option<&str>,
 ) -> Vec<Op> {
     let mut out = allowed_ops_for(persona, Some(kind));
-    if questions_forbidden(plan, kind) {
+    if questions_forbidden(plan, kind, phase) {
         out.retain(|op| *op != Op::QuestionAsk);
     }
     out
 }
 
-/// Whether the plan forbids questions to agents of `kind`'s phase.
-pub fn questions_forbidden(plan: Option<&accord_plan::ResolvedPlan>, kind: JobKind) -> bool {
-    plan.and_then(|p| crate::plan::job_phase(p, kind))
+/// Whether the plan forbids questions to agents of `kind`'s phase (`phase`:
+/// the custom phase a job's input names, see [`crate::plan::job_phase`]).
+pub fn questions_forbidden(
+    plan: Option<&accord_plan::ResolvedPlan>,
+    kind: JobKind,
+    phase: Option<&str>,
+) -> bool {
+    plan.and_then(|p| crate::plan::job_phase(p, kind, phase))
         .is_some_and(|ph| ph.questions == accord_plan::Questions::Forbidden)
 }
 
@@ -262,6 +268,8 @@ pub(crate) fn active_assignment<'b>(
 /// * plan — the architect or the user;
 /// * task — the task's own reviewer assignment (on a provider other than the
 ///   implementer's when the implement check requires one) or the user;
+/// * output — its custom phase's checker assignment (on a provider other
+///   than the author's when the phase's check requires one) or the user;
 /// * candidate — the user only.
 pub(crate) fn check_approval(
     b: &Board,
@@ -271,12 +279,12 @@ pub(crate) fn check_approval(
     target_kind: Kind,
     target_id: &str,
 ) -> Result<()> {
-    let independent = |k: accord_plan::PhaseKind| {
+    let independent_in = |p: Option<&accord_plan::ResolvedPhase>| {
         !cfg.allow_same_provider
-            && b.plan_phase(k)
-                .and_then(|p| p.check.as_ref())
+            && p.and_then(|p| p.check.as_ref())
                 .is_none_or(|c| c.independent_provider)
     };
+    let independent = |k: accord_plan::PhaseKind| independent_in(b.plan_phase(k));
     match target_kind {
         Kind::Baseline => {
             if persona != Persona::Challenger && persona != Persona::User {
@@ -315,7 +323,8 @@ pub(crate) fn check_approval(
                         "only task {target_id}'s reviewer may judge it"
                     )));
                 }
-                if independent(accord_plan::PhaseKind::Implement)
+                let phase = b.task_by_id(target_id).and_then(|t| b.task_phase(t));
+                if independent_in(phase)
                     && let (Some(asg), Some(imp)) =
                         (asg, active_assignment(b, Persona::Implementer, target_id))
                     && imp.provider == asg.provider
@@ -331,6 +340,35 @@ pub(crate) fn check_approval(
                 ));
             }
         }
+        Kind::Output => {
+            let Some(o) = b.output_by_id(target_id) else {
+                return Err(Error::not_found(format!("output {target_id} not found")));
+            };
+            let phase = b.plan().and_then(|p| p.phase_by_id(&o.data.phase));
+            if persona == Persona::Checker {
+                let subject = output_subject(&b.objective().id, &o.data.phase);
+                if asg.is_none_or(|a| a.subject_id != subject) {
+                    return Err(Error::forbidden(format!(
+                        "only phase {}'s checker may judge output {target_id}",
+                        o.data.phase
+                    )));
+                }
+                if independent_in(phase)
+                    && let (Some(asg), Some(author)) =
+                        (asg, active_assignment(b, Persona::Author, &subject))
+                    && author.provider == asg.provider
+                {
+                    return Err(Error::forbidden(format!(
+                        "the checker must use a different provider than the author ({})",
+                        author.provider
+                    )));
+                }
+            } else if persona != Persona::User {
+                return Err(Error::forbidden(
+                    "verdicts on a phase's document are its checker's (or yours)",
+                ));
+            }
+        }
         Kind::Candidate => {
             if persona != Persona::User {
                 return Err(Error::forbidden("candidate verdicts are yours"));
@@ -343,6 +381,12 @@ pub(crate) fn check_approval(
         }
     }
     Ok(())
+}
+
+/// The assignment subject of a custom `document` phase's author and
+/// checker: `<objective>:<phase id>`.
+pub fn output_subject(objective_id: &str, phase_id: &str) -> String {
+    format!("{objective_id}:{phase_id}")
 }
 
 /// Only a task's implementer assignment may submit or block it.

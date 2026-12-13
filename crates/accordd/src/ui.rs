@@ -225,10 +225,14 @@ impl RepoBackend {
         .map_err(|e| BackendError::Internal(format!("configuration task failed: {e}")))?
     }
 
-    fn max_rounds(&self, kind: PhaseKind, given: Option<u32>) -> u32 {
-        given.unwrap_or(match kind {
-            PhaseKind::Design => self.limits.0,
-            PhaseKind::Breakdown => self.limits.1,
+    /// The check's round limit: the plan's, else the configured limit of
+    /// the phase's kind (custom documents count like design rounds, custom
+    /// changes like review cycles).
+    fn max_rounds(&self, phase: &accord_plan::ResolvedPhase, given: Option<u32>) -> u32 {
+        given.unwrap_or(match phase.kind.builtin() {
+            Some(PhaseKind::Design) => self.limits.0,
+            Some(PhaseKind::Breakdown) => self.limits.1,
+            None if phase.is_document() => self.limits.0,
             _ => self.limits.2,
         })
     }
@@ -244,11 +248,12 @@ impl RepoBackend {
                 .map(|p| ResolvedPhase {
                     id: p.id.clone(),
                     kind: p.kind.to_string(),
+                    produces: p.custom.as_ref().map(|k| k.produces.to_string()),
                     agent: agent(&p.author),
                     check: p.check.as_ref().map(|c| ResolvedCheck {
                         agent: agent(&c.agent),
                         independent_provider: c.independent_provider,
-                        max_rounds: self.max_rounds(p.kind, c.max_rounds),
+                        max_rounds: self.max_rounds(p, c.max_rounds),
                         on_no_accord: c.on_no_accord.to_string(),
                     }),
                     human_approve: p.human_approve,

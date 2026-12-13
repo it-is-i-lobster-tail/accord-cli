@@ -23,6 +23,8 @@ pub mod job {
     pub const INTEGRATE: &str = "integrate";
     pub const VERIFY: &str = "verify";
     pub const SELECT: &str = "select";
+    pub const CUSTOM: &str = "custom";
+    pub const CUSTOM_CHECK: &str = "custom_check";
 }
 
 /// Misbehaviours a [`Crash`] entry can ask for.
@@ -204,6 +206,10 @@ pub struct Scenario {
     /// Optional phases the selector asks to skip.
     #[serde(default)]
     pub select_skip: Vec<String>,
+    /// Per custom `document` phase id: verdict of the Nth check of that
+    /// phase's document (the last repeats; default approve).
+    #[serde(default)]
+    pub custom_verdicts: BTreeMap<String, Vec<String>>,
 }
 
 impl Scenario {

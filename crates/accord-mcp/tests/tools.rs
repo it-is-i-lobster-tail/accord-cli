@@ -859,7 +859,15 @@ async fn play(env: &Env, obj: &str, c: &Claimed, commits: &mut u32) {
             )
             .await
         }
-        JobKind::Challenge | JobKind::PlanCheck | JobKind::Review => {
+        JobKind::Custom => {
+            Env::call(
+                &w,
+                "accord_submit_output",
+                json!({"title": "Threats", "summary": "s", "body": "b", "data": {"threats": 2}}),
+            )
+            .await
+        }
+        JobKind::Challenge | JobKind::PlanCheck | JobKind::Review | JobKind::CustomCheck => {
             assert!(records.iter().any(|r| r["id"] == subject.as_str()), "subject in context");
             Env::call(
                 &w,

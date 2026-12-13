@@ -60,6 +60,7 @@ fn blocking_finding(title: &str, crit: &str) -> Change {
             severity: Severity::Blocking,
             criteria: vec![crit.into()],
             task_id: String::new(),
+            phase: String::new(),
         },
     )
 }

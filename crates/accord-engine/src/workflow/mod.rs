@@ -253,8 +253,14 @@ impl Wtx<'_, '_> {
                 reason = String::new();
             }
         }
+        let phase_id = if phase == Phase::Custom {
+            b.open_phase().map(|p| p.id.clone()).unwrap_or_default()
+        } else {
+            String::new()
+        };
         self.set_objective(Some(state), COORDINATOR, |o| {
             o.phase = phase;
+            o.phase_id = phase_id;
             o.readiness = ready;
             o.status_reason = reason;
         })
@@ -404,6 +410,7 @@ impl Wtx<'_, '_> {
                         | Escalation::PlanRounds
                         | Escalation::ReviewCycles
                         | Escalation::CorrectionRounds
+                        | Escalation::OutputRounds
                         | Escalation::JobFailed
                         | Escalation::NoProgress
                         | Escalation::TaskBlocked
@@ -420,7 +427,8 @@ impl Wtx<'_, '_> {
                 Escalation::DesignRounds
                 | Escalation::PlanRounds
                 | Escalation::ReviewCycles
-                | Escalation::CorrectionRounds,
+                | Escalation::CorrectionRounds
+                | Escalation::OutputRounds,
             ) => self.on_no_accord_answer(q)?,
             Some(Escalation::PlanSelection) => self.on_plan_selection(q, &actor)?,
             Some(Escalation::PhaseApproval) => self.on_phase_approval(q, qid)?,
@@ -507,6 +515,21 @@ impl Wtx<'_, '_> {
                     self.set_state(&lp.rec.id, PlanState::Superseded.as_str(), COORDINATOR)?;
                 }
             }
+            Ok(Persona::Author) => {
+                let Ok(a) = self.tx.get_assignment(asg_id) else {
+                    return Ok(());
+                };
+                let phase = a.subject_id.split_once(':').map_or("", |(_, p)| p);
+                if let Some(o) = b.output_for_phase(phase)
+                    && o.state == accord_core::record::OutputState::Proposed
+                {
+                    self.set_state(
+                        &o.rec.id,
+                        accord_core::record::OutputState::Reopened.as_str(),
+                        COORDINATOR,
+                    )?;
+                }
+            }
             Ok(Persona::Implementer) => {
                 let Ok(a) = self.tx.get_assignment(asg_id) else {
                     return Ok(()); // unknown asker: nothing to revisit
@@ -527,14 +550,13 @@ impl Wtx<'_, '_> {
         for t in b.live_tasks() {
             let q = match t.state {
                 TaskState::Escalated => {
-                    let Some(phase) = b.plan_phase(accord_plan::PhaseKind::Implement).cloned()
-                    else {
+                    let Some(phase) = b.task_phase(t).cloned() else {
                         continue;
                     };
                     let what = steps::NoAccord::Review {
                         task_id: t.rec.id.clone(),
                         cycles: t.data.review_cycles,
-                        limit: b.round_limit(accord_plan::PhaseKind::Implement),
+                        limit: b.task_round_limit(t),
                     };
                     match self.no_accord(b, &phase, what)? {
                         steps::Step::Changed => return Ok(true),
