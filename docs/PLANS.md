@@ -15,17 +15,34 @@ breakdown is the **work plan**, produced by a phase of kind `breakdown`.
 
 ## Files
 
+Everything that configures orchestration lives in one local Git repository,
+`<data>/config/`, created on first start:
+
 | path | content |
 |---|---|
-| `<data>/plans/<name>.yaml` | user plans; `<name>` must equal the file's `name` |
-| `<data>/selector.yaml` | selector configuration (optional) |
-| `<data>/skills/<name>/SKILL.md` | skills that plans may reference |
+| `plans/<name>.yaml` | user plans; `<name>` must equal the file's `name` |
+| `selector.yaml` | selector configuration (optional) |
+| `projects.yaml` | per-project defaults (optional) |
+| `skills/<name>/SKILL.md` | skills that plans may reference |
 
 Built-in plans `full`, `standard` and `quick` are compiled into the service; a
 user file with the same name replaces the built-in. `accord plan init` writes
-the built-ins and a commented `selector.yaml` to the data directory for
+the built-ins and a commented `selector.yaml` into the repository for
 editing. Files are read when an objective is created or re-planned, never
 while it runs: the objective stores the resolved plan it was started with.
+
+### History and rollback
+
+- Every change made through Accord (a tool, the CLI or the web editor) is
+  validated first and then committed, one commit per save, with a message
+  naming what changed and who changed it (user, app, web editor).
+- A file edited by hand is committed as "edited outside Accord" the next
+  time Accord reads the repository, so history has no holes. An invalid
+  hand edit is still committed, and reported; plans that fail validation are
+  not offered for selection.
+- Rollback restores one file, or the whole repository, to its content at a
+  chosen commit and records that as a new commit. History is never rewritten.
+- The repository is local. Accord never adds a remote or pushes.
 
 ## Plan file
 
@@ -33,6 +50,7 @@ while it runs: the objective stores the resolved plan it was started with.
 version: 1
 name: full
 description: Research, dual design approval, cross-provider review, integration and system testing.
+use_when: Changes that cross components or whose design is not obvious.   # shown to apps and the selector
 
 # Difficulty levels are fixed and ordered: trivial < small < medium < large.
 
@@ -51,7 +69,7 @@ agents:                     # named agents; phases refer to them by name
       default: claude-high
       large: claude-max
     tools: [WebSearch]      # provider tools added to what the phase role already gets
-    skills: [house-style]   # names under <data>/skills
+    skills: [house-style]   # names under config/skills
     network: false
   challenger:
     profile: [codex-high, claude-high]
@@ -149,7 +167,7 @@ Agents can never remove a criterion or accept an exception, in any plan.
   Codex, which has no per-tool allowlist, they are stated in the prompt and
   `network` selects the sandbox network setting.
 - `tools_deny` removes tools the role would otherwise get.
-- `skills` are resolved under `<data>/skills`; a missing skill is a
+- `skills` are resolved under `<data>/config/skills`; a missing skill is a
   validation error. Each skill's `SKILL.md` is delivered to the agent with
   its instructions.
 - `profile` names entries of `profiles` in `config.json` (provider, model,
@@ -205,18 +223,50 @@ rules:
 - A rule may only skip phases that exist in its plan; skipping must leave a
   valid plan.
 
+### Projects
+
+A project is a Git repository Accord works on. `projects.yaml` gives a
+project its own defaults:
+
+```yaml
+version: 1
+projects:
+  - name: accord
+    repo: /Users/me/src/accord     # matched against the objective's repository
+    plan: standard                 # default plan; omit to let the selector decide
+    selector:                      # any selector field, overriding selector.yaml for this project
+      mode: agent
+      rules:
+        trivial: {plan: quick}
+        large: {plan: full}
+    notes: Rust workspace; tests are slow, so prefer fewer review rounds.
+```
+
+How a plan is chosen for a new objective, first match wins:
+
+1. `plan` / `difficulty` / `skip_phases` given when the objective is started.
+   This is how an app applies its own project context: the Claude or ChatGPT
+   project's instructions can say which plan that project uses, and the app
+   passes it. `accord_list_plans` returns each plan's `description` and
+   `use_when`, and `accord_get_project` returns the project's defaults and
+   `notes`, so the app can also choose from what Accord knows.
+2. The project's entry in `projects.yaml`.
+3. `selector.yaml`.
+4. Built-in default: plan `full`, difficulty `medium`, no selector job.
+
 ### Human override
 
 - At creation: `accord_start_objective` / `accord objective start` take
   `plan`, `difficulty` and `skip_phases`. Any of them given means no selector
-  job runs; missing ones come from the selector's defaults and rules.
+  job runs; missing ones come from the project's and the selector's defaults
+  and rules.
 - Later: `accord_set_plan` / `accord objective plan` re-plans an objective
   that is not completed. Results of phases that are still in the new plan are
   kept; queued and running jobs of phases that are no longer in it are
   cancelled.
 - Every selection and override is recorded as a decision with its source
-  (selector agent, rule, user), so the board shows why an objective runs the
-  way it does.
+  (selector agent, rule, project default, user), so the board shows why an
+  objective runs the way it does.
 
 ### Resolved plan
 
@@ -232,3 +282,63 @@ and limits. Workers and the board read only this.
 | `full` | research, design, breakdown, implement, integrate, verify | design (independent), breakdown, implement (independent) | evidence |
 | `standard` | design, implement, verify | design, implement (independent) | evidence |
 | `quick` | implement | none | user |
+
+## Authoring plans
+
+### Tools (user identity; apps and `accord plan …`)
+
+| tool | does |
+|---|---|
+| `accord_plan_guide` | the authoring guide, the schema and the built-in plans as examples |
+| `accord_list_plans` | name, description, `use_when`, phases, built-in or user, valid or not |
+| `accord_get_plan` | a plan's YAML and its validation result |
+| `accord_validate_plan` | validates YAML without saving; every problem with its path |
+| `accord_preview_plan` | the resolved plan for a given plan, difficulty and skips, or for a project |
+| `accord_save_plan` | validates and commits a plan; refuses invalid YAML |
+| `accord_delete_plan` | removes a user plan (a built-in reappears if it was overridden) |
+| `accord_get_selector` / `accord_save_selector` | selector configuration |
+| `accord_list_projects` / `accord_get_project` / `accord_save_project` / `accord_delete_project` | per-project defaults |
+| `accord_list_skills` / `accord_get_skill` / `accord_save_skill` / `accord_delete_skill` | skills referenced by plans |
+| `accord_config_history` | commits, optionally for one file, with diffs |
+| `accord_config_rollback` | restores a file or the whole repository to a commit |
+| `accord_set_plan` | re-plans a running objective |
+
+Workers never get these tools.
+
+### Skill
+
+Accord ships a plan-authoring skill, `accord-plan-author`: how to interview
+the user about the kind of work, choose phases and checks, set human
+involvement, write and validate the YAML with the tools above, preview it at
+each difficulty, and save it.
+
+- Claude: `accord skill install` copies it into the user's Claude skills
+  directory; `accord skill export` writes a zip for upload in the Claude app.
+- Any MCP client, including ChatGPT: the same text is served as the MCP
+  prompt `build_plan` and by `accord_plan_guide`.
+
+## Web editor
+
+`accordd` serves a local web app at `/ui` on its loopback address, for
+editing everything in the configuration repository. `accord ui` opens it in
+the browser, already signed in.
+
+- Plans: list with validity and use; a structured editor (phases as an
+  ordered list, agents, checks, human involvement, tools, skills, handoff)
+  beside the YAML, both kept in step; problems shown at the field they belong
+  to as you type; a preview of the resolved plan per difficulty; save
+  commits.
+- Selector, projects and skills: the same pattern.
+- History: commits per file with diffs; one click to roll back.
+- It reads and writes through the same validated operations as the tools, so
+  the editor cannot save what a tool would refuse.
+- Access: loopback only, the user token (sent as a bearer header, never in a
+  URL that is logged or stored), same Host and Origin checks as the MCP
+  endpoint. No external assets: it works offline.
+- It edits configuration only. Objectives are still driven from the apps.
+
+## Open
+
+Whether a plan may define phase kinds beyond the six built-in ones is not
+decided. Nothing here depends on the answer: kinds are data in the resolved
+plan, and the engine reads phases by kind.
