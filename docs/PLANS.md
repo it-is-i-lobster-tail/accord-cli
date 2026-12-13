@@ -393,45 +393,50 @@ selector's `confirm` and plan `acceptance: user` cover the start and the end.
 
 ### Manager
 
-A plan can name a manager: one agent per objective that oversees the whole
-process and is the single point of contact between the user and the
-working agents.
+Every objective has a manager: the single point of contact between the user
+and the working agents. By default it is a thin layer whose job is
+human-in-the-loop communication. A plan can widen its role.
 
 ```yaml
-manager:
-  agent: manager                # an entry of `agents`
-  answers_from_record: true     # may answer agents itself when the answer is already recorded
-  digest: on_request            # on_request | each_phase   (when it writes a status report)
-  max_turns: 200                # bound on manager runs per objective
+manager:                        # optional; this is what a plan gets when it says nothing
+  agent: manager                # an entry of `agents`; a built-in default agent when omitted
+  can: []                       # thin. Widen with any of the abilities below
+  max_turns: 200                # bound on manager model runs per objective
 ```
 
-**What goes through the manager**
+**Thin manager (default)**
 
 - *The user asks.* `accord_ask_manager` / `accord ask <objective> "…"` puts
-  a question or a status request to the manager. The manager reads the board
-  (records, jobs, evidence, findings, open questions, history) and answers;
-  no working agent is interrupted. An answer states what it is based on.
+  a question or a status request to the manager. It reads the board
+  (records, jobs, evidence, findings, open requests, history) and answers,
+  stating what the answer is based on. No working agent is interrupted.
 - *An agent needs the human.* Questions to the user, `ask_human` steps,
-  approvals a phase requires, acceptance and interface requests all arrive
-  at the manager first. It attaches the context the user needs (what is
-  blocked, what was tried, the options and their consequences), merges
-  duplicates, orders them by what they block, and presents them to the user
-  as one inbox. `accord_questions` shows that inbox; each item keeps the
-  original request beside the manager's summary.
-- *The user answers.* The manager routes the answer to every agent waiting
-  on it, as typed data.
-- With `answers_from_record`, the manager may answer an agent's question
-  itself when a recorded decision, user answer, criterion or plan rule
-  already settles it. Such an answer cites the record, is marked as the
-  manager's, and the user sees it in the activity; the agent or the user can
-  insist on the human.
+  approvals a phase requires, acceptance and interface requests all go to
+  the manager's inbox and are passed to the user as they are, grouped by
+  what they block. `accord_questions` shows that inbox.
+- *The user answers.* The answer is routed to every agent waiting on it, as
+  typed data.
+- Passing items on and routing answers is done by the service and needs no
+  model run; the thin manager uses a model only when the user asks it
+  something.
 
-**What the manager cannot do.** It has no authority over the work. It
-cannot approve or reject a result, accept an exception, add, change or
-remove a criterion, accept the objective, agree an interface or a plan
-change, re-plan, rule in a dispute, or record evidence. Those stay with the
-user, the checker named by the plan, or the service. A failing check is
-never overridden. The manager also cannot write to any repository.
+**Widening the role** — `can` lists abilities, each off unless named:
+
+| ability | the manager may |
+|---|---|
+| `add_context` | rewrite items for the user with what is blocked, what was tried, options and consequences; merge duplicates and order them. The original request stays attached. |
+| `answer_from_record` | answer an agent itself when a recorded decision, user answer, criterion or plan rule already settles the question. The answer cites the record and is marked as the manager's; the agent or the user can insist on the human. |
+| `digest` | write a status report when each phase finishes, without being asked. |
+| `guide` | send non-binding guidance to a working agent (recorded; the agent may disagree and ask the human). |
+| `rule_disputes` | be named in `on_no_accord` as `{consult: manager}` and rule like a consulted phase. |
+| `approve_interfaces` | agree an interface request for the current objective. Saving it to the plan file still needs the user. |
+| `approve_phases: [ids]` | give the approval that `human` requires on the listed phases. |
+
+**Never, whatever the plan says.** The manager cannot override a failing
+check, accept an exception, add, change or remove a criterion, accept the
+objective, change or save a plan, re-plan, record evidence, stand in for the
+checker a plan names, or write to a repository. Those stay with the user,
+the checker, or the service. A plan that asks for more is invalid.
 
 **Agents are not blocked.** Asking no longer stops an agent:
 
@@ -445,24 +450,21 @@ never overridden. The manager also cannot write to any repository.
   *waiting*, costs no attempt budget, and the job resumes in the same
   session when the answer arrives. Other jobs of the objective run on.
 - If nothing blocks the result, the agent submits normally; a later answer
-  that contradicts what was submitted is raised by the manager as a finding
-  on that phase.
+  that contradicts what was submitted becomes a finding on that phase.
 
 **Operation**
 
-- The manager is a worker like the others (profile by difficulty, tools,
-  skills, instructions from the plan), with one persistent session per
-  objective, a read-only view of the repository and its own reserved slot so
-  it never competes with working agents for concurrency.
-- It runs when something arrives for it: a user request, an agent request,
-  a user answer, a phase finishing (for `digest: each_phase`), or a failure
-  that needs the user.
-- If the manager is unavailable (failed, out of turns, or no profile), items
-  for the user go to the user directly, unedited. Nothing waits on the
-  manager indefinitely.
-- No `manager` in the plan: requests go straight to the user, as without
-  one. Built-in `full` and `standard` have a manager; `quick` does not.
-- Everything the manager says, forwards, merges or answers is recorded.
+- When it runs a model, the manager is a worker like the others (profile by
+  difficulty, tools, skills, instructions from the plan), with one
+  persistent session per objective, a read-only view of the repository and
+  its own reserved slot, so it never competes with working agents.
+- If the manager cannot run (failed, out of turns, no profile), items for
+  the user still reach the user unedited, and `accord_ask_manager` says so
+  and returns the board status instead. Nothing waits on the manager.
+- `manager: {enabled: false}` turns it off: requests go straight to the
+  user and there is nobody to ask for a report.
+- Everything the manager says, forwards, merges, answers or approves is
+  recorded with the ability it used.
 
 ### Acceptance
 
