@@ -328,7 +328,7 @@ func buildReport(jc *jobContext, out *api.WorkerOutput, logRef *model.ArtifactRe
 		if head == prev {
 			return req, fmt.Errorf("no new changes produced: HEAD %s is the candidate already reviewed", head)
 		}
-		add(change(api.OpTaskSubmit, jc.task.ID, intp(jc.task.Rev), api.TaskSubmit{CandidateCommit: head, Summary: out.Summary}))
+		add(change(api.OpTaskSubmit, jc.task.ID, intp(jc.task.Rev), api.TaskSubmit{CandidateCommit: head, Summary: out.Summary, BaseCommit: jc.ws.base, Branch: jc.ws.branch}))
 		questions = defaultBlocks(questions, jc.task.ID)
 
 	case model.JobReview:
