@@ -218,6 +218,11 @@ type ApprovalSubmit struct {
 type TaskSubmit struct {
 	CandidateCommit string `json:"candidate_commit"`
 	Summary         string `json:"summary"`
+	// BaseCommit and Branch are reported by the executor (which owns the
+	// task worktree); the coordinator stores them on the task and rejects a
+	// candidate equal to the base.
+	BaseCommit string `json:"base_commit,omitempty"`
+	Branch     string `json:"branch,omitempty"`
 }
 
 type CandidateRecord struct {
