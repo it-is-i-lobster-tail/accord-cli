@@ -182,9 +182,13 @@ pub fn process_alive(pid: u32) -> bool {
     }
     #[cfg(not(target_os = "macos"))]
     {
+        // Linux returns ENOENT on open or ESRCH if the worker exits before read.
+        const ESRCH: i32 = 3;
         let s = match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
             Ok(v) => v,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            Err(e)
+                if e.kind() == std::io::ErrorKind::NotFound || e.raw_os_error() == Some(ESRCH) =>
+            {
                 assert!(std::path::Path::new("/proc/self/stat").exists());
                 return false;
             }
