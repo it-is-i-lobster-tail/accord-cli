@@ -6,9 +6,8 @@
 //! [`ManagerRequest`]: the user asks (`manager.ask`), an inbox item arrives
 //! that the plan's abilities let the manager act on, a phase finishes
 //! (`digest`), or a dispute names the manager (`rule_disputes`). At most
-//! one `manage` job runs per objective; requests that arrive meanwhile are
-//! batched into the next. The job's terminal `manager.reply` answers the
-//! requests it was created for.
+//! one `manage` job runs per objective. Each user ask gets its own reply.
+//! Consecutive internal triggers can share a job.
 //!
 //! Every ability-gated act is checked here against the plan's `can` and
 //! recorded as a [`ManagerNote`] naming the ability. The hard limits
@@ -56,6 +55,10 @@ fn turns_used(jobs: &[Job]) -> i64 {
 
 /// Why the manager cannot run a model for this objective, if it cannot.
 pub(crate) fn unavailable(b: &Board, jobs: &[Job]) -> Option<String> {
+    unavailable_for(b, jobs, false)
+}
+
+fn unavailable_for(b: &Board, jobs: &[Job], draining_digests: bool) -> Option<String> {
     let Some(plan) = b.plan() else {
         return Some("the objective has no plan yet, so it has no manager".into());
     };
@@ -67,7 +70,8 @@ pub(crate) fn unavailable(b: &Board, jobs: &[Job]) -> Option<String> {
         return Some("the plan names no manager agent".into());
     }
     if crate::workflow::sticky(b.objective_state())
-        || b.objective_state() == accord_core::record::ObjectiveState::Completed
+        || (!draining_digests
+            && b.objective_state() == accord_core::record::ObjectiveState::Completed)
     {
         return Some(format!("the objective is {}", b.objective_state()));
     }
@@ -209,11 +213,18 @@ impl Wtx<'_, '_> {
         let b = self.board()?;
         Self::check_cited(&b, &p.based_on)?;
         let actor = self.actor_string();
-        for rid in Self::job_requests(&j) {
-            let Some(r) = b.manager_request_by_id(&rid) else {
+        let requests = Self::job_requests(&j);
+        for rid in &requests {
+            let Some(r) = b.manager_request_by_id(rid) else {
                 continue;
             };
             if r.state != ManagerRequestState::Pending {
+                continue;
+            }
+            // An older persisted job may contain a user ask alongside other
+            // requests. Its single reply cannot be attributed to that ticket.
+            if r.data.trigger == TRIGGER_ASK && requests.len() > 1 {
+                self.fail_request(&b, rid, "This older manager run handled multiple requests. Please ask again for an individual answer.")?;
                 continue;
             }
             if r.data.trigger == TRIGGER_DISPUTE
@@ -229,7 +240,7 @@ impl Wtx<'_, '_> {
             d.answer = p.answer.trim().to_owned();
             d.based_on.clone_from(&p.based_on);
             d.job_id.clone_from(&j.id);
-            self.update(&rid, ManagerRequestState::Answered.as_str(), &d, &actor)?;
+            self.update(rid, ManagerRequestState::Answered.as_str(), &d, &actor)?;
         }
         self.manager_note(ManagerNote {
             kind: "reply".into(),
@@ -656,11 +667,10 @@ impl Wtx<'_, '_> {
             }
         }
         let b = if changed { self.board()? } else { b.clone() };
-        let pending: Vec<String> = b
+        let pending: Vec<_> = b
             .manager_requests()
             .iter()
             .filter(|r| r.state == ManagerRequestState::Pending)
-            .map(|r| r.rec.id.clone())
             .collect();
         if pending.is_empty() {
             return Ok(changed);
@@ -686,19 +696,39 @@ impl Wtx<'_, '_> {
                 _ => {}
             }
         }
-        let ended = crate::workflow::sticky(b.objective_state())
-            || b.objective_state() == accord_core::record::ObjectiveState::Completed;
-        if live && !ended {
+        // Completion can race the last phase digest. Finish the active
+        // batch, then drain only requested digests within the turn limit.
+        if live && !crate::workflow::sticky(b.objective_state()) {
             return Ok(changed);
         }
+        let completed = b.objective_state() == accord_core::record::ObjectiveState::Completed;
+        if completed {
+            for r in &pending {
+                if r.data.trigger != TRIGGER_PHASE_DONE {
+                    self.fail_request(&b, &r.rec.id, "the objective is completed")?;
+                    changed = true;
+                }
+            }
+            if changed {
+                return Ok(true);
+            }
+        }
         let jobs = self.tx.list_jobs(&self.obj_id)?;
-        if let Some(why) = unavailable(&b, &jobs) {
-            for rid in &pending {
-                self.fail_request(&b, rid, &why)?;
+        if let Some(why) = unavailable_for(&b, &jobs, completed) {
+            for r in &pending {
+                self.fail_request(&b, &r.rec.id, &why)?;
             }
             return Ok(true);
         }
-        let key = format!("manage:{}", pending[0]);
+        // Board records are ordered by creation time. Consume the leading
+        // internal triggers, or the first ask alone; later arrivals stay queued.
+        let count = pending
+            .iter()
+            .position(|r| r.data.trigger == TRIGGER_ASK)
+            .unwrap_or(pending.len())
+            .max(1);
+        let requests: Vec<&str> = pending[..count].iter().map(|r| r.rec.id.as_str()).collect();
+        let key = format!("manage:{}", requests[0]);
         if let Ok(j) = self.tx.get_job_by_dedupe_key(&key) {
             // The job for this batch ended without answering it.
             let why = format!("the manager's run ended ({}) without replying", j.state);
@@ -714,19 +744,17 @@ impl Wtx<'_, '_> {
             subject: self.obj_id.clone(),
             subject_rev: 0,
             round,
-            key,
+            key: key.clone(),
             asg_subject: self.obj_id.clone(),
             fresh: false,
-            input: json!({"requests": pending}),
+            input: json!({"requests": requests}),
             phase: None,
         };
         let cfg = self.config()?;
         let asked = self.create_job(&b, want, cfg.limits.max_attempts_per_job)?;
-        let created = self
-            .tx
-            .get_job_by_dedupe_key(&format!("manage:{}", pending[0]));
+        let created = self.tx.get_job_by_dedupe_key(&key);
         if created.is_err() && !asked {
-            for rid in &pending {
+            for rid in requests {
                 self.fail_request(&b, rid, "no profile can run the manager")?;
             }
         }

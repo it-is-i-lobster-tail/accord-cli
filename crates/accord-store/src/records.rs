@@ -15,7 +15,7 @@ fn scan_record(r: &Row<'_>) -> Result<Record> {
     let id: String = r.get(0)?;
     let key: Option<String> = r.get(3)?;
     let data: String = r.get(6)?;
-    Ok(Record {
+    let mut record = Record {
         kind: col_enum(r, 1)?,
         objective_id: r.get(2)?,
         key: key.unwrap_or_default(),
@@ -26,7 +26,9 @@ fn scan_record(r: &Row<'_>) -> Result<Record> {
         updated_at: col_time(r, 8)?,
         updated_by: r.get(9)?,
         id,
-    })
+    };
+    record.normalize_legacy_candidate();
+    Ok(record)
 }
 
 /// Empty (`null`) data is stored as `{}`.
@@ -38,13 +40,14 @@ fn norm_data(data: &Value) -> Value {
     }
 }
 
-const REVISION_COLS: &str = "record_id, rev, state, data, actor, request_id, event_seq, created_at";
+const SELECT_REVISIONS: &str = "SELECT v.record_id, v.rev, v.state, v.data, v.actor, v.request_id,
+    v.event_seq, v.created_at, r.kind FROM revisions v JOIN records r ON v.record_id = r.id";
 
 fn scan_revision(r: &Row<'_>) -> Result<Revision> {
     let record_id: String = r.get(0)?;
     let rev: i64 = r.get(1)?;
     let data: String = r.get(3)?;
-    Ok(Revision {
+    let mut revision = Revision {
         state: r.get(2)?,
         data: parse_json(&data, &format!("revision {record_id}@{rev} data"))?,
         actor: r.get(4)?,
@@ -53,7 +56,14 @@ fn scan_revision(r: &Row<'_>) -> Result<Revision> {
         created_at: col_time(r, 7)?,
         record_id,
         rev,
-    })
+    };
+    if col_enum::<Kind>(r, 8)? == Kind::Candidate {
+        accord_core::record::Candidate::normalize_legacy_build(
+            &mut revision.state,
+            &mut revision.data,
+        );
+    }
+    Ok(revision)
 }
 
 impl ReadTx<'_> {
@@ -119,7 +129,7 @@ impl ReadTx<'_> {
     /// not exist).
     pub fn revisions(&self, record_id: &str) -> Result<Vec<Revision>> {
         self.query_all(
-            &format!("SELECT {REVISION_COLS} FROM revisions WHERE record_id = ?1 ORDER BY rev"),
+            &format!("{SELECT_REVISIONS} WHERE v.record_id = ?1 ORDER BY v.rev"),
             [record_id],
             scan_revision,
         )
@@ -128,7 +138,7 @@ impl ReadTx<'_> {
     /// Revision `rev` of record `id`, or [`StoreError::NotFound`].
     pub fn get_revision(&self, id: &str, rev: i64) -> Result<Revision> {
         self.query_one(
-            &format!("SELECT {REVISION_COLS} FROM revisions WHERE record_id = ?1 AND rev = ?2"),
+            &format!("{SELECT_REVISIONS} WHERE v.record_id = ?1 AND v.rev = ?2"),
             (id, rev),
             scan_revision,
         )?

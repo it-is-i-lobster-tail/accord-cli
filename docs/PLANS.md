@@ -133,7 +133,7 @@ more (see Custom phase kinds).
 | `breakdown` | work plan + tasks | work plan | the service creates one task covering every criterion |
 | `implement` | a commit per task | the task candidate | no code is produced; `integrate` and `verify` are invalid |
 | `integrate` | integration candidate | – | the service merges approved task commits itself; a conflict becomes a finding on the conflicting task |
-| `verify` | evidence per criterion | – | no evidence is recorded; `acceptance: evidence` is invalid |
+| `verify` | evidence per criterion and an accepted final report | – | no evidence is recorded; `acceptance: evidence` is invalid |
 
 - `check` absent: the author's result is accepted as submitted. The service
   records the approval itself, marked "no check in plan".
@@ -637,9 +637,19 @@ consultations and the manager were built):
 
 | value | the objective completes when |
 |---|---|
-| `evidence` | every required criterion has passing current evidence (needs a `verify` phase) |
+| `evidence` | the current candidate has an accepted final verification report and every required criterion has current passing evidence or an accepted exception |
 | `user` | all phases are done and the user accepts the result (a question) |
 | `none` | all phases are done |
+
+A plan that includes `verify` always requires the tester to submit
+`accord_complete_verification` (`verify.complete`), including when the list of
+required criteria is empty. The service validates any declared outputs against
+the verification checkout. The accepted report belongs to that candidate,
+commit, verification definition and set of active criterion revisions. Changes
+invalidate it. A retry can reuse current evidence and submit only the missing
+report. Exhaustion follows the normal job failure policy. Approval conditions
+are evaluated against the accepted outputs. An exception cannot waive the
+final report.
 
 Agents can never remove a criterion or accept an exception, in any plan.
 
@@ -654,7 +664,7 @@ Agents can never remove a criterion or accept an exception, in any plan.
 - `tools_deny` removes tools the role would otherwise get.
 - `skills` are resolved under `<data>/config/skills`; a missing skill is a
   validation error. Each skill's `SKILL.md` is delivered to the agent with
-  its instructions.
+  its instructions from the configuration commit recorded for the plan.
 - `profile` names entries of `profiles` in `config.json` (provider, model,
   effort). A list is a deterministic pick seeded by objective and subject,
   filtered by provider independence. `ask` raises a question. A map chooses
@@ -824,9 +834,10 @@ each difficulty, and save it.
 
 `accordd` serves a local web app at `/ui` on its loopback address, for
 editing everything in the configuration repository. `accord ui` prints a
-sign-in link that carries the user token in its `#fragment` (never sent to
-the server; the page moves it to session storage and clears the address bar);
-`accord ui --open` opens it in the browser.
+private sign-in link with a temporary editor credential in its `#fragment`.
+The page moves the credential to session storage and clears the address
+bar. Run `accord ui --open` to open a new link in the browser. It expires
+after at most one hour and becomes invalid on daemon restart.
 
 - Plans: list with validity and use; a structured editor (phases as an
   ordered list, agents, checks, human involvement, tools, skills, handoff)

@@ -147,6 +147,13 @@ fn build_failed_routes() {
     let j = h.run_until(JobKind::Integrate);
     h.run_job(&j).expect("integrate");
     let b = h.board();
+    let record = h.rec(&b.candidates()[0].rec.id);
+    let work = val(&b.work_view());
+    assert_eq!(record.data["build_result"], "fail");
+    assert_eq!(work["candidates"][0]["state"], "build_failed");
+    assert_eq!(work["candidates"][0]["build_command"], "make");
+    assert_eq!(work["candidates"][0]["build_result"], "fail");
+    assert_eq!(work["candidates"][0]["build_ran"], true);
     assert_eq!(b.findings().len(), 1);
     assert!(b.findings()[0].data.title.contains("Build failed"));
     assert_eq!(b.findings()[0].state, FindingState::Routed);

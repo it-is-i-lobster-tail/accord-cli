@@ -17,15 +17,20 @@ path = "src/main.rs"
 [dependencies]
 accord-core = { path = "../accord-core" }
 accord-mcp = { path = "../accord-mcp" }
+accord-config = { path = "../accord-config" }
+accord-store = { path = "../accord-store" }
+accord-worktree = { path = "../accord-worktree" }
+sha2.workspace = true
+hex.workspace = true
 clap = { version = "4.5", features = ["derive", "env"] }
 serde.workspace = true
 serde_json.workspace = true
 serde-saphyr.workspace = true
 tokio.workspace = true
 
+tempfile.workspace = true
+
 [dev-dependencies]
 accord-engine = { path = "../accord-engine" }
-accord-store = { path = "../accord-store" }
-tempfile.workspace = true
 tokio-util = "0.7"
 accordd = { path = "../accordd" }

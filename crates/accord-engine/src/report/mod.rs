@@ -250,7 +250,8 @@ pub(crate) fn report(inner: &Inner, who: &Identity, mut req: ReportRequest) -> R
     let actor = who.actor();
     let actor_s = actor.to_string();
     let hash = content_hash(&actor_s, &req);
-    inner.write(|tx| {
+    let action = crate::effects::Action::Report(who.clone(), req.clone());
+    inner.write_with_git(&req.objective_id,&action,|tx,git| {
         // 1. Authenticate.
         let agent = permission::resolve(tx, who)?;
         if let Some(a) = &agent {
@@ -315,6 +316,7 @@ pub(crate) fn report(inner: &Inner, who: &Identity, mut req: ReportRequest) -> R
                 .map_err(|e| with_change_index(e, i, ch.op))?;
         }
         let mut w = Wtx::new(inner, tx, req.request_id.clone(), actor.clone());
+        w.git=git;
         w.agent = agent.clone();
         resolve_objective(&mut w, &req)?;
         let mut blocking_here = Vec::new();
@@ -324,6 +326,9 @@ pub(crate) fn report(inner: &Inner, who: &Identity, mut req: ReportRequest) -> R
             // 4. Expected revisions, all checked before anything is applied.
             check_expected(&w, &req)?;
             gate_objective_state(&w)?;
+            if w.agent.is_some() {
+                w.authorize_repository()?;
+            }
             // An approve in an attempt that opened a blocking finding (here
             // or in an earlier report) is downgraded.
             if let Some(l) = &log {
@@ -369,6 +374,15 @@ pub(crate) fn report(inner: &Inner, who: &Identity, mut req: ReportRequest) -> R
                 };
                 validation::verify_complete(&b, who, &created)
                     .map_err(|e| with_change_index(e, i, Op::VerifyComplete))?;
+                let candidate = verifies.as_deref().and_then(|id| b.candidate_by_id(id))
+                    .ok_or_else(|| Error::gate("missing verification candidate"))?;
+                let phase = b.plan_phase(accord_plan::PhaseKind::Verify)
+                    .ok_or_else(|| Error::gate("missing verification phase"))?;
+                let key = b.verification_key(candidate).ok_or_else(|| Error::gate("missing verification inputs"))?;
+                w.store_published(&phase.id, |published| {
+                    published.service.insert(candidate.rec.id.clone(),
+                        serde_json::json!({"inputs": key, "request": req.request_id}));
+                })?;
             }
         }
         // The attempt log is written before advance runs: advance defers

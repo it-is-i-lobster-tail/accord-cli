@@ -40,7 +40,11 @@ async fn backup_holds_database_and_artifacts_together_and_restores() {
     let (d, _fe) = Daemon::start_with_fake(&sb, &[]).await;
     let c = d.api().await;
     let (obj, _) = c
-        .start_objective(&sb.repo(), "bk-obj", &["works end to end"])
+        .start_objective(
+            &sb.trusted_repo(&d.home).await,
+            "bk-obj",
+            &["works end to end"],
+        )
         .await;
     c.wait_completed(&obj, Duration::from_secs(90)).await;
     let note = c
@@ -209,7 +213,9 @@ async fn backup_during_writes_is_consistent() {
     let sb = Sandbox::new();
     let d = Daemon::start(&sb.home(), &["--no-scheduler"]).await;
     let api = d.api().await;
-    let (obj, _) = api.start_objective(&sb.repo(), "bkw-seed", &["seed"]).await;
+    let (obj, _) = api
+        .start_objective(&sb.trusted_repo(&d.home).await, "bkw-seed", &["seed"])
+        .await;
     let stop = Arc::new(AtomicBool::new(false));
     let mut hs = Vec::new();
     for w in 0..4 {

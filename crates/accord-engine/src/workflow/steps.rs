@@ -353,12 +353,22 @@ impl Wtx<'_, '_> {
         if live.is_empty() || super::jobs::candidate_matches_live(b) {
             return Ok(Step::Next);
         }
-        let Some(insp) = self.eng.inspector() else {
+        let Some(_) = self.eng.inspector() else {
             self.blocked =
                 "the plan has no integrate phase and the service has no workspace to merge in"
                     .to_owned();
             return Ok(Step::Stop);
         };
+        if let Err(e) = self.authorize_repository() {
+            if matches!(
+                e.code,
+                accord_core::Code::Forbidden | accord_core::Code::Invalid
+            ) {
+                self.pause_for_repository(&e.message)?;
+                return Ok(Step::Changed);
+            }
+            return Err(e);
+        }
         let ordered = crate::workflow::order_by_deps(&live);
         let od = b.objective_data().clone();
         let req = IntegrationRequest {
@@ -371,7 +381,10 @@ impl Wtx<'_, '_> {
                 .collect(),
         };
         let env = accord_core::config::verification_env_name(od.overrides.as_ref()).to_owned();
-        let outcome = match insp.integrate(&req) {
+        let outcome = match self
+            .git
+            .integrate(req, ordered.iter().map(|t| t.rec.rev).collect())?
+        {
             Ok(o) => o,
             Err(e) => {
                 self.blocked = format!("mechanical integration failed: {}", e.message);
@@ -403,15 +416,16 @@ impl Wtx<'_, '_> {
                     tasks: commits(None),
                     build_command: String::new(),
                     environment: env,
-                    build_result: accord_core::record::CheckResult::Pass,
+                    build_result: accord_core::record::BuildResult::Skipped,
                     build_log: None,
-                    notes: "merged by the service (the plan has no integrate phase)".into(),
+                    notes: "merged by the service; build skipped (the plan has no integrate phase)"
+                        .into(),
                 };
                 self.create(
                     &id,
                     Kind::Candidate,
                     "",
-                    CandidateState::Built.as_str(),
+                    CandidateState::Merged.as_str(),
                     &cand,
                     COORDINATOR,
                 )?;
@@ -428,7 +442,7 @@ impl Wtx<'_, '_> {
                     tasks: commits(Some(&task_id)),
                     build_command: String::new(),
                     environment: env,
-                    build_result: accord_core::record::CheckResult::Fail,
+                    build_result: accord_core::record::BuildResult::Skipped,
                     build_log: None,
                     notes: format!("merging task {task_id} conflicted"),
                 };
@@ -436,7 +450,7 @@ impl Wtx<'_, '_> {
                     &id,
                     Kind::Candidate,
                     "",
-                    CandidateState::BuildFailed.as_str(),
+                    CandidateState::MergeFailed.as_str(),
                     &cand,
                     COORDINATOR,
                 )?;

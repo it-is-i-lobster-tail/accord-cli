@@ -32,7 +32,7 @@ use time::OffsetDateTime;
 
 use super::steps::{NO_CHECK, NoAccord, Step};
 use super::{OPT_CONTINUE, retry_options};
-use crate::persona::AsgStatus;
+use crate::persona::{AsgStatus, Exclusion};
 use crate::report::attempt_log;
 use crate::wtx::{COORDINATOR, Wtx, to_value};
 
@@ -212,11 +212,11 @@ fn obj(pairs: Vec<(&str, Value)>) -> Value {
     Value::Object(m)
 }
 
-/// Whether a non-superseded candidate (built or build_failed) integrates
-/// exactly the live tasks at their current commits.
+/// A successful integration or an attempted build awaiting correction
+/// already covers this exact set of live commits.
 fn candidate_matches(b: &Board, live: &[&Task]) -> bool {
     b.candidates().iter().any(|c| {
-        c.state != CandidateState::Superseded
+        (b.candidate_integrated(c) || c.state == CandidateState::BuildFailed)
             && c.data.tasks.len() == live.len()
             && live.iter().all(|t| {
                 c.data
@@ -741,8 +741,9 @@ impl Wtx<'_, '_> {
                         subject_rev: t.rec.rev,
                         round: t.data.review_cycles,
                         key: format!(
-                            "review:{}:{}{}",
+                            "review:{}:{}:{}{}",
                             t.rec.id,
+                            t.rec.rev,
                             t.data.candidate_commit,
                             task_suffix(b, &t.rec.id)
                         ),
@@ -995,8 +996,10 @@ impl Wtx<'_, '_> {
             return Ok(Step::Wait);
         };
         let mut lacking = Vec::new();
-        let mut sigs = Vec::new();
-        let mut needed = false;
+        let Some(inputs) = b.verification_key(cc) else {
+            return Ok(Step::Wait);
+        };
+        let mut needed = b.verification_receipt(cc).is_none();
         for c in b.active_criteria() {
             if b.evidence_for(&c.rec.id)
                 .iter()
@@ -1005,7 +1008,6 @@ impl Wtx<'_, '_> {
                 continue;
             }
             lacking.push(c.rec.id.clone());
-            sigs.push(format!("{}@{}", c.rec.id, c.rec.rev));
             needed |= c.data.required;
         }
         if !needed {
@@ -1013,24 +1015,8 @@ impl Wtx<'_, '_> {
         }
         let (_, od) = self.objective()?;
         let env = accord_core::config::verification_env_name(od.overrides.as_ref()).to_owned();
-        // A live verify job for this candidate stays the wanted one while
-        // partial evidence of its attempts changes what is lacking: a retry
-        // covers the rest.
-        let key = b
-            .jobs()
-            .iter()
-            .find(|j| {
-                j.kind == JobKind::Verify
-                    && j.subject_id == cc.rec.id
-                    && matches!(
-                        j.state,
-                        JobState::Queued | JobState::Running | JobState::Waiting
-                    )
-            })
-            .map_or_else(
-                || format!("verify:{}:{}", cc.rec.id, ids::hash16(sigs.join(","))),
-                |j| j.dedupe_key.clone(),
-            );
+        // Partial results do not change the key. Input edits always create a new job.
+        let key = format!("verify:{}:{}", cc.rec.id, ids::hash16(&inputs));
         wants.push(Want {
             kind: JobKind::Verify,
             subject: cc.rec.id.clone(),
@@ -1044,6 +1030,16 @@ impl Wtx<'_, '_> {
                 ("candidate", to_value(&ref_of(&cc.rec))?),
                 ("commit", json!(cc.data.commit)),
                 ("criteria", json!(lacking)),
+                (
+                    "criterion_revisions",
+                    json!(
+                        b.active_criteria()
+                            .into_iter()
+                            .map(|c| (&c.rec.id, c.rec.rev))
+                            .collect::<std::collections::BTreeMap<_, _>>()
+                    ),
+                ),
+                ("verification_key", json!(inputs)),
                 ("environment", json!(env)),
             ]),
         });
@@ -1057,7 +1053,7 @@ impl Wtx<'_, '_> {
         let Some(imp_role) = self.role_for(b, JobKind::Implement, phase) else {
             return Ok(false);
         };
-        let imp = match self.ensure_assignment(b, &imp_role, &t.rec.id, "")? {
+        let imp = match self.ensure_assignment(b, &imp_role, &t.rec.id, &Exclusion::default())? {
             AsgStatus::Ready(a) => a,
             st => return Ok(st == AsgStatus::Asked),
         };
@@ -1067,9 +1063,9 @@ impl Wtx<'_, '_> {
                 .and_then(|p| p.check.as_ref())
                 .is_some_and(|c| c.independent_provider);
             let ex = if independent {
-                imp.provider.clone()
+                self.task_author_exclusion(b, &imp)?
             } else {
-                String::new()
+                Exclusion::default()
             };
             match self.ensure_assignment(b, &rev_role, &t.rec.id, &ex)? {
                 AsgStatus::Ready(_) => {}
@@ -1090,6 +1086,24 @@ impl Wtx<'_, '_> {
         // Cancel unwanted queued jobs first so a replacement can take their place.
         let jobs = self.tx.list_jobs(&self.obj_id)?;
         for j in &jobs {
+            // A user may reopen a task while its reviewer is still running.
+            // Revoke the stale claim before it can block the replacement.
+            if j.state == JobState::Running
+                && j.kind == JobKind::Review
+                && b.task_by_id(&j.subject_id)
+                    .is_none_or(|t| t.rec.rev != j.subject_rev)
+                && let Some(a) = self
+                    .tx
+                    .list_attempts_by_job(&j.id)?
+                    .into_iter()
+                    .max_by_key(|a| a.n)
+                && crate::report::attempt_log(self.rtx(), &a.id)?
+                    .terminal
+                    .is_none()
+            {
+                self.set_job_state(j.clone(), JobState::Cancelled, "review input superseded")?;
+                continue;
+            }
             // Manager jobs are the manager step's own (crate::manager).
             if matches!(j.state, JobState::Queued | JobState::Waiting)
                 && j.kind != JobKind::Manage
@@ -1104,7 +1118,37 @@ impl Wtx<'_, '_> {
             if Self::waits_for_supply(b, &wt) {
                 continue;
             }
-            if let Ok(j) = self.tx.get_job_by_dedupe_key(&wt.key) {
+            if let Ok(mut j) = self.tx.get_job_by_dedupe_key(&wt.key) {
+                if matches!(j.state, JobState::Queued | JobState::Cancelled)
+                    && crate::plan::is_checker(j.kind)
+                    && let Some(role) =
+                        self.role_for(b, j.kind, crate::plan::job_phase_id(j.input.as_ref()))
+                {
+                    let exclude = self.exclusion(b, &role, &wt.asg_subject);
+                    let prior = self.tx.get_assignment(&j.assignment_id)?;
+                    if prior.state != AssignmentState::Active
+                        || (!cfg.allow_same_provider
+                            && !exclude.allows(&prior.provider, b.assignment_family(&prior.id)))
+                    {
+                        match self.ensure_assignment(b, &role, &wt.asg_subject, &exclude)? {
+                            AsgStatus::Ready(next) => {
+                                self.tx.reassign_job(&j, &next.id)?;
+                                j.assignment_id = next.id.clone();
+                            }
+                            outcome => {
+                                if j.state == JobState::Queued {
+                                    self.set_job_state(
+                                        j,
+                                        JobState::Cancelled,
+                                        "waiting for an independent checker",
+                                    )?;
+                                }
+                                changed |= outcome == AsgStatus::Asked;
+                                continue;
+                            }
+                        }
+                    }
+                }
                 match j.state {
                     // A queued verify retry carries what is still lacking.
                     JobState::Queued
@@ -1125,7 +1169,10 @@ impl Wtx<'_, '_> {
                             if !fits {
                                 let ex = self.exclusion(b, &role, &wt.asg_subject);
                                 match self.ensure_assignment(b, &role, &wt.asg_subject, &ex)? {
-                                    AsgStatus::Ready(a) => j.assignment_id = a.id.clone(),
+                                    AsgStatus::Ready(a) => {
+                                        self.tx.reassign_job(&j, &a.id)?;
+                                        j.assignment_id = a.id.clone();
+                                    }
                                     AsgStatus::Asked => {
                                         changed = true;
                                         continue;
@@ -1171,7 +1218,10 @@ impl Wtx<'_, '_> {
                 continue;
             }
             let busy = jobs.iter().any(|o| {
-                o.state == JobState::Running && o.kind == wt.kind && o.subject_id == wt.subject
+                o.state == JobState::Running
+                    && o.kind == wt.kind
+                    && o.subject_id == wt.subject
+                    && (o.kind != JobKind::Review || o.subject_rev == wt.subject_rev)
             });
             if busy {
                 continue;

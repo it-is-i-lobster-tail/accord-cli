@@ -172,7 +172,7 @@ async fn journey(rig: &Rig, mut app: App) {
         before + 1,
         "[{t}] one commit per save"
     );
-    let repo = rig.sb.repo();
+    let repo = rig.sb.trusted_repo(&rig.home()).await;
     app.call("accord_save_project", json!({"project": {"name": "journey", "repo": repo, "plan": "journey-full", "notes": "System test project"}, "message": "Make the journey plan the default here", "via": "app"})).await.ok("save project");
     let proj = app.call("accord_get_project", json!({"repo": repo})).await;
     assert_eq!(

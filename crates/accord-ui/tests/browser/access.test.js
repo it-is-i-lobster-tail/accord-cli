@@ -147,7 +147,7 @@ async function lowContrast(page) {
   let browser = null;
   try {
     d = await H.startDaemon({ scheduler: false, fake: false });
-    browser = await chromium.launch();
+    browser = await chromium.launch({ executablePath: process.env.E2E_CHROMIUM_PATH });
     console.log(`accordd at ${d.base}`);
 
     // A normal plan and a long one, through the CLI.

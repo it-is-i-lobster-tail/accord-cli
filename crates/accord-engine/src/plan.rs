@@ -38,8 +38,10 @@ pub struct PlanSnapshot {
 
 /// A plan file change the user agreed to ("add and save to the plan" on an
 /// interface request).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SavePlan {
+    /// SHA-256 of the plan text before amendment.
+    pub expected: String,
     /// The plan name (`plans/<name>.yaml`).
     pub name: String,
     /// The new YAML.
@@ -50,8 +52,8 @@ pub struct SavePlan {
     pub message: String,
 }
 
-/// Supplies the plan configuration. Implementations are called inside a
-/// write transaction, so they should be quick.
+/// Supplies plan configuration. Reads during report validation should be quick.
+/// Plan writes run outside the SQLite writer and must tolerate replay.
 pub trait PlanSource: Send + Sync {
     /// The current plan configuration.
     fn loaded(&self) -> Result<PlanSnapshot>;
@@ -65,6 +67,11 @@ pub trait PlanSource: Send + Sync {
             return Ok(None);
         }
         Ok(snap.library.entry(name).map(|e| e.yaml.clone()))
+    }
+
+    /// The original skill for this objective, if this source has Git history.
+    fn skill_at(&self, _name: &str, _commit: &str) -> Result<Option<String>> {
+        Ok(None)
     }
 
     /// Commits a plan file; returns the new configuration commit. The
@@ -184,8 +191,20 @@ impl PlanSource for StaticPlanSource {
             )));
         }
         let mut saved = self.saved.write().unwrap_or_else(PoisonError::into_inner);
+        if let Some((commit, _)) = saved.iter().find(|(_, prior)| prior == req) {
+            return Ok(commit.clone());
+        }
         let commit = format!("static-{}", saved.len() + 1);
         let mut snap = self.snap.write().unwrap_or_else(PoisonError::into_inner);
+        if snap
+            .library
+            .entry(&req.name)
+            .map(|e| accord_core::ids::sha256_hex(&e.yaml))
+            .unwrap_or_default()
+            != req.expected
+        {
+            return Err(Error::conflict("plan changed; review the latest version"));
+        }
         snap.library.insert(entry);
         snap.commit.clone_from(&commit);
         saved.push((commit.clone(), req.clone()));
@@ -222,17 +241,40 @@ impl PlanSource for accord_config::ConfigRepo {
         }
     }
 
+    fn skill_at(&self, name: &str, commit: &str) -> Result<Option<String>> {
+        self.show(commit, &format!("skills/{name}/SKILL.md"))
+            .map(Some)
+    }
+
     /// Commits `plans/<name>.yaml` as the user's channel, with the message
     /// in the commit body.
     fn save_plan(&self, req: &SavePlan) -> Result<String> {
         let actor = accord_config::Actor::parse(&req.actor).unwrap_or(accord_config::Actor::User);
         let by = accord_config::ChangeBy::new(actor).with_message(req.message.clone());
-        let c = accord_config::ConfigRepo::save_plan(self, &req.name, &req.yaml, &by)?;
+        let path = format!("plans/{}.yaml", req.name);
+        // A crash may have happened after git commit but before the receipt.
+        // Reconcile by proposal identity AND exact bytes, not by name alone.
+        if let Some(c) = self.history(Some(&path), 1)?.first()
+            && c.message.contains(&req.message)
+            && self.show(&c.id, &path)? == req.yaml
+        {
+            return Ok(c.id.clone());
+        }
+        let c = accord_config::ConfigRepo::save_plan_checked(
+            self,
+            &req.name,
+            &req.yaml,
+            &by,
+            Some(&req.expected),
+        )?;
         Ok(c.commit)
     }
 }
 
 impl<T: PlanSource + ?Sized> PlanSource for Arc<T> {
+    fn skill_at(&self, name: &str, commit: &str) -> Result<Option<String>> {
+        (**self).skill_at(name, commit)
+    }
     fn loaded(&self) -> Result<PlanSnapshot> {
         (**self).loaded()
     }

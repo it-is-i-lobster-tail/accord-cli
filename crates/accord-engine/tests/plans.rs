@@ -9,6 +9,7 @@ use accord_core::record::{
     TaskState, Verdict,
 };
 use accord_core::{Code, Job, JobKind, JobState, Op, Persona};
+use accord_engine::OutcomeKind;
 use accord_engine::workflow::{
     MERGE_CONFLICT, NO_CHECK, OPT_ACCEPT_LATEST, OPT_ACCEPT_PROPOSAL, OPT_CONTINUE,
     OPT_PLAN_PREFIX, OPT_STOP,
@@ -125,6 +126,16 @@ fn builtin_full_end_to_end() {
     let ov = h.overview();
     assert_eq!(ov.plan.as_ref().map(|p| p.name.as_str()), Some("full"));
     assert_eq!(ov.plan_decisions.len(), 1);
+
+    let b = h.board();
+    let candidate = b.current_candidate().expect("built candidate");
+    let record = h.rec(&candidate.rec.id);
+    let work = val(&b.work_view());
+    assert_eq!(record.data["build_result"], "pass");
+    assert_eq!(work["candidates"][0]["state"], "built");
+    assert_eq!(work["candidates"][0]["build_command"], "make");
+    assert_eq!(work["candidates"][0]["build_result"], "pass");
+    assert_eq!(work["candidates"][0]["build_ran"], true);
 }
 
 #[test]
@@ -165,6 +176,43 @@ fn builtin_standard_end_to_end() {
     // The candidate is the service's mechanical merge.
     assert_eq!(b.candidates().len(), 1);
     assert_eq!(b.candidates()[0].rec.updated_by, "coordinator");
+}
+
+#[test]
+fn mechanical_merge_skips_the_build_and_waits_for_tester_report() {
+    let mut h = Harness::new("mechanical_merge_skips_the_build_and_waits_for_tester_report");
+    h.create_with(vec![], Some("standard"), None, None)
+        .expect("create");
+    let verify = h.run_until(JobKind::Verify);
+    let record = h.rec(&verify.subject_id);
+    assert_eq!(record.data["build_result"], "skipped");
+    assert_eq!(record.data["build_command"], "");
+    assert_eq!(record.state, "merged");
+    assert_eq!(job_input(&verify)["commit"], record.data["commit"]);
+
+    let work = val(&h.board().work_view());
+    assert_eq!(work["current_candidate_id"], verify.subject_id);
+    let candidate = &work["candidates"][0];
+    assert_eq!(candidate["state"], "merged");
+    assert_eq!(candidate["build_result"], "skipped");
+    assert_eq!(candidate["build_ran"], false);
+
+    let tester = h.claim(&verify.id);
+    let mut changes = verify_changes(&verify, &[]);
+    let complete = changes.pop().expect("verify.complete");
+    let error = want_code(h.report_as(&tester.who, vec![complete.clone()]), Code::Gate);
+    assert!(error.message.contains("verification is incomplete"));
+    h.report_as(&tester.who, changes).expect("tester evidence");
+    assert_eq!(h.obj_state().0, ObjectiveState::Active);
+    assert_eq!(h.overview().phase, Phase::Verification);
+    let b = h.board();
+    let candidate = b.current_candidate().expect("merged candidate");
+    assert!(b.verification_receipt(candidate).is_none());
+
+    h.report_as(&tester.who, vec![complete])
+        .expect("tester report");
+    h.finish(&tester, OutcomeKind::Succeeded, "", "");
+    assert_eq!(h.obj_state().0, ObjectiveState::Completed);
 }
 
 #[test]
@@ -383,10 +431,13 @@ fn mechanical_integration_conflict_routes_back() {
     h.run_job(&r).expect("review");
     let b = h.board();
     assert_eq!(b.candidates().len(), 1);
-    assert_eq!(
-        b.candidates()[0].state,
-        accord_core::record::CandidateState::BuildFailed
-    );
+    let record = h.rec(&b.candidates()[0].rec.id);
+    assert_eq!(record.state, "merge_failed");
+    assert_eq!(record.data["build_result"], "skipped");
+    let work = val(&b.work_view());
+    assert_eq!(work["candidates"][0]["state"], "merge_failed");
+    assert_eq!(work["candidates"][0]["build_result"], "skipped");
+    assert_eq!(work["candidates"][0]["build_ran"], false);
     let f = b
         .findings()
         .iter()

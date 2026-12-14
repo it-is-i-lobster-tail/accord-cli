@@ -51,8 +51,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use accord_core::Persona;
 use accord_core::record::{
-    ApprovalState, BaselineState, CandidateState, CriterionState, Kind, PlanState, Ref, TaskCommit,
-    TaskState, Verdict,
+    ApprovalState, BaselineState, BuildResult, CandidateState, CriterionState, Kind, PlanState,
+    Ref, TaskCommit, TaskState, Verdict,
 };
 
 use crate::board::{Approval, Baseline, Board, Candidate, Evidence, Plan, Task, by_round_desc};
@@ -386,7 +386,20 @@ impl Board {
 
     // ------------------------------------------------------------ candidate
 
-    /// Whether a candidate is in state built and its task list matches
+    /// Whether the integration outcome meets the plan's build requirement.
+    /// Verification can still target this candidate while corrective tasks
+    /// are underway, so this check does not compare the live task list.
+    pub fn candidate_integrated(&self, c: &Candidate) -> bool {
+        match (c.state, c.data.build_result) {
+            (CandidateState::Built, BuildResult::Pass) => true,
+            (CandidateState::Merged, BuildResult::Skipped) => self
+                .plan()
+                .is_some_and(|p| !p.has(accord_plan::PhaseKind::Integrate)),
+            _ => false,
+        }
+    }
+
+    /// Whether a candidate is integrated and its task list matches
     /// exactly the set of non-cancelled tasks, each of which is
     /// [`Board::task_approved`], listed once with commit equal to the task's
     /// current `candidate_commit` and `1 ≤ rev ≤` the task's current rev.
@@ -396,7 +409,10 @@ impl Board {
 
     /// [`Board::candidate_current`] with a human reason when not current.
     pub fn candidate_currency(&self, c: &Candidate) -> Result<(), String> {
-        if c.state != CandidateState::Built {
+        if !self.candidate_integrated(c) {
+            if c.state == CandidateState::Merged {
+                return Err("no passing build was recorded for the integration phase".into());
+            }
             return Err(format!("candidate is {}", c.state));
         }
         let mut listed: HashMap<&str, &TaskCommit> = HashMap::new();

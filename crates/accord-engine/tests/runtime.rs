@@ -547,10 +547,43 @@ fn pause_resume_cancel() {
         changes,
         ..Default::default()
     };
-    let e: Error = want_code(h.eng.report(&c.who, req), Code::Gate);
-    h.finish(&c, OutcomeKind::Rejected, &e.message, "gate");
+    assert_eq!(h.job(&j.id).state, JobState::Cancelled);
+    let e: Error = want_code(h.eng.report(&c.who, req), Code::Unauthorized);
+    h.finish(&c, OutcomeKind::Rejected, &e.message, "unauthorized");
     assert_eq!(h.job(&j.id).state, JobState::Cancelled);
     assert_eq!(h.obj_state().0, ObjectiveState::Cancelled);
+}
+
+#[test]
+fn an_objective_can_read_its_upload_but_quoting_the_digest_does_not_grant_access() {
+    let mut h = Harness::new("artifact_scope");
+    h.create(vec![]);
+    let first = h.claim(&h.queued()[0].id);
+    let artifact = h
+        .eng
+        .put_artifact(
+            &first.who,
+            PutArtifactRequest {
+                name: "private.txt".into(),
+                media_type: "text/plain".into(),
+                content: b"inside".to_vec(),
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        h.eng.get_artifact(&first.who, &artifact.sha256).unwrap(),
+        b"inside"
+    );
+    h.create(vec![crit(
+        &format!("Check digest {}", artifact.sha256),
+        true,
+    )]);
+    let second = h.claim(&h.queued()[0].id);
+    let err = h
+        .eng
+        .get_artifact(&second.who, &artifact.sha256)
+        .unwrap_err();
+    assert_eq!(err.code, Code::NotFound);
 }
 
 #[test]
@@ -604,4 +637,96 @@ fn status_backup_and_artifacts() {
         .expect("backups dir")
         .count();
     assert_eq!(ents, 2);
+}
+
+#[test]
+fn only_explicit_checkpoint_resume_rebinds_provider_launch_settings() {
+    let mut h = Harness::new("checkpoint_rebind");
+    h.create(vec![]);
+    let a = h.asg(&h.queued()[0].assignment_id);
+    let marker = format!("engine.restored.{}", h.obj);
+    let key = format!("engine.launch.{}", a.id);
+    let original = h.eng.query(|tx| Ok(tx.get_meta(&key)?)).unwrap();
+    h.must_user(vec![ch_nil(Op::ObjectivePause)]);
+    let p = h.cfg.providers.get_mut(&a.provider).unwrap();
+    p.binary = "/new/user/worker".into();
+    p.env.insert("MODEL_GATEWAY".into(), "new".into());
+    h.reopen();
+    h.must_user(vec![ch_nil(Op::ObjectiveResume)]);
+    assert_eq!(h.eng.query(|tx| Ok(tx.get_meta(&key)?)).unwrap(), original);
+    h.must_user(vec![ch_nil(Op::ObjectivePause)]);
+    h.store
+        .write(|tx| -> accord_store::Result<()> {
+            let mut row = tx.get_assignment(&a.id)?;
+            row.session_id = "old-machine-session".into();
+            tx.update_assignment(&row)?;
+            tx.set_meta(&marker, "paused")
+        })
+        .unwrap();
+    h.must_user(vec![ch_nil(Op::ObjectiveResume)]);
+    let updated = h.eng.query(|tx| Ok(tx.get_meta(&key)?)).unwrap();
+    assert_ne!(updated, original);
+    assert_eq!(
+        updated,
+        Some(accord_engine::persona::launch_fingerprint(&h.cfg, &a.profile).unwrap())
+    );
+    assert!(
+        h.eng
+            .query(|tx| Ok(tx.get_meta(&marker)?))
+            .unwrap()
+            .is_none()
+    );
+    assert!(h.asg(&a.id).session_id.is_empty());
+}
+
+#[test]
+fn checkpoint_resume_keeps_mismatched_or_unknown_identity_paused() {
+    for changed in [
+        "family", "provider", "profile", "model", "effort", "unknown",
+    ] {
+        let mut h = Harness::new("checkpoint_identity_mismatch");
+        h.create(vec![]);
+        let a = h.asg(&h.queued()[0].assignment_id);
+        h.must_user(vec![ch_nil(Op::ObjectivePause)]);
+        let marker = format!("engine.restored.{}", h.obj);
+        let key = format!("engine.launch.{}", a.id);
+        let fingerprint = h.eng.query(|tx| Ok(tx.get_meta(&key)?)).unwrap();
+        h.store
+            .write(|tx| -> accord_store::Result<()> {
+                tx.set_meta(&marker, "paused")?;
+                if changed == "unknown" {
+                    tx.remove_meta(&format!("engine.provider_kind.{}", a.id))?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        match changed {
+            "family" => {
+                h.cfg.providers.get_mut(&a.provider).unwrap().kind =
+                    accord_core::config::ProviderKind::Script
+            }
+            "provider" => h.cfg.profiles.get_mut(&a.profile).unwrap().provider = "unrelated".into(),
+            "profile" => {
+                h.cfg.profiles.remove(&a.profile);
+            }
+            "model" => h.cfg.profiles.get_mut(&a.profile).unwrap().model = "other".into(),
+            "effort" => h.cfg.profiles.get_mut(&a.profile).unwrap().effort = "other".into(),
+            _ => h.cfg.providers.get_mut(&a.provider).unwrap().binary = "/new/user/worker".into(),
+        }
+        h.reopen();
+        let err = h.user(vec![ch_nil(Op::ObjectiveResume)]).unwrap_err();
+        assert_eq!(err.code, Code::Gate, "{changed}");
+        assert!(err.message.contains(&a.id), "{changed}: {err}");
+        assert_eq!(h.obj_state().0, ObjectiveState::Paused);
+        assert!(
+            h.eng
+                .query(|tx| Ok(tx.get_meta(&marker)?))
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(
+            h.eng.query(|tx| Ok(tx.get_meta(&key)?)).unwrap(),
+            fingerprint
+        );
+    }
 }

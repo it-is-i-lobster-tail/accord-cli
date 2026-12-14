@@ -295,11 +295,12 @@ impl Wtx<'_, '_> {
         let Some(role) = self.role_for(b, JobKind::Select, None) else {
             return Ok(false);
         };
-        let asg = match self.ensure_assignment(b, &role, &o, "")? {
-            AsgStatus::Ready(a) => a,
-            AsgStatus::Asked => return Ok(true),
-            _ => return Ok(false),
-        };
+        let asg =
+            match self.ensure_assignment(b, &role, &o, &crate::persona::Exclusion::default())? {
+                AsgStatus::Ready(a) => a,
+                AsgStatus::Asked => return Ok(true),
+                _ => return Ok(false),
+            };
         let cfg = self.config()?;
         let now = self.now();
         let input = json!({

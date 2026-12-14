@@ -1,7 +1,7 @@
 //! Codex non-interactive mode. New session:
 //!
 //! ```text
-//! codex exec --color never -s <sandbox> --skip-git-repo-check -C <dir>
+//! codex exec --ignore-user-config --ignore-rules --color never -s <sandbox> --skip-git-repo-check -C <dir>
 //!   -c sandbox_mode="<sandbox>" -c approval_policy="never"
 //!   [-c sandbox_workspace_write.network_access=true|false] [-c web_search="live"]
 //!   [-m M] [-c model_reasoning_effort="E"]
@@ -48,9 +48,10 @@
 //! "output_tokens"}}, {"type":"turn.failed","error":{"message"}},
 //! {"type":"error","message"}.
 //!
-//! Not used: `--ignore-user-config` would stop the user's own MCP servers
-//! from config.toml being loaded too (Claude's --strict-mcp-config), but it
-//! also drops the user's model/provider settings.
+//! Worker launches skip the owner's config.toml and execpolicy rules on
+//! both new and resumed sessions. Disable automatic app, plugin, hook and
+//! skill MCP installation features. CODEX_HOME still supplies login and
+//! session storage. Explicit provider arguments are operator-controlled.
 //!
 //! Differences from Claude: Codex cannot choose the session ID of a new
 //! session (`RunResult::session_id` is the thread_id it assigns;
@@ -119,6 +120,16 @@ pub(crate) fn codex_args(cfg: &ProviderSpec, inv: &Invocation, last_msg: &str) -
     let sb = sandbox(inv.access);
     let mut a: Vec<String> = [
         "exec",
+        "--ignore-user-config",
+        "--ignore-rules",
+        "--disable",
+        "apps",
+        "--disable",
+        "plugins",
+        "--disable",
+        "hooks",
+        "--disable",
+        "skill_mcp_dependency_install",
         "--color",
         "never",
         "-s",
@@ -289,7 +300,11 @@ impl Provider for CodexProvider {
             .ok_or_else(|| ProviderError::Config("temp path is not UTF-8".into()))?;
         let token = inv.mcp.bearer_token.clone();
         let token_env = BTreeMap::from([(MCP_TOKEN_ENV.to_string(), token.clone())]);
-        let env = build_env(service_env(), &[&self.cfg.env, &inv.env, &token_env]);
+        let env = build_env(
+            &self.cfg.kind,
+            service_env(),
+            &[&self.cfg.env, &inv.env, &token_env],
+        );
 
         let stream = Arc::new(Mutex::new(CodexStream::default()));
         let s2 = stream.clone();
@@ -334,12 +349,29 @@ impl Provider for CodexProvider {
                 after: inv.timeout,
                 partial,
             }),
-            ProcEnd::Exited if pr.exit_code != 0 || st.turn_failed => Err(ProviderError::Exit {
-                code: pr.exit_code,
-                stderr_tail: redact(&pr.stderr_tail(), &[&token]),
-                message: redact(&st.err_msg, &[&token]),
-                partial,
-            }),
+            ProcEnd::Exited if pr.exit_code != 0 || st.turn_failed => {
+                let stderr_tail = redact(&pr.stderr_tail(), &[&token]);
+                let message = crate::isolation_flag_hint(
+                    &stderr_tail,
+                    "Codex CLI",
+                    &[
+                        "--ignore-user-config",
+                        "--ignore-rules",
+                        "--disable",
+                        "apps",
+                        "plugins",
+                        "hooks",
+                        "skill_mcp_dependency_install",
+                    ],
+                )
+                .unwrap_or_else(|| redact(&st.err_msg, &[&token]));
+                Err(ProviderError::Exit {
+                    code: pr.exit_code,
+                    stderr_tail,
+                    message,
+                    partial,
+                })
+            }
             ProcEnd::Exited => Ok(res),
         }
     }

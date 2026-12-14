@@ -4,10 +4,11 @@ A local coordinator that has AI coding agents (Claude Code, Codex) take an
 objective in one of your Git repositories through research, an independently
 challenged design, a plan, implementation with cross-provider review,
 integration and verification against your acceptance criteria. You direct it
-from an MCP app (Claude Desktop, Claude Code) or the `accord` CLI.
+from an MCP client such as Claude, Codex or Hermes, or the `accord` CLI.
 
-Scope: one user, one Mac, existing Git repositories. No team features, GUI,
-distributed execution, public service, or automatic push/publish/deploy.
+Accord runs locally for one developer. The CLI, MCP bridge and browser editor
+use the same local service. See the [release checks](docs/READINESS.md) for
+the target platforms and the evidence still needed before distribution.
 
 - `accordd` — the service: MCP over loopback HTTP, scheduler, SQLite workspace.
 - `accord` — the terminal client (an MCP client of `accordd`) and the stdio
@@ -18,8 +19,14 @@ unproven: [docs/GAPS.md](docs/GAPS.md).
 
 ## Build
 
+Clone the repository, check out the version you reviewed and use its pinned
+Rust toolchain. For direct installers, Homebrew and APT, see the
+[packaging guide](packaging/README.md). The packaging recipes produce local
+test artifacts. Public downloads and channels are pending qualification.
+
 ```sh
-cargo build --release        # target/release/accordd, target/release/accord
+cargo build --release --locked -p accord -p accordd --bins
+export PATH="$PWD/target/release:$PATH"
 ```
 
 Rust edition 2024; built and tested with Rust 1.97.0 (no minimum version is
@@ -27,18 +34,57 @@ declared; older toolchains are untested). Needs `git` at run time and a C
 compiler at build time (SQLite is compiled in via rusqlite's `bundled`
 feature). Workers need the `claude` and/or `codex` CLIs installed and logged in.
 
+Review the repository and provider configuration before granting trust.
+Worktrees separate edits. Code and workers can still access other files
+and services available to the current user.
+
 ## Run
 
 ```sh
-accordd                      # foreground; data in $ACCORD_HOME or the platform default
-accord service install       # macOS: user LaunchAgent (com.accord.accordd), starts at login
+accord doctor                # local checks before startup
+accordd                      # foreground, keep this terminal open
+# In another terminal with the same PATH and ACCORD_HOME
 accord status
+accord doctor --repo ~/src/app
 ```
 
 `accordd` listens on `127.0.0.1:7337` (or a free port if taken) and writes the
 actual URL to `<data>/endpoint.json`; the user bearer token is
-`<data>/user.token` (0600). Data directory: `~/Library/Application
-Support/Accord` on macOS, `~/.local/share/accord` elsewhere, or `$ACCORD_HOME`.
+`<data>/user.token` (0600). The default data directory is
+`~/Library/Application Support/Accord` on macOS or `$XDG_DATA_HOME/accord`
+on Linux and WSL, falling back to `~/.local/share/accord`. Set
+`$ACCORD_HOME` to override it.
+
+For automatic startup, stop the foreground daemon first. Use
+`accord service install` for a per-user LaunchAgent on macOS or a systemd
+user service on Linux. Inspect with `accord service status` and remove
+with `accord service uninstall`. On WSL 2 and Linux without an active
+systemd user manager, use the foreground command. Installing the binaries
+does not register a service. The [operations guide](docs/OPERATIONS.md)
+covers service paths, diagnostic limits, upgrade and rollback.
+
+## Approve a repository
+
+In a local terminal, use the same Accord home as the daemon. Inspect the
+checkout first, including hooks and any setup or build commands. Run the
+grant command only if you agree to execute code from that repository.
+
+```sh
+accord trust status ~/src/app
+accord trust grant ~/src/app
+```
+
+The grant belongs to this checkout and its Git metadata. A saved project,
+an MCP request and a restored database cannot grant trust. After moving or
+replacing a repository, inspect it again before granting access.
+To withdraw access, use `accord trust revoke ~/src/app`. Stop active work
+before revocation if a worker is already running.
+
+On Windows 11, run Accord inside WSL 2. Keep the checkout, Git metadata
+and Accord home on Linux storage, for example under your Linux home.
+Windows-mounted paths are unsupported, including through symlinks.
+Clone the project into a directory like `~/src` inside the distribution
+and grant that checkout separately. Preserve any edits in the original.
 
 ## Connect an app
 
@@ -53,12 +99,28 @@ Support/Accord` on macOS, `~/.local/share/accord` elsewhere, or `$ACCORD_HOME`.
   ```
 
   or `claude mcp add accord --scope user -- /path/to/accord mcp`.
-- **Hosts that take a URL** — `http://127.0.0.1:<port>/mcp` with header
-  `Authorization: Bearer <contents of user.token>` (`--show-token` includes
-  it). The URL changes if `accordd` had to pick another port.
-- **ChatGPT, mobile apps** — need a public HTTPS URL: run a tunnel you control
-  in front of the port and start `accordd --allow-host <tunnel host>
-  --allow-origin <app origin>`. Unverified; see docs/GAPS.md.
+- **Codex** — use the generated `codex mcp add` command.
+- **Hermes** — merge the generated `mcp_servers.accord` entry into
+  `config.yaml` without replacing the other servers.
+- **Windows clients** — inside the intended distribution run
+  `accord connect --wsl-distro Debian --wsl-user dev`, supplying the
+  actual distribution and Linux user. Use the `windows_stdio` command
+  and argument array as one MCP server. Keep the token inside WSL.
+- **Hosts that take a URL** — use the loopback MCP URL from `accord connect`.
+  Run `accord client issue my-app` locally and store the returned token in
+  the trusted app's private settings as `Authorization: Bearer <token>`.
+  Reissue that name to rotate it or run `accord client revoke my-app` to
+  disable it. All named clients have full user MCP privileges. The URL
+  changes if `accordd` has to pick another port.
+- **Remote sessions** — use the remote controls of your local harness where
+  supported. Keep Accord on loopback and keep its owner token private.
+  Check the board and pending questions if notifications are unavailable.
+
+When your harness accepts skills, use the optional
+[Accord manager skill](skills/accord-manager/SKILL.md) from the checkout
+to follow an objective in its originating conversation. It describes
+ticket replay and alert delivery for hosts that support background tasks.
+`accord skill install` continues to install the plan authoring skill.
 
 Every connected app gets the same user tools: objectives, the board,
 questions, and the plan configuration tools (see [Plans](#plans)).
@@ -82,6 +144,13 @@ agents' questions. Main tools and the same operations in the terminal:
 | `accord_control` | `accord objective pause\|resume\|cancel <obj>`, `accord retry --objective <obj> <job>` |
 | `accord_activity`, `accord_events` | `accord activity <obj>`, `accord events --consumer me --wait 30` |
 | `accord_backup` | `accord backup [dir]` |
+| Local, offline recovery | `accord checkpoint create DIR`, `accord checkpoint inspect DIR`, `accord checkpoint restore DIR --project OLD=NEW` |
+
+`accord backup` saves database history and indexed artifacts online.
+An offline checkpoint adds portable configuration, its history and
+in-progress task and integration work. Original projects and credentials
+remain separate. Protect the files as private source code and review the
+[recovery rehearsal](docs/READINESS.md#recovery-rehearsal) before relying on them.
 
 Output is JSON (`--pretty` for tables). Mutating commands take `--request-id`
 (generated and printed when absent); reuse it only to retry the identical call.
@@ -128,9 +197,10 @@ phases:
 ```
 
 **Web editor.** `accord ui` prints `http://127.0.0.1:<port>/ui/#token=…`;
-`accord ui --open` opens it. The link carries your user token in the URL
-fragment (not sent to the server): anyone with it can change your
-configuration, so do not share it. The editor has form and YAML views kept in
+`accord ui --open` opens it. The link carries a private editor credential
+that expires within an hour or when the service restarts. Anyone with the
+link can change configuration while it is valid. Open a new link to sign
+in again. The editor has form and YAML views kept in
 step, live validation, a per-difficulty preview, per-project editing and
 History with one-click rollback.
 
@@ -201,14 +271,18 @@ without interrupting anyone; a plan can let it do more (`manager.can`).
   question), escalations and answers (`record.updated`), so an app can
   wait instead of polling. Plans bound agents' interface requests with
   `max_interface_requests` (default 3 per phase).
+- For harness alerts use `important_only: true` or
+  `accord events --important --consumer SESSION --objective ID --wait 30`.
+  Follow the [delivery procedure](docs/OPERATIONS.md#manager-and-notifications)
+  to acknowledge each page after delivery and recover missed alerts.
 
 Workers are MCP clients of `accordd` with a per-attempt token; only their tool
 calls count, and each job ends with exactly one accepted terminal call.
-An objective is **ready** only with a current approved design and plan, every
-task approved at its exact commit, a current built candidate, current passing
-evidence for every required criterion, no blocking finding and no open
-question. Agreement never overrides a failing check; only you change criteria
-or accept named exceptions. Work stays on local `accord/...` branches and
+Readiness follows the selected plan. Merging changes records a merge
+outcome. If no build ran, the build result is `skipped`. A configured
+verification phase needs its own current evidence. Quick acceptance
+does not certify omitted checks. Only you change criteria or accept named
+exceptions. Work stays on local `accord/...` branches and
 worktrees under the data directory; your checkout is not modified and nothing
 is pushed.
 
@@ -223,15 +297,36 @@ the plan (an old `roles` entry is ignored). Objectives can override only
 limits and the verification environment. A `script` provider runs any executable as a worker;
 the test suites use it.
 
+Each `verify` phase needs an accepted final verification report for the
+current candidate. Passing evidence alone leaves the phase open. A retry can
+reuse current evidence and submit just the required report and outputs.
+Plans without verification keep their configured acceptance rules.
+
 ## Test
 
 ```sh
-cargo test --workspace
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo build --workspace --bins --locked
+cargo test --workspace --locked
+cargo build --workspace --release --bins --locked
+node scripts/check-recovery.mjs
+cd crates/accord-ui/tests/browser
+npm ci
+npx playwright install chromium
+npm test
+ACCORD_TEST_PROFILE=release npm test
 ```
 
 Unit, engine, scheduler and black-box suites (real `accordd`/`accord`
-processes, fake script workers). Opt-in, against real CLIs:
+processes, fake script workers). The following checks use installed CLIs
+and run only when requested.
 
+- `python3 -B scripts/check-codex.py --bin-dir target/release` exercises a
+  Codex app-server thread with temporary settings. Build all workspace
+  binaries first. It uses the test-only worker to check trust, replay a
+  creation receipt and recover a manager ticket and events after a restart.
+  This check makes no model calls.
 - `ACCORD_TEST_CLAUDE_CLI=1 cargo test -p accord-mcp --test claude_cli` —
   Claude Code connects and lists tools; no model call.
 - `ACCORD_LIVE_CLAUDE=1 cargo test -p accord-systest --test live_claude -- --nocapture`

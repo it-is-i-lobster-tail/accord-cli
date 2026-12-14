@@ -66,8 +66,12 @@ async fn a_worker_sees_and_can_call_no_authoring_tool() {
     let (d, fe) = Daemon::start_with_fake(&sb, &[]).await;
     fe.set_control(&json!({"hang_kinds": ["research"], "dump_token": true}));
     let user = d.api().await;
-    user.start_objective(&sb.repo(), "cfg-worker", &["a criterion"])
-        .await;
+    user.start_objective(
+        &sb.trusted_repo(&d.home).await,
+        "cfg-worker",
+        &["a criterion"],
+    )
+    .await;
     wait_until(Duration::from_secs(30), "a worker token", || {
         let fe = &fe;
         async move {
@@ -168,6 +172,7 @@ async fn no_token_is_401_and_static_pages_hold_no_secret() {
     // /ui/api: every route and method without a valid token
     let routes = [
         ("GET", "/ui/api/session"),
+        ("POST", "/ui/api/session"),
         ("GET", "/ui/api/plans"),
         ("GET", "/ui/api/plans/full"),
         ("PUT", "/ui/api/plans/full"),
@@ -316,18 +321,7 @@ async fn no_token_is_401_and_static_pages_hold_no_secret() {
             "{p} leaked"
         );
     }
-    // the log at -v never has the token (a token in the fragment is never sent;
-    // authenticated calls above were made with it in the Authorization header)
-    let c = cli(&d.home, &["ui"]).await;
-    assert_eq!(c.code, 0, "{}", c.stderr);
-    assert!(
-        c.stdout.trim().ends_with(&format!("/ui/#token={tok}")),
-        "{}",
-        c.stdout
-    );
-    assert!(c.stdout.trim().starts_with("http://127.0.0.1:"));
-    assert!(!c.stdout.contains("?token") && c.stdout.matches('#').count() == 1);
-    assert!(!c.stderr.contains(&tok), "accord ui stderr leaks the token");
+    // Authenticated requests keep the owner token out of the verbose log.
     let log = d.log();
     assert!(!log.is_empty(), "-v should produce a log");
     assert!(
@@ -338,6 +332,97 @@ async fn no_token_is_401_and_static_pages_hold_no_secret() {
         !log.contains(&tok[..16]),
         "accordd -v log contains part of the token"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn editor_session_can_edit_but_cannot_mint_or_call_mcp_and_dies_on_restart() {
+    let sb = Sandbox::new();
+    let mut d = Daemon::start(&sb.home(), &["--no-scheduler", "-v"]).await;
+    let (addr, owner) = (d.addr(), d.token());
+    let session_path = "/ui/api/session";
+
+    let issued = ui(&d, "POST", session_path, Some(&owner), &[], None).await;
+    assert_eq!(issued.status, 200);
+    assert_eq!(issued.header("cache-control"), Some("no-store"));
+    let issued: Value = serde_json::from_str(&issued.body).expect("issuance response");
+    assert_eq!(issued["expires_in"], 3600);
+    let issued_token = issued["token"].as_str().expect("issued editor token");
+    assert!(!issued_token.is_empty() && issued_token != owner);
+
+    let output = cli(&d.home, &["ui"]).await;
+    assert_eq!(output.code, 0, "accord ui failed");
+    let session = output
+        .stdout
+        .trim()
+        .strip_prefix(&format!("http://{addr}/ui/#token="))
+        .expect("accord ui must print a loopback link with a token fragment");
+    assert!(
+        !session.is_empty()
+            && session
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'),
+        "expected a URL-safe editor token"
+    );
+    assert!(
+        session != issued_token,
+        "each issuance must use a new token"
+    );
+    assert!(
+        !output.stdout.contains(&owner),
+        "stdout leaked the owner token"
+    );
+    assert!(
+        !output.stderr.contains(&owner),
+        "stderr leaked the owner token"
+    );
+    assert!(
+        !output.stderr.contains(session),
+        "stderr leaked the editor token"
+    );
+
+    let r = ui(&d, "GET", session_path, Some(session), &[], None).await;
+    assert_eq!(r.status, 200, "editor sign-in failed");
+    let plan_path = "/ui/api/plans/editor-session";
+    let yaml = tiny_plan("editor-session", "saved through a scoped session");
+    let plan = json!({"yaml": yaml}).to_string();
+    let r = ui(&d, "PUT", plan_path, Some(session), &[], Some(&plan)).await;
+    assert_eq!(r.status, 200, "editor save failed: {}", r.body);
+    let r = ui(&d, "GET", plan_path, Some(&owner), &[], None).await;
+    assert_eq!(r.status, 200, "owner could not read the editor's save");
+    let saved: Value = serde_json::from_str(&r.body).expect("plan document");
+    assert_eq!(saved["yaml"], yaml);
+    let r = ui(&d, "POST", session_path, Some(session), &[], None).await;
+    assert_eq!(r.status, 403, "an editor token cannot mint a session");
+    let r = http::rpc(&addr, Some(session), "tools/list", json!({}), &[]).await;
+    assert_eq!(r.status, 401, "an editor token cannot authenticate to MCP");
+    let r = http::rpc(&addr, Some(&owner), "tools/list", json!({}), &[]).await;
+    assert_eq!(r.status, 200, "the owner can still authenticate to MCP");
+    let log = d.log();
+    assert!(!log.contains(session), "the daemon logged the editor token");
+    assert!(
+        !log.contains(issued_token),
+        "the daemon logged an issued token"
+    );
+
+    assert!(d.term(Duration::from_secs(10)).await.is_some());
+    d.restart(&["--no-scheduler"]).await;
+    for token in [session, issued_token] {
+        let r = ui(&d, "GET", session_path, Some(token), &[], None).await;
+        assert_eq!(r.status, 401, "editor tokens must expire on restart");
+        let r = ui(&d, "GET", plan_path, Some(token), &[], None).await;
+        assert_eq!(r.status, 401, "stale editor tokens must not read plans");
+    }
+    let r = ui(&d, "GET", plan_path, Some(&owner), &[], None).await;
+    assert_eq!(r.status, 200, "the owner can still read after restart");
+    let saved: Value = serde_json::from_str(&r.body).expect("restored plan document");
+    assert_eq!(saved["yaml"], yaml);
+    let r = ui(&d, "POST", session_path, Some(&owner), &[], None).await;
+    assert_eq!(r.status, 200, "the owner can mint a new editor session");
+    let fresh: Value = serde_json::from_str(&r.body).expect("fresh issuance response");
+    let fresh = fresh["token"].as_str().expect("fresh editor token");
+    assert!(fresh != session && fresh != issued_token);
+    let r = ui(&d, "GET", session_path, Some(fresh), &[], None).await;
+    assert_eq!(r.status, 200, "a fresh editor token works after restart");
 }
 
 // ------------------------------------------------------------------ origin
@@ -360,10 +445,15 @@ async fn ui_api_refuses_foreign_host_origin_and_cross_site_posts() {
         "169.254.169.254",
         &format!("127.0.0.1.evil.example:{port}"),
     ] {
-        for path in ["/ui/api/plans", "/ui/", "/ui/assets/app.js"] {
+        for (method, path) in [
+            ("GET", "/ui/api/plans"),
+            ("POST", "/ui/api/session"),
+            ("GET", "/ui/"),
+            ("GET", "/ui/assets/app.js"),
+        ] {
             let r = http::request(
                 &addr,
-                "GET",
+                method,
                 path,
                 Some(host),
                 &[("Authorization", &a)],
@@ -397,6 +487,7 @@ async fn ui_api_refuses_foreign_host_origin_and_cross_site_posts() {
     ] {
         for (m, p, b) in [
             ("GET", "/ui/api/plans", None),
+            ("POST", "/ui/api/session", None),
             ("PUT", "/ui/api/plans/csrf", Some(plan.as_str())),
             ("POST", "/ui/api/plans/validate", Some(plan.as_str())),
         ] {
@@ -892,16 +983,30 @@ async fn hostile_yaml_is_refused_cleanly() {
         }
         let _ = what;
     }
+    #[cfg(target_os = "macos")]
+    let rss_kib: u64 = {
+        let out = std::process::Command::new("/bin/ps")
+            .args(["-p", &d.pid().to_string(), "-o", "rss="])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        String::from_utf8(out.stdout)
+            .unwrap()
+            .trim()
+            .parse()
+            .expect("measure daemon RSS")
+    };
+    #[cfg(not(target_os = "macos"))]
     let rss_kib: u64 = std::fs::read_to_string(format!("/proc/{}/status", d.pid()))
         .unwrap_or_default()
         .lines()
         .find(|l| l.starts_with("VmHWM"))
         .and_then(|l| l.split_whitespace().nth(1))
         .and_then(|n| n.parse().ok())
-        .unwrap_or(0);
+        .expect("measure peak RSS");
     assert!(
-        rss_kib < 1_500_000,
-        "peak RSS of accordd after hostile YAML: {rss_kib} KiB"
+        rss_kib > 0 && rss_kib < 1_500_000,
+        "RSS of accordd after hostile YAML: {rss_kib} KiB"
     );
     assert!(d.alive());
     app.call("accord_status", json!({}))

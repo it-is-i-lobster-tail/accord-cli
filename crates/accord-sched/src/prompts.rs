@@ -18,7 +18,6 @@ use accord_provider::Access;
 
 use crate::context::JobContext;
 use crate::tools::{self, ToolSpec};
-use crate::workspace::tail;
 
 /// Builds `(system_prompt, prompt)` for the job.
 pub(crate) fn build(jc: &JobContext<'_>) -> (String, String) {
@@ -1359,11 +1358,8 @@ fn verify(jc: &JobContext<'_>) -> String {
     }
     b.section("Verification environment");
     b.line(format!("{}: {}", jc.ws.env_name, jc.ws.env_desc));
-    if !jc.ws.setup_log.is_empty() {
-        b.line(format!(
-            "Setup already run:\n```\n{}\n```",
-            tail(&jc.ws.setup_log, 4000)
-        ));
+    if !jc.ws.setup.is_empty() {
+        b.line("Environment setup completed.");
     }
     b.user_answers(jc, "", &[], true);
     b.finish(jc)

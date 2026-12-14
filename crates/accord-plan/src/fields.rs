@@ -260,6 +260,22 @@ impl FieldSpec {
         }
     }
 
+    /// Decode and check an editor's JSON field declaration, keeping nested diagnostic paths.
+    pub fn check_declaration(value: &Value, path: &str) -> Vec<Problem> {
+        match serde_path_to_error::deserialize::<_, FieldSpec>(value) {
+            Ok(spec) => spec.check(path),
+            Err(err) => {
+                let at = err.path().to_string();
+                let at = if at == "." {
+                    path.to_owned()
+                } else {
+                    join_path(path, &at)
+                };
+                vec![Problem::new(at, err.inner().to_string())]
+            }
+        }
+    }
+
     /// Every problem of the declaration itself, at `path`: constraints that
     /// do not apply to the type, missing `values` / `of` / `fields`, empty
     /// or repeated enum values, `min > max`, a `pattern` that does not

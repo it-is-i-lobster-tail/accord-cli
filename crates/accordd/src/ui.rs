@@ -8,20 +8,21 @@
 //! same shape as the file), and plans carry `agent_order`, the order of
 //! `agents` in the YAML.
 
-use std::sync::{Arc, Mutex, PoisonError};
+use std::{
+    collections::VecDeque,
+    sync::{Arc, Mutex, PoisonError},
+    time::{Duration, Instant, SystemTime},
+};
 
 use accord_config::{Actor, ChangeBy, ConfigRepo, SyncReport};
-use accord_core::{Code, Config, Error};
-use accord_plan::{
-    Approve, BuiltinOutputs, NoAccordChain, PhaseKind, Produces, ProjectSpec, ResolvedProfile,
-    TalkTarget,
-};
+use accord_core::{Code, Config, Error, ids};
+use accord_plan::ProjectSpec;
 use accord_ui::{
     BackendError, BackendResult, ChangeNote, Commit, CommitDiff, ConfigBackend, ConfigStatus,
-    Corrections, Difficulty, Document, FileProblems, HumanRule, NoAccord, NoAccordStep,
-    OutsideEdit, PhaseOutputs, PhaseSummary, PlanSource, PlanSummary, Preview, PreviewRequest,
-    Problem, ProfileInfo, ResolvedAgent, ResolvedCheck, ResolvedManager, ResolvedPhase,
-    ResolvedPlan, Saved, Schemas, Skill, SkillSummary, TalkTo, UiAuth, Validation,
+    Document, FileProblems, OutsideEdit, PhaseSummary, PlanSource, PlanSummary, Preview,
+    PreviewLimits, PreviewRequest, ProfileInfo, Saved, Schemas, Skill, SkillSummary, UiAuth,
+    Validation,
+    validate::{problems, validation},
 };
 use async_trait::async_trait;
 use serde_json::Value;
@@ -30,6 +31,62 @@ use serde_json::Value;
 const HISTORY_LIMIT: usize = 500;
 /// How many recent outside edits the status keeps.
 const RECENT_OUTSIDE_EDITS: usize = 5;
+const SESSION_LIFETIME: Duration = Duration::from_secs(3600);
+const MAX_SESSIONS: usize = 64;
+
+#[derive(Clone, Copy)]
+struct SessionTime {
+    wall: SystemTime,
+    monotonic: Instant,
+}
+
+impl SessionTime {
+    fn now() -> Self {
+        Self {
+            wall: SystemTime::now(),
+            monotonic: Instant::now(),
+        }
+    }
+
+    fn valid_at(self, now: Self) -> bool {
+        // Wall time includes sleep. The monotonic limit still applies if the
+        // clock is set back, and a date before issuance invalidates the token.
+        now.monotonic.duration_since(self.monotonic) < SESSION_LIFETIME
+            && now
+                .wall
+                .duration_since(self.wall)
+                .is_ok_and(|age| age < SESSION_LIFETIME)
+    }
+}
+
+/// Owned by one running UI router. Only digests and issue times live
+/// here. The MCP service has its own verifier.
+#[derive(Default)]
+struct EditorSessions {
+    active: VecDeque<(String, SessionTime)>,
+}
+
+impl EditorSessions {
+    fn issue(&mut self, now: SessionTime) -> String {
+        self.active.retain(|(_, issued)| issued.valid_at(now));
+        if self.active.len() >= MAX_SESSIONS {
+            self.active.pop_front();
+        }
+        let token = format!("ui_{}", ids::new_token());
+        self.active.push_back((ids::token_hash(&token), now));
+        token
+    }
+
+    fn accepts(&mut self, token: &str, now: SessionTime) -> bool {
+        if token.len() != 67 || !token.starts_with("ui_") {
+            return false;
+        }
+        self.active.retain(|(_, issued)| issued.valid_at(now));
+        self.active
+            .iter()
+            .any(|(digest, _)| ids::token_matches(token, digest))
+    }
+}
 
 /// The web editor's router for `repo`, authenticated with `user_token`
 /// (constant-time comparison) and accepting the extra Host and Origin
@@ -43,7 +100,29 @@ pub fn router(
     start_sync: Option<SyncReport>,
 ) -> axum::Router {
     let backend = Arc::new(RepoBackend::new(repo, config, start_sync));
-    let mut auth = UiAuth::single_token(user_token, "user");
+    let owner_hash = ids::token_hash(&user_token);
+    let sessions = Arc::new(Mutex::new(EditorSessions::default()));
+    let mut auth = UiAuth::new({
+        let owner_hash = owner_hash.clone();
+        let sessions = Arc::clone(&sessions);
+        move |token| {
+            (ids::token_matches(token, &owner_hash)
+                || sessions
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .accepts(token, SessionTime::now()))
+            .then(|| "user".to_owned())
+        }
+    })
+    .with_session_issuer(move |token| {
+        ids::token_matches(token, &owner_hash).then(|| {
+            let fresh = sessions
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .issue(SessionTime::now());
+            (fresh, SESSION_LIFETIME.as_secs())
+        })
+    });
     for h in allowed_hosts {
         auth = auth.allow_host(h.clone());
     }
@@ -58,7 +137,7 @@ pub struct RepoBackend {
     repo: ConfigRepo,
     /// Service round limits, shown where a check has no `max_rounds`:
     /// design, plan, review cycles, corrections.
-    limits: (u32, u32, u32, u32),
+    limits: PreviewLimits,
     recent: Arc<Mutex<Vec<OutsideEdit>>>,
 }
 
@@ -72,24 +151,6 @@ impl std::fmt::Debug for RepoBackend {
 
 fn limit(v: i64) -> u32 {
     u32::try_from(v).unwrap_or(0)
-}
-
-fn problem(p: &accord_plan::Problem, yaml: Option<&str>) -> Problem {
-    let mut out = Problem::new(p.path.clone(), p.message.clone());
-    out.line = p.line.and_then(|l| u32::try_from(l).ok());
-    out.column = p.column.and_then(|c| u32::try_from(c).ok());
-    if out.line.is_none()
-        && !p.path.is_empty()
-        && let Some((l, c)) = yaml.and_then(|y| accord_ui::validate::locate(y, &p.path))
-    {
-        out.line = Some(l);
-        out.column = Some(c);
-    }
-    out
-}
-
-fn problems(ps: &[accord_plan::Problem], yaml: Option<&str>) -> Vec<Problem> {
-    ps.iter().map(|p| problem(p, yaml)).collect()
 }
 
 fn file_problems(fps: &[accord_config::FileProblems]) -> Vec<FileProblems> {
@@ -163,101 +224,6 @@ fn saved(c: &accord_config::Committed) -> Saved {
     }
 }
 
-fn difficulty(d: accord_plan::Difficulty) -> Difficulty {
-    match d {
-        accord_plan::Difficulty::Trivial => Difficulty::Trivial,
-        accord_plan::Difficulty::Small => Difficulty::Small,
-        accord_plan::Difficulty::Medium => Difficulty::Medium,
-        accord_plan::Difficulty::Large => Difficulty::Large,
-    }
-}
-
-/// A value in its JSON form (`Null` if it cannot be written, which plain
-/// plan types never are).
-macro_rules! json {
-    ($v:expr) => {
-        serde_json::to_value($v).unwrap_or(Value::Null)
-    };
-}
-
-/// A map of field declarations as a JSON object.
-macro_rules! object {
-    ($v:expr) => {
-        match serde_json::to_value($v) {
-            Ok(Value::Object(m)) => m,
-            _ => serde_json::Map::new(),
-        }
-    };
-}
-
-fn step(s: &accord_plan::NoAccordStep) -> NoAccordStep {
-    match s {
-        accord_plan::NoAccordStep::Consult(t) => {
-            NoAccordStep::consult(t.phase().unwrap_or(accord_plan::MANAGER))
-        }
-        other => NoAccordStep::terminal(&other.to_string()),
-    }
-}
-
-/// The effective chain, and the written steps it passes over.
-fn no_accord(written: Option<&NoAccordChain>, effective: Option<NoAccordChain>) -> NoAccord {
-    let effective = effective.unwrap_or_default();
-    NoAccord {
-        steps: effective.steps().iter().map(step).collect(),
-        passed_over: written
-            .map(|w| {
-                w.steps()
-                    .iter()
-                    .filter(|s| !effective.steps().contains(s))
-                    .map(step)
-                    .collect()
-            })
-            .unwrap_or_default(),
-    }
-}
-
-fn builtin_json(b: &BuiltinOutputs) -> Value {
-    serde_json::json!({ "scope": b.scope.to_string(), "fields": object!(&b.fields) })
-}
-
-/// What each kind publishes itself (see [`Schemas::builtin_outputs`]).
-fn builtin_outputs() -> Value {
-    let kinds: serde_json::Map<String, Value> = PhaseKind::ALL
-        .iter()
-        .map(|k| {
-            (
-                k.to_string(),
-                builtin_json(&accord_plan::builtin_outputs(*k)),
-            )
-        })
-        .collect();
-    let produces: serde_json::Map<String, Value> = Produces::ALL
-        .iter()
-        .map(|p| {
-            (
-                p.to_string(),
-                builtin_json(&accord_plan::custom_builtin_outputs(*p)),
-            )
-        })
-        .collect();
-    serde_json::json!({ "kinds": kinds, "produces": produces })
-}
-
-fn agent(a: &accord_plan::ResolvedAgent) -> ResolvedAgent {
-    let (selection, profiles) = match &a.profile {
-        ResolvedProfile::Fixed(p) => ("fixed", vec![p.clone()]),
-        ResolvedProfile::OneOf(v) => ("pick", v.clone()),
-        ResolvedProfile::Ask => ("ask", Vec::new()),
-    };
-    ResolvedAgent {
-        name: a.name.clone(),
-        selection: selection.into(),
-        profiles,
-        tools: a.tools.clone(),
-        skills: a.skills.clone(),
-    }
-}
-
 impl RepoBackend {
     /// A backend over `repo`; `start_sync` is what the start-up sync
     /// committed, reported by [`ConfigBackend::status`].
@@ -265,12 +231,12 @@ impl RepoBackend {
         let l = &config.limits;
         RepoBackend {
             repo,
-            limits: (
-                limit(l.max_design_rounds),
-                limit(l.max_plan_rounds),
-                limit(l.max_review_cycles),
-                limit(l.max_correction_rounds),
-            ),
+            limits: PreviewLimits {
+                design: limit(l.max_design_rounds),
+                breakdown: limit(l.max_plan_rounds),
+                review: limit(l.max_review_cycles),
+                correction: limit(l.max_correction_rounds),
+            },
             recent: Arc::new(Mutex::new(start_sync.iter().map(outside).collect())),
         }
     }
@@ -302,139 +268,6 @@ impl RepoBackend {
         .map_err(|e| BackendError::Internal(format!("configuration task failed: {e}")))?
     }
 
-    /// The check's round limit: the plan's, else the configured limit of
-    /// the phase's kind (custom documents count like design rounds, custom
-    /// changes like review cycles).
-    fn max_rounds(&self, phase: &accord_plan::ResolvedPhase, given: Option<u32>) -> u32 {
-        given.unwrap_or(match phase.kind.builtin() {
-            Some(PhaseKind::Design) => self.limits.0,
-            Some(PhaseKind::Breakdown) => self.limits.1,
-            None if phase.is_document() => self.limits.0,
-            _ => self.limits.2,
-        })
-    }
-
-    fn resolved(&self, r: &accord_plan::ResolvedPlan) -> ResolvedPlan {
-        ResolvedPlan {
-            difficulty: difficulty(r.difficulty),
-            acceptance: r.acceptance.to_string(),
-            skipped: r.skipped.clone(),
-            phases: r.phases.iter().map(|p| self.phase(r, p)).collect(),
-            manager: ResolvedManager {
-                enabled: r.manager.enabled,
-                agent: r.manager.agent.as_ref().map(agent),
-                default_agent: r.manager.default_agent,
-                can: r.manager.can.iter().map(|v| json!(v)).collect(),
-                max_turns: r.manager.max_turns,
-            },
-        }
-    }
-
-    fn phase(
-        &self,
-        r: &accord_plan::ResolvedPlan,
-        p: &accord_plan::ResolvedPhase,
-    ) -> ResolvedPhase {
-        let approve = if p.human_approve && p.human.approve == Approve::Never {
-            Approve::Always
-        } else {
-            p.human.approve
-        };
-        let builtin = p.builtin_outputs();
-        let inputs: Option<Vec<String>> = p
-            .handoff
-            .as_ref()
-            .map(|h| h.iter().map(ToString::to_string).collect());
-        let corrections = (p.on_no_accord.is_some()
-            || p.max_correction_rounds.is_some()
-            || p.kind == PhaseKind::Verify)
-            .then(|| Corrections {
-                max_rounds: p.max_correction_rounds.unwrap_or(self.limits.3),
-                no_accord: no_accord(p.on_no_accord.as_ref(), r.effective_no_accord(&p.id, true)),
-            });
-        ResolvedPhase {
-            id: p.id.clone(),
-            kind: p.kind.to_string(),
-            produces: p.custom.as_ref().map(|k| k.produces.to_string()),
-            agent: agent(&p.author),
-            check: p.check.as_ref().map(|c| {
-                let na = no_accord(Some(&c.on_no_accord), r.effective_no_accord(&p.id, false));
-                ResolvedCheck {
-                    agent: agent(&c.agent),
-                    independent_provider: c.independent_provider,
-                    max_rounds: self.max_rounds(p, c.max_rounds),
-                    on_no_accord: na
-                        .steps
-                        .iter()
-                        .map(NoAccordStep::label)
-                        .collect::<Vec<_>>()
-                        .join(", "),
-                    no_accord: na,
-                }
-            }),
-            human_approve: approve == Approve::Always,
-            human: HumanRule {
-                approve: approve.to_string(),
-                when: p.human.when.iter().map(|v| json!(v)).collect(),
-                manager_approves: approve != Approve::Never && r.manager.may_approve_phase(&p.id),
-            },
-            handoff: inputs
-                .clone()
-                .unwrap_or_else(|| vec!["(default for the kind)".to_owned()]),
-            inputs,
-            outputs: PhaseOutputs {
-                scope: p.outputs.scope.to_string(),
-                declared: object!(&p.outputs.declared),
-                builtin_scope: builtin.scope.to_string(),
-                builtin: object!(&builtin.fields),
-            },
-            talk_to: p
-                .talk_to
-                .iter()
-                .map(|t| TalkTo {
-                    phase: match &t.target {
-                        TalkTarget::Phase(id) => Some(id.clone()),
-                        TalkTarget::Human => None,
-                    },
-                    human: t.target == TalkTarget::Human,
-                    when: t.when.to_string(),
-                    max: t.max,
-                })
-                .collect(),
-            questions: p.questions.to_string(),
-            corrections,
-            max_interface_requests: p.max_interface_requests,
-        }
-    }
-
-    fn preview_of(
-        &self,
-        plan: String,
-        entries: &[accord_plan::PreviewEntry],
-        only: Option<Difficulty>,
-    ) -> Preview {
-        let mut probs: Vec<Problem> = Vec::new();
-        let mut resolved = Vec::new();
-        for e in entries {
-            if only.is_some_and(|d| d != difficulty(e.difficulty)) {
-                continue;
-            }
-            for p in problems(&e.problems, None) {
-                if !probs.contains(&p) {
-                    probs.push(p);
-                }
-            }
-            if let Some(r) = &e.resolved {
-                resolved.push(self.resolved(r));
-            }
-        }
-        Preview {
-            plan,
-            resolved,
-            problems: probs,
-        }
-    }
-
     fn document(d: &accord_config::Document) -> Document {
         Document {
             parsed: parsed(&d.yaml),
@@ -442,19 +275,6 @@ impl RepoBackend {
             yaml: d.yaml.clone(),
             exists: d.exists,
             agent_order: None,
-        }
-    }
-
-    fn validation(v: &accord_config::Validation, yaml: &str, plan: bool) -> Validation {
-        let parsed = parsed(yaml);
-        Validation {
-            agent_order: if plan && parsed.is_some() {
-                accord_ui::validate::agent_order(yaml)
-            } else {
-                None
-            },
-            parsed,
-            problems: problems(&v.problems, Some(yaml)),
         }
     }
 }
@@ -507,7 +327,7 @@ impl ConfigBackend for RepoBackend {
         let v = self
             .run(Some(y.clone()), move |r| r.validate_plan(&y, None))
             .await?;
-        Ok(Self::validation(&v, yaml, true))
+        Ok(validation(yaml, &v.problems, true))
     }
 
     async fn preview_plan(&self, req: PreviewRequest) -> BackendResult<Preview> {
@@ -530,7 +350,7 @@ impl ConfigBackend for RepoBackend {
                         problems: problems(&pv.problems, Some(&yaml)),
                     });
                 }
-                Ok(self.preview_of(plan, &pv.entries, req.difficulty))
+                Ok(self.limits.preview(plan, &pv.entries, req.difficulty))
             }
             (None, Some(name)) => {
                 let n = name.clone();
@@ -543,7 +363,7 @@ impl ConfigBackend for RepoBackend {
                         )
                     })
                     .await?;
-                Ok(self.preview_of(name, &entries, req.difficulty))
+                Ok(self.limits.preview(name, &entries, req.difficulty))
             }
             (None, None) => Err(BackendError::BadRequest("give yaml or name".into())),
         }
@@ -552,7 +372,9 @@ impl ConfigBackend for RepoBackend {
     async fn save_plan(&self, name: &str, yaml: &str, note: ChangeNote) -> BackendResult<Saved> {
         let (n, y, b) = (name.to_owned(), yaml.to_owned(), by(&note));
         let c = self
-            .run(Some(yaml.to_owned()), move |r| r.save_plan(&n, &y, &b))
+            .run(Some(yaml.to_owned()), move |r| {
+                r.save_plan_checked(&n, &y, &b, note.expected_sha256.as_deref())
+            })
             .await?;
         Ok(saved(&c))
     }
@@ -573,7 +395,7 @@ impl ConfigBackend for RepoBackend {
         let v = self
             .run(Some(y.clone()), move |r| r.validate_selector(&y))
             .await?;
-        Ok(Self::validation(&v, yaml, false))
+        Ok(validation(yaml, &v.problems, false))
     }
 
     async fn save_selector(&self, yaml: &str, note: ChangeNote) -> BackendResult<Saved> {
@@ -594,7 +416,7 @@ impl ConfigBackend for RepoBackend {
         let v = self
             .run(Some(y.clone()), move |r| r.validate_projects(&y))
             .await?;
-        Ok(Self::validation(&v, yaml, false))
+        Ok(validation(yaml, &v.problems, false))
     }
 
     async fn save_projects(&self, yaml: &str, note: ChangeNote) -> BackendResult<Saved> {
@@ -710,7 +532,7 @@ impl ConfigBackend for RepoBackend {
             selector: json(s.selector)?,
             projects: json(s.projects)?,
             guide: ConfigRepo::guide(),
-            builtin_outputs: builtin_outputs(),
+            builtin_outputs: accord_ui::fields::builtin_outputs(),
         })
     }
 
@@ -772,5 +594,60 @@ impl ConfigBackend for RepoBackend {
             problems: file_problems(&loaded.problems),
             outside_edits,
         })
+    }
+}
+
+#[cfg(test)]
+mod session_tests {
+    use super::*;
+
+    #[test]
+    fn expires_at_one_hour_on_either_clock_and_refuses_clock_rollback() {
+        let issued = SessionTime::now();
+        for expired in [
+            SessionTime {
+                wall: issued.wall + SESSION_LIFETIME,
+                ..issued
+            },
+            SessionTime {
+                monotonic: issued.monotonic + SESSION_LIFETIME,
+                ..issued
+            },
+            SessionTime {
+                wall: issued.wall - Duration::from_secs(1),
+                ..issued
+            },
+        ] {
+            let mut sessions = EditorSessions::default();
+            let token = sessions.issue(issued);
+            let almost = SESSION_LIFETIME - Duration::from_secs(1);
+            assert!(sessions.accepts(
+                &token,
+                SessionTime {
+                    wall: issued.wall + almost,
+                    monotonic: issued.monotonic + almost
+                }
+            ));
+            assert!(!sessions.accepts(&token, expired));
+            assert!(!sessions.accepts(&token, issued));
+        }
+    }
+
+    #[test]
+    fn evicts_oldest_session_and_cannot_reuse_token_on_another_router() {
+        let now = SessionTime::now();
+        let mut sessions = EditorSessions::default();
+        let first = sessions.issue(now);
+        let second = sessions.issue(now);
+        for _ in 2..MAX_SESSIONS {
+            sessions.issue(now);
+        }
+        assert!(sessions.accepts(&first, now));
+        let newest = sessions.issue(now);
+        assert_eq!(sessions.active.len(), MAX_SESSIONS);
+        assert!(!sessions.accepts(&first, now));
+        assert!(sessions.accepts(&second, now));
+        assert!(sessions.accepts(&newest, now));
+        assert!(!EditorSessions::default().accepts(&newest, now));
     }
 }

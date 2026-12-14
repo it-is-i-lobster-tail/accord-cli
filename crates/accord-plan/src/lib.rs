@@ -36,6 +36,7 @@ mod manager;
 mod projects;
 mod resolve;
 mod selector;
+pub mod source;
 mod spec;
 mod talk;
 mod validate;

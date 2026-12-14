@@ -332,7 +332,7 @@ async fn hand_edits_are_committed_and_labelled() {
     let h = app.call("accord_config_history", json!({"limit": 1})).await;
     assert_eq!(h.ok("h")["commits"][0]["outside_edit"], true);
     // an invalid plan cannot be selected
-    let repo = sb.repo();
+    let repo = sb.trusted_repo(&home).await;
     let st = app
         .call(
             "accord_start_objective",

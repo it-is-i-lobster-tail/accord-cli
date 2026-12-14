@@ -1,8 +1,7 @@
 //! Read-only service calls, plus artifact upload, backup and artifact
 //! retention. Each read runs in one read
 //! transaction, re-validates the caller's identity inside it, and never
-//! schedules work or writes anything (artifact upload and backup write
-//! files, not database state).
+//! schedules work. Uploads also index the blob and its objective.
 
 use std::path::{Path, PathBuf};
 
@@ -104,25 +103,49 @@ pub(crate) fn put_artifact(
     if validation::blank(&req.name) {
         return Err(Error::invalid("artifact name is required"));
     }
-    Ok(inner
+    let artifact = inner
         .store
-        .put_artifact(&req.name, &req.media_type, &req.content)?)
+        .artifacts()
+        .put(&req.name, &req.media_type, &req.content)?;
+    inner.store.write(|tx| -> Result<()> {
+        resolve(tx, who)?;
+        tx.put_artifact_meta(&artifact)?;
+        if let Some(obj) = who.objective_id() {
+            tx.set_meta(&upload_key(obj, &artifact.sha256), "1")?;
+        }
+        Ok(())
+    })?;
+    Ok(artifact)
+}
+
+fn upload_key(objective: &str, sha: &str) -> String {
+    format!("engine.upload.{objective}.{sha}")
+}
+
+/// Workers must have uploaded the bytes within the objective or be using
+/// evidence already entrusted to that objective. Enforce this before a
+/// reference enters permanent history as well as before sending the data.
+pub(crate) fn require_artifact(
+    tx: &accord_store::ReadTx<'_>,
+    objective: Option<&str>,
+    sha: &str,
+) -> Result<()> {
+    if let Some(obj) = objective
+        && tx.get_meta(&upload_key(obj, sha))?.is_none()
+        && !tx.artifact_in_objective(obj, sha)?
+    {
+        return Err(Error::not_found(
+            "artifact is not available to this objective",
+        ));
+    }
+    tx.get_artifact_meta(sha)?;
+    Ok(())
 }
 
 pub(crate) fn get_artifact(inner: &Inner, who: &Identity, sha256: &str) -> Result<Vec<u8>> {
     inner.store.read(|tx| -> Result<()> {
         resolve(tx, who)?;
-        tx.get_artifact_meta(sha256)?;
-        // Agents read only what their own objective references; the
-        // store is shared and content-addressed.
-        if let Some(obj) = who.objective_id()
-            && !tx.artifact_in_objective(obj, sha256)?
-        {
-            return Err(Error::not_found(format!(
-                "artifact {sha256} is not part of objective {obj}"
-            )));
-        }
-        Ok(())
+        require_artifact(tx, who.objective_id(), sha256)
     })?;
     Ok(inner.store.artifacts().get(sha256)?)
 }
@@ -179,6 +202,7 @@ pub(crate) fn backup(inner: &Inner, who: &Identity, dest_dir: &str) -> Result<Ba
         PathBuf::from(dest_dir)
     };
     let abs = std::path::absolute(&dest).map_err(|e| Error::invalid(e.to_string()))?;
+    accord_core::storage::check(&abs)?;
     let info = inner
         .store
         .backup(&abs)

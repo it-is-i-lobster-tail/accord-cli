@@ -177,7 +177,16 @@ impl Board {
                     return Vec::new();
                 }
                 self.current_candidate()
-                    .map(|c| vec![format!("{id}:{}@{}", c.rec.id, c.data.commit)])
+                    .and_then(|c| {
+                        self.verification_receipt(c).map(|request| {
+                            vec![format!(
+                                "{id}:{}@{}:{}",
+                                c.rec.id,
+                                c.data.commit,
+                                accord_core::ids::hash16(request)
+                            )]
+                        })
+                    })
                     .unwrap_or_default()
             }
         }

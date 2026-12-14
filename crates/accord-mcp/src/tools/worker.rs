@@ -33,30 +33,39 @@ use super::{
 };
 use crate::backend::{ToolError, codes};
 
-/// The tool(s) whose accepted call finishes a job of `kind`.
-pub fn terminal_tools(kind: JobKind) -> &'static [&'static str] {
-    match kind {
-        JobKind::Research => &["accord_submit_brief"],
-        JobKind::Design => &["accord_propose_design"],
-        JobKind::Challenge | JobKind::PlanCheck | JobKind::Review | JobKind::CustomCheck => {
-            &["accord_submit_verdict"]
+use accord_core::worker_tools as t;
+pub use accord_core::worker_tools::terminal_tool_names as terminal_tools;
+
+#[test]
+fn worker_prompt_tools_are_registered() {
+    let available = specs();
+    let spec = |tool: t::ToolSpec| {
+        available
+            .iter()
+            .find(|s| s.name == tool.name)
+            .unwrap_or_else(|| panic!("missing worker tool {}", tool.name))
+    };
+    for kind in JobKind::ALL {
+        for (tool, op) in t::terminal_tools(*kind).iter().zip(kind.terminal_ops()) {
+            assert_eq!(spec(*tool).needs, &[*op], "{kind}: {}", tool.name);
         }
-        JobKind::Plan => &["accord_submit_plan"],
-        JobKind::Implement => &["accord_submit_task", "accord_block_task"],
-        JobKind::Integrate => &["accord_record_candidate"],
-        JobKind::Verify => &["accord_complete_verification"],
-        JobKind::Select => &["accord_select_plan"],
-        JobKind::Custom => &["accord_submit_output"],
-        JobKind::Supply => &["accord_supply_field"],
-        JobKind::Consult => &["accord_answer_consult"],
-        JobKind::Manage => &["accord_manager_reply"],
+        for tool in t::step_tools(*kind)
+            .iter()
+            .chain(t::anytime_tools(*kind))
+            .chain([&t::CHECKIN, &t::CONSULT])
+        {
+            spec(*tool);
+        }
+    }
+    for (tool, (op, _)) in t::MANAGER.iter().zip(t::MANAGER_ABILITY_OPS) {
+        assert_eq!(spec(*tool).needs, &[*op], "{}", tool.name);
     }
 }
 
 const STOP: &str = "Your job is complete. Stop now.";
 
 macro_rules! spec {
-    ($name:literal, $title:literal, $needs:expr, $flags:expr, $desc:expr, $schema:expr, $h:expr) => {
+    ($name:expr, $title:literal, $needs:expr, $flags:expr, $desc:expr, $schema:expr, $h:expr) => {
         Spec {
             name: $name,
             title: $title,
@@ -137,7 +146,7 @@ pub(crate) fn specs() -> Vec<Spec> {
     vec![
         // ------------------------------------------------------------ reads
         spec!(
-            "accord_checkin",
+            t::CHECKIN.name,
             "Check in: your job and context",
             &[],
             READ,
@@ -195,6 +204,12 @@ pub(crate) fn specs() -> Vec<Spec> {
                         integer_range("Max events (default 100, max 500).", 1, 500)
                     ),
                     (
+                        "important_only",
+                        super::schema::boolean(
+                            "Return current questions, approvals, failures, manager replies and objective transitions as identifiers. next_seq and more describe the raw page, even if no notifications matched."
+                        ),
+                    ),
+                    (
                         "wait_seconds",
                         integer_range(
                             "Wait up to this many seconds (max 50) when there is nothing new.",
@@ -244,7 +259,7 @@ pub(crate) fn specs() -> Vec<Spec> {
         },
         // ------------------------------------------------------------ any persona
         spec!(
-            "accord_report_finding",
+            t::REPORT_FINDING.name,
             "Report a finding",
             &[Op::FindingOpen],
             WRITE,
@@ -287,7 +302,7 @@ pub(crate) fn specs() -> Vec<Spec> {
             report_finding
         ),
         spec!(
-            "accord_ask_question",
+            t::ASK_QUESTION.name,
             "Ask the user a question",
             &[Op::QuestionAsk],
             WRITE,
@@ -334,7 +349,7 @@ pub(crate) fn specs() -> Vec<Spec> {
             ask_question
         ),
         spec!(
-            "accord_request_interface",
+            t::REQUEST_INTERFACE.name,
             "Ask for an input the plan does not give you",
             &[Op::InterfaceRequest],
             WRITE,
@@ -394,7 +409,7 @@ pub(crate) fn specs() -> Vec<Spec> {
             request_interface
         ),
         spec!(
-            "accord_park",
+            t::PARK.name,
             "Park: wait for answers",
             &[Op::JobPark],
             WRITE,
@@ -412,7 +427,7 @@ pub(crate) fn specs() -> Vec<Spec> {
             park
         ),
         spec!(
-            "accord_consult",
+            t::CONSULT.name,
             "Consult another phase's author",
             &[Op::ConsultRequest],
             WRITE,
@@ -433,7 +448,7 @@ pub(crate) fn specs() -> Vec<Spec> {
             consult
         ),
         spec!(
-            "accord_answer_consult",
+            t::ANSWER_CONSULT.name,
             "Answer a consultation",
             &[Op::ConsultAnswer],
             WRITE,
@@ -497,7 +512,7 @@ pub(crate) fn specs() -> Vec<Spec> {
             }
         ),
         spec!(
-            "accord_manager_reply",
+            t::MANAGER_REPLY.name,
             "Reply and finish",
             &[Op::ManagerReply],
             WRITE,
@@ -512,7 +527,7 @@ pub(crate) fn specs() -> Vec<Spec> {
             manager_reply
         ),
         spec!(
-            "accord_manager_answer",
+            t::MANAGER_ANSWER.name,
             "Answer an agent question from the record",
             &[Op::ManagerAnswer],
             WRITE,
@@ -528,7 +543,7 @@ pub(crate) fn specs() -> Vec<Spec> {
             manager_answer
         ),
         spec!(
-            "accord_manager_guide",
+            t::MANAGER_GUIDE.name,
             "Guide a phase or task",
             &[Op::ManagerGuide],
             WRITE,
@@ -548,7 +563,7 @@ pub(crate) fn specs() -> Vec<Spec> {
             manager_guide
         ),
         spec!(
-            "accord_manager_note",
+            t::MANAGER_NOTE.name,
             "Add context or a digest",
             &[Op::ManagerNote],
             WRITE,
@@ -575,7 +590,7 @@ pub(crate) fn specs() -> Vec<Spec> {
             manager_note
         ),
         spec!(
-            "accord_manager_approve",
+            t::MANAGER_APPROVE.name,
             "Approve as your abilities allow",
             &[Op::ManagerApprove],
             WRITE,
@@ -591,7 +606,7 @@ pub(crate) fn specs() -> Vec<Spec> {
         ),
         // ------------------------------------------------------------ terminal tools
         spec!(
-            "accord_supply_field",
+            t::SUPPLY_FIELD.name,
             "Publish a requested field",
             &[Op::FieldSupply],
             WRITE,
@@ -609,7 +624,7 @@ pub(crate) fn specs() -> Vec<Spec> {
             supply_field
         ),
         spec!(
-            "accord_submit_output",
+            t::SUBMIT_OUTPUT.name,
             "Submit your phase's document",
             &[Op::OutputSubmit],
             WRITE,
@@ -626,7 +641,7 @@ pub(crate) fn specs() -> Vec<Spec> {
             submit_output
         ),
         spec!(
-            "accord_submit_brief",
+            t::SUBMIT_BRIEF.name,
             "Submit the research brief",
             &[Op::BriefPut],
             WRITE,
@@ -656,7 +671,7 @@ pub(crate) fn specs() -> Vec<Spec> {
             submit_brief
         ),
         spec!(
-            "accord_propose_design",
+            t::PROPOSE_DESIGN.name,
             "Propose the design baseline",
             &[Op::BaselinePropose],
             WRITE,
@@ -697,7 +712,7 @@ pub(crate) fn specs() -> Vec<Spec> {
             propose_design
         ),
         spec!(
-            "accord_submit_verdict",
+            t::SUBMIT_VERDICT.name,
             "Approve or challenge",
             &[Op::ApprovalSubmit],
             WRITE,
@@ -719,7 +734,7 @@ pub(crate) fn specs() -> Vec<Spec> {
             submit_verdict
         ),
         spec!(
-            "accord_submit_plan",
+            t::SUBMIT_PLAN.name,
             "Submit the plan",
             &[Op::PlanPropose],
             WRITE,
@@ -769,7 +784,7 @@ pub(crate) fn specs() -> Vec<Spec> {
             submit_plan
         ),
         spec!(
-            "accord_submit_task",
+            t::SUBMIT_TASK.name,
             "Submit your task",
             &[Op::TaskSubmit],
             WRITE,
@@ -787,7 +802,7 @@ pub(crate) fn specs() -> Vec<Spec> {
             submit_task
         ),
         spec!(
-            "accord_block_task",
+            t::BLOCK_TASK.name,
             "Block your task",
             &[Op::TaskBlock],
             WRITE,
@@ -802,7 +817,7 @@ pub(crate) fn specs() -> Vec<Spec> {
             block_task
         ),
         spec!(
-            "accord_record_candidate",
+            t::RECORD_CANDIDATE.name,
             "Record the integrated candidate",
             &[Op::CandidateRecord],
             WRITE,
@@ -835,7 +850,7 @@ pub(crate) fn specs() -> Vec<Spec> {
             record_candidate
         ),
         spec!(
-            "accord_record_evidence",
+            t::RECORD_EVIDENCE.name,
             "Record verification evidence",
             &[Op::EvidenceRecord],
             WRITE,
@@ -860,7 +875,7 @@ pub(crate) fn specs() -> Vec<Spec> {
             record_evidence
         ),
         spec!(
-            "accord_complete_verification",
+            t::COMPLETE_VERIFICATION.name,
             "Complete verification",
             &[Op::VerifyComplete],
             WRITE,
@@ -875,7 +890,7 @@ pub(crate) fn specs() -> Vec<Spec> {
             complete_verification
         ),
         spec!(
-            "accord_select_plan",
+            t::SELECT_PLAN.name,
             "Report the objective's difficulty",
             &[Op::PlanSelect],
             WRITE,
@@ -1855,10 +1870,10 @@ fn submit_verdict(ctx: &Ctx<'_>, a: &Args) -> Result<Value, ToolError> {
             format!("a {} job does not submit verdicts", j.kind),
         ));
     }
-    let target = super::current(ctx, &j.subject_id)?;
     let commit = if j.kind == JobKind::Review {
-        target.data["candidate_commit"]
-            .as_str()
+        j.input
+            .as_ref()
+            .and_then(|v| v["commit"].as_str())
             .unwrap_or_default()
             .to_owned()
     } else {
@@ -1866,8 +1881,8 @@ fn submit_verdict(ctx: &Ctx<'_>, a: &Args) -> Result<Value, ToolError> {
     };
     let p = ApprovalSubmit {
         target: Ref {
-            id: target.id.clone(),
-            rev: target.rev,
+            id: j.subject_id.clone(),
+            rev: j.subject_rev,
         },
         candidate_commit: commit,
         verdict: parse(a, "verdict")?,
@@ -1875,7 +1890,7 @@ fn submit_verdict(ctx: &Ctx<'_>, a: &Args) -> Result<Value, ToolError> {
         conditions: a.list("conditions"),
     };
     let mut expected = BTreeMap::new();
-    expected.insert(target.id.clone(), target.rev);
+    expected.insert(j.subject_id.clone(), j.subject_rev);
     let r = report(ctx, a, vec![change(Op::ApprovalSubmit, "", &p)?], expected)?;
     accepted(&r, true, STOP)
 }
@@ -2047,10 +2062,22 @@ fn record_candidate(ctx: &Ctx<'_>, a: &Args) -> Result<Value, ToolError> {
 
 fn record_evidence(ctx: &Ctx<'_>, a: &Args) -> Result<Value, ToolError> {
     let artifacts: Vec<ArtifactRef> = a.decode("artifacts")?;
+    let j = job(ctx)?;
+    let criterion_id = a.trimmed("criterion_id");
+    let criterion_rev = j
+        .input
+        .as_ref()
+        .and_then(|v| v["criterion_revisions"][&criterion_id].as_i64())
+        .ok_or_else(|| {
+            ToolError::new(
+                "invalid",
+                "criterion is not part of the assigned verification",
+            )
+        })?;
     let p = EvidenceRecord {
-        criterion_id: a.trimmed("criterion_id"),
-        criterion_rev: 0,
-        candidate_id: String::new(),
+        criterion_id,
+        criterion_rev,
+        candidate_id: j.subject_id,
         environment: a.trimmed("environment"),
         procedure: a.s("procedure"),
         result: parse(a, "result")?,

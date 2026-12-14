@@ -95,24 +95,25 @@ fn claim_tx(
     let mut per_provider: HashMap<String, i64> = HashMap::new();
     let mut busy_jobs: HashSet<String> = HashSet::new();
     let mut busy_ws: HashSet<String> = HashSet::new();
-    // The manager runs in a reserved slot: its jobs count against neither
-    // limit, and at most one runs per objective.
-    let mut managing: HashSet<String> = HashSet::new();
+    // One extra manager slot across the service. Additional managers can
+    // use ordinary capacity and count against both limits.
+    let mut managing = false;
     for a in &active {
         busy_jobs.insert(a.job_id.clone());
         let Ok(j) = tx.get_job(&a.job_id) else {
             global += 1;
             continue;
         };
-        if j.kind == JobKind::Manage {
-            managing.insert(j.objective_id.clone());
+        let reserved = j.kind == JobKind::Manage && !managing;
+        if reserved {
+            managing = true;
         } else {
             global += 1;
         }
         let Some(asg) = get_asg(tx, &j.assignment_id) else {
             continue;
         };
-        if j.kind != JobKind::Manage {
+        if !reserved {
             *per_provider.entry(asg.provider.clone()).or_default() += 1;
         }
         busy_ws.insert(workspace_key(&j, &asg));
@@ -140,8 +141,16 @@ fn claim_tx(
             st,
             Some(ObjectiveState::Active | ObjectiveState::WaitingInput)
         ) || (j.kind == JobKind::Manage
-            && matches!(st, Some(ObjectiveState::Blocked | ObjectiveState::Paused)));
-        if !runs || busy_jobs.contains(&j.id) {
+            && matches!(
+                st,
+                Some(ObjectiveState::Blocked | ObjectiveState::Paused | ObjectiveState::Completed)
+            ));
+        if !runs
+            || busy_jobs.contains(&j.id)
+            || tx
+                .get_meta(&format!("engine.git.{}", j.objective_id))?
+                .is_some()
+        {
             continue;
         }
         let Some(asg) = get_asg(tx, &j.assignment_id) else {
@@ -152,16 +161,13 @@ fn claim_tx(
         if busy_ws.contains(&ws_key) {
             continue;
         }
-        let manage = j.kind == JobKind::Manage;
-        if manage && managing.contains(&j.objective_id) {
-            continue;
-        }
+        let reserved = j.kind == JobKind::Manage && !managing;
         // Concurrency limits are service-wide: always the service config's,
         // never an objective's (overrides cannot set them).
-        if !manage && service.max_concurrent_jobs > 0 && global >= service.max_concurrent_jobs {
+        if !reserved && service.max_concurrent_jobs > 0 && global >= service.max_concurrent_jobs {
             continue;
         }
-        if !manage
+        if !reserved
             && service.max_concurrent_provider > 0
             && per_provider.get(&asg.provider).copied().unwrap_or(0)
                 >= service.max_concurrent_provider
@@ -218,6 +224,8 @@ fn claim_tx(
         let payload = serde_json::json!({
             "job_id": j.id, "kind": j.kind, "attempt_id": id, "n": n, "owner": instance,
             "assignment_id": asg.id, "provider": asg.provider, "session_id": session,
+            "model":asg.model, "effort":asg.effort, "workspace":workspace_key(&j,&asg),
+            "subject_rev":j.subject_rev, "commit":j.input.as_ref().and_then(|v|v["commit"].as_str()),
         });
         tx.append_event(&sched_event(
             &j.objective_id,
@@ -226,8 +234,8 @@ fn claim_tx(
             payload,
         ))?;
         let token = persona::issue_attempt_token(tx, &id)?;
-        if manage {
-            managing.insert(j.objective_id.clone());
+        if reserved {
+            managing = true;
         } else {
             global += 1;
             *per_provider.entry(asg.provider.clone()).or_default() += 1;
@@ -265,6 +273,9 @@ impl Scheduler {
             let mut cfgs: HashMap<String, Config> = HashMap::new();
             for j in &cands {
                 if cfgs.contains_key(&j.objective_id) {
+                    continue;
+                }
+                if !eng.admit_repository(&j.objective_id)? {
                     continue;
                 }
                 match eng.objective_config(&j.objective_id) {

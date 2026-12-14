@@ -185,6 +185,28 @@ impl Fx {
         Board::load(self.state()).unwrap_or_else(|e| panic!("load: {e}"))
     }
 
+    pub fn complete_verification(&mut self) {
+        let board = self.board();
+        let key = board
+            .verification_key(board.current_candidate().unwrap())
+            .unwrap();
+        let mut data = model::Published {
+            phase: "verify".into(),
+            ..Default::default()
+        };
+        data.service.insert(
+            "cand_1".into(),
+            serde_json::json!({"inputs":key,"request":"final"}),
+        );
+        self.put(
+            Kind::Published,
+            "published_verify",
+            "verify",
+            model::PublishedState::Current,
+            data,
+        );
+    }
+
     // ---- domain helpers
 
     pub fn brief(&mut self) {
@@ -404,7 +426,7 @@ impl Fx {
                 tasks: tcs,
                 build_command: "make".into(),
                 environment: "default".into(),
-                build_result: CheckResult::Pass,
+                build_result: CheckResult::Pass.into(),
                 build_log: None,
                 notes: String::new(),
             },
@@ -597,6 +619,7 @@ pub fn ready() -> Fx {
     f.candidate("cand_1", "c-int-1", &["task_1", "task_2"]);
     f.evidence("evid_a1", "crit_a", "cand_1", CheckResult::Pass);
     f.evidence("evid_b1", "crit_b", "cand_1", CheckResult::Pass);
+    f.complete_verification();
     f.asg = vec![
         assignment(
             "asg_impl_1",

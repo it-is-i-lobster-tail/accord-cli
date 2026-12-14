@@ -356,8 +356,7 @@ impl Wtx<'_, '_> {
     /// has not delivered its terminal report, if any. While there is one,
     /// readiness does not complete the objective (its partial results are
     /// deferred; so is the completion they imply). Once the attempt reports
-    /// `verify.complete`, or ends without it (retry, abandoned), completion
-    /// proceeds.
+    /// `verify.complete`, the receipt and all remaining gates determine readiness.
     pub(crate) fn verify_in_flight(&self, b: &Board) -> Result<Option<String>> {
         let Some(cand) = b.current_candidate() else {
             return Ok(None);
@@ -643,14 +642,21 @@ impl Wtx<'_, '_> {
         Ok(())
     }
 
-    /// Moves the objective to cancelled and cancels its queued jobs.
-    /// Running attempts finish, but their reports are rejected (gate).
+    /// Revoke running jobs as well so the scheduler stops their process groups.
     pub(crate) fn cancel_objective(&mut self, reason: &str, actor: &str) -> Result<()> {
         let reason = reason.to_owned();
         let why = format!("objective cancelled: {reason}");
         self.set_objective(Some(ObjectiveState::Cancelled), actor, |o| {
             o.status_reason = reason;
         })?;
-        self.cancel_queued_jobs(&why)
+        for job in self.tx.list_jobs(&self.obj_id)? {
+            if matches!(
+                job.state,
+                JobState::Running | JobState::Queued | JobState::Waiting
+            ) {
+                self.set_job_state(job, JobState::Cancelled, &why)?;
+            }
+        }
+        Ok(())
     }
 }

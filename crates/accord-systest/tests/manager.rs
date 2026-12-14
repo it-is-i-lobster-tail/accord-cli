@@ -348,6 +348,21 @@ async fn concurrent_asks_each_get_an_answer_and_none_is_lost() {
         "every ask is on the board exactly once: {dv}"
     );
     assert!(reqs.iter().all(|r| r["state"] == "answered"));
+    // The final reply is visible before the worker exits. Wait only for
+    // manager cleanup, since the implementer deliberately remains active.
+    wait_until(Duration::from_secs(20), "manager workers to finish", || {
+        let api = rig.user.clone();
+        let obj = obj.clone();
+        async move {
+            api.activity(&obj).await["jobs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|j| j["kind"] == "manage")
+                .all(|j| j["state"] != "running" && j["state"] != "queued")
+        }
+    })
+    .await;
     // One manage job at a time (a reply answers every request its job was created for).
     let act = rig.user.activity(&obj).await;
     let manage: Vec<&Value> = act["jobs"]
@@ -514,7 +529,9 @@ async fn manager_whose_worker_cannot_start_fails_the_ask_not_the_objective() {
     let plan = SOLO_PLAN.replace("dev: {profile: claude}", "dev: {profile: codex}");
     user.ok("accord_save_plan", json!({"yaml": plan})).await;
     fe.set_control(&json!({"hang_kinds": ["implement"]}));
-    let (obj, _) = user.start_objective(&sb.repo(), "mgr-broken", &["c"]).await;
+    let (obj, _) = user
+        .start_objective(&sb.trusted_repo(&home).await, "mgr-broken", &["c"])
+        .await;
     // (start_objective uses the default plan; switch to the broken-manager plan)
     user.ok(
         "accord_set_plan",
@@ -550,7 +567,7 @@ async fn manager_whose_worker_cannot_start_fails_the_ask_not_the_objective() {
     fe.set_control(&json!({"questions": {"implement": [
         {"title": "Tabs or spaces?", "context": "c", "recommendation": "spaces", "blocks": "result"}]}}));
     let (obj2, _) = user
-        .start_objective(&sb.repo(), "mgr-broken-2", &["c"])
+        .start_objective(&sb.trusted_repo(&home).await, "mgr-broken-2", &["c"])
         .await;
     user.ok(
         "accord_set_plan",

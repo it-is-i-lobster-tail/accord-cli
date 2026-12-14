@@ -71,6 +71,23 @@ async fn start(home: &Path) -> (Service, CancellationToken) {
     (svc, ct)
 }
 
+fn editor_link<'a>(stdout: &'a str, stderr: &str, base: &str, owner: &str) -> &'a str {
+    let link = stdout.trim();
+    let editor = link
+        .strip_prefix(&format!("{base}#token="))
+        .expect("accord ui must print a link with a token fragment");
+    assert!(
+        !editor.is_empty()
+            && editor
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'),
+        "the editor token must be URL-safe"
+    );
+    assert!(!stdout.contains(owner), "stdout leaked the owner token");
+    assert!(!stderr.contains(owner), "stderr leaked the owner token");
+    link
+}
+
 fn names(v: &Value) -> Vec<String> {
     v.as_array()
         .expect("array")
@@ -220,18 +237,71 @@ async fn plan_init_list_save_validate_history_rollback() {
     assert_eq!(o.code, EXIT_OK, "{}", o.stderr);
     assert!(!o.stdout.trim().is_empty());
 
-    // The web editor link carries the user token in the fragment.
+    // The web editor link carries a separate session token in the fragment.
     let o = accord(h, &["ui"]).await;
     assert_eq!(o.code, EXIT_OK, "{}", o.stderr);
     let token = std::fs::read_to_string(h.join("user.token")).expect("user token");
-    assert_eq!(
-        o.stdout.trim(),
-        format!("{}#token={}", svc.ui_url(), token.trim())
-    );
-    assert!(o.stdout.contains("/ui/#token="), "{}", o.stdout);
+    editor_link(&o.stdout, &o.stderr, &svc.ui_url(), token.trim());
     let help = accord(h, &["ui", "--help"]).await;
-    assert!(help.stdout.contains("fragment"), "{}", help.stdout);
-    assert!(help.stdout.contains("do not share"), "{}", help.stdout);
+    for expected in ["fragment", "one hour", "private"] {
+        assert!(help.stdout.contains(expected), "{}", help.stdout);
+    }
+
+    ct.cancel();
+    svc.wait().await.expect("stop");
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[tokio::test(flavor = "multi_thread")]
+async fn ui_open_passes_only_the_editor_link_to_the_browser() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let home = tempfile::tempdir().expect("home");
+    let fixture = tempfile::tempdir().expect("opener fixture");
+    let (svc, ct) = start(home.path()).await;
+    let owner = std::fs::read_to_string(home.path().join("user.token")).expect("user token");
+    let opener = if cfg!(target_os = "macos") {
+        "open"
+    } else {
+        "xdg-open"
+    };
+    let opener = fixture.path().join(opener);
+    let args = fixture.path().join("opener-args");
+    std::fs::write(
+        &opener,
+        "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$ACCORD_TEST_OPEN_ARGS\"\n",
+    )
+    .expect("write fake opener");
+    std::fs::set_permissions(&opener, std::fs::Permissions::from_mode(0o700))
+        .expect("make the fake opener executable");
+    let old_path = std::env::var_os("PATH").unwrap_or_default();
+    let path = std::env::join_paths(
+        std::iter::once(fixture.path().to_path_buf()).chain(std::env::split_paths(&old_path)),
+    )
+    .expect("PATH");
+
+    let out = tokio::process::Command::new(env!("CARGO_BIN_EXE_accord"))
+        .arg("--home")
+        .arg(home.path())
+        .args(["ui", "--open"])
+        .env("PATH", path)
+        .env("ACCORD_TEST_OPEN_ARGS", &args)
+        .output()
+        .await
+        .expect("accord ui --open");
+    let stdout = std::str::from_utf8(&out.stdout).expect("stdout");
+    let stderr = std::str::from_utf8(&out.stderr).expect("stderr");
+    assert!(out.status.success(), "accord ui --open failed");
+    let link = editor_link(stdout, stderr, &svc.ui_url(), owner.trim());
+    let args = std::fs::read_to_string(args).expect("read opener arguments");
+    assert!(
+        args == format!("{link}\n"),
+        "the opener should receive just the printed editor link"
+    );
+    assert!(
+        !args.contains(owner.trim()),
+        "the opener saw the owner token"
+    );
 
     ct.cancel();
     svc.wait().await.expect("stop");

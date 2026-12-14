@@ -23,11 +23,13 @@ use crate::{
 /// Verifies a bearer token; returns the principal's display name (used as
 /// the commit author) or `None` to refuse.
 pub type TokenVerifier = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
+type SessionIssuer = Arc<dyn Fn(&str) -> Option<(String, u64)> + Send + Sync>;
 
 /// Authentication and request-origin policy for the web editor.
 #[derive(Clone)]
 pub struct UiAuth {
     verifier: TokenVerifier,
+    session_issuer: Option<SessionIssuer>,
     allowed_hosts: Vec<String>,
     allowed_origins: Vec<String>,
 }
@@ -47,6 +49,7 @@ impl UiAuth {
     pub fn new(verifier: impl Fn(&str) -> Option<String> + Send + Sync + 'static) -> Self {
         Self {
             verifier: Arc::new(verifier),
+            session_issuer: None,
             allowed_hosts: Vec::new(),
             allowed_origins: Vec::new(),
         }
@@ -59,6 +62,16 @@ impl UiAuth {
         Self::new(move |candidate| {
             constant_time_eq(candidate.as_bytes(), token.as_bytes()).then(|| principal.clone())
         })
+    }
+
+    /// Enable POST /ui/api/session. Only an owner credential may return a
+    /// fresh editor token and its lifetime in seconds.
+    pub fn with_session_issuer(
+        mut self,
+        issue: impl Fn(&str) -> Option<(String, u64)> + Send + Sync + 'static,
+    ) -> Self {
+        self.session_issuer = Some(Arc::new(issue));
+        self
     }
 
     /// Accept an extra `Host` (`name` or `name:port`) besides loopback, e.g.
@@ -136,9 +149,13 @@ pub const CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; 
 /// The web editor's router: mount it at the root of the daemon's loopback
 /// server (it serves `/ui`, `/ui/` and everything below).
 pub fn router(backend: Arc<dyn ConfigBackend>, auth: UiAuth) -> Router {
+    let mut session_route = get(session);
+    if auth.session_issuer.is_some() {
+        session_route = session_route.post(issue_session);
+    }
     let state = AppState { backend, auth };
     let api = Router::new()
-        .route("/session", get(session))
+        .route("/session", session_route)
         .route("/plans", get(list_plans))
         .route("/plans/validate", post(validate_plan))
         .route("/plans/preview", post(preview_plan))
@@ -289,18 +306,21 @@ fn check_api_request(auth: &UiAuth, req: &Request) -> Result<String, Response> {
     let Some(value) = headers.get(header::AUTHORIZATION) else {
         return Err(unauthorized("sign in: missing bearer token"));
     };
-    let token = value
-        .to_str()
-        .ok()
-        .and_then(|v| v.trim().split_once(' '))
-        .filter(|(scheme, tok)| scheme.eq_ignore_ascii_case("bearer") && !tok.trim().is_empty())
-        .map(|(_, tok)| tok.trim().to_owned());
-    let Some(token) = token else {
+    let Some(token) = bearer(value) else {
         return Err(unauthorized(
             "Authorization header must be 'Bearer <token>'",
         ));
     };
-    (auth.verifier)(&token).ok_or_else(|| unauthorized("the token is not valid"))
+    (auth.verifier)(token).ok_or_else(|| unauthorized("the token is not valid"))
+}
+
+fn bearer(value: &HeaderValue) -> Option<&str> {
+    value
+        .to_str()
+        .ok()
+        .and_then(|v| v.trim().split_once(' '))
+        .filter(|(scheme, tok)| scheme.eq_ignore_ascii_case("bearer") && !tok.trim().is_empty())
+        .map(|(_, tok)| tok.trim())
 }
 
 // ------------------------------------------------------------------- static
@@ -412,6 +432,7 @@ fn check_file(file: Option<&str>) -> Result<(), ApiError> {
 
 fn note(principal: &Principal, message: Option<String>) -> ChangeNote {
     ChangeNote {
+        expected_sha256: None,
         author: principal.0.clone(),
         via: "web editor".into(),
         message: message
@@ -429,6 +450,7 @@ struct YamlBody {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SaveBody {
+    expected_sha256: Option<String>,
     yaml: String,
     #[serde(default)]
     message: Option<String>,
@@ -477,6 +499,20 @@ async fn session(Extension(p): Extension<Principal>) -> ApiResult {
     ok(json!({ "principal": p.0 }))
 }
 
+async fn issue_session(State(s): State<AppState>, headers: HeaderMap) -> Response {
+    if let Some(issue) = &s.auth.session_issuer
+        && let Some(owner) = headers.get(header::AUTHORIZATION).and_then(bearer)
+        && let Some((token, expires_in)) = issue(owner)
+    {
+        return Json(json!({ "token": token, "expires_in": expires_in })).into_response();
+    }
+    error_response(
+        StatusCode::FORBIDDEN,
+        "forbidden",
+        "only the owner may issue an editor session",
+    )
+}
+
 async fn list_plans(State(s): State<AppState>) -> ApiResult {
     ok(s.backend.list_plans().await?)
 }
@@ -508,7 +544,14 @@ async fn save_plan(
 ) -> ApiResult {
     check_name(&name)?;
     ok(s.backend
-        .save_plan(&name, &b.yaml, note(&p, b.message))
+        .save_plan(
+            &name,
+            &b.yaml,
+            ChangeNote {
+                expected_sha256: b.expected_sha256,
+                ..note(&p, b.message)
+            },
+        )
         .await?)
 }
 

@@ -15,6 +15,8 @@
 //!   empty page waits for the next relevant notice (or the timeout) and
 //!   reads again.
 
+mod important;
+
 use accord_core::service::{AckRequest, AckResponse, EventsPage, EventsRequest};
 use accord_core::{Error, Identity, Kind, Record, Result};
 use accord_store::ReadTx;
@@ -82,6 +84,11 @@ pub(crate) fn events(inner: &Inner, who: &Identity, req: &EventsRequest) -> Resu
         let limit = usize::try_from(req.effective_limit()).unwrap_or(100);
         let (events, more) = tx.events_after(&scope, pos, limit)?;
         let next_seq = events.last().map_or(pos, |e| e.seq);
+        let events = if req.important_only {
+            important::filter(tx, inner, events)?
+        } else {
+            events
+        };
         Ok(EventsPage {
             events,
             cursor: last,
@@ -107,7 +114,7 @@ pub(crate) fn ack(inner: &Inner, who: &Identity, req: &AckRequest) -> Result<Ack
 pub(crate) async fn wait_events(
     eng: Engine,
     who: Identity,
-    req: EventsRequest,
+    mut req: EventsRequest,
     timeout: std::time::Duration,
 ) -> Result<EventsPage> {
     let deadline = tokio::time::Instant::now() + timeout;
@@ -122,8 +129,12 @@ pub(crate) async fn wait_events(
             let (e, w, r) = (eng.clone(), who.clone(), req.clone());
             spawn(move || e.events(&w, r)).await?
         };
-        if !page.events.is_empty() {
+        if !page.events.is_empty() || page.more {
             return Ok(page);
+        }
+        if req.important_only {
+            // Advance only this in-flight poll past routine events.
+            req.after = Some(page.next_seq);
         }
         loop {
             match tokio::time::timeout_at(deadline, rx.recv()).await {

@@ -263,6 +263,8 @@ pub const ENDPOINT_FILE: &str = "endpoint.json";
 pub const USER_TOKEN_FILE: &str = "user.token";
 /// Lock file name in the data directory.
 pub const LOCK_FILE: &str = "accord.lock";
+/// Prevent startup after a partially applied checkpoint.
+pub const RESTORE_MARKER: &str = ".restore-in-progress";
 /// Database file name in the data directory.
 pub const DB_FILE: &str = "accord.sqlite3";
 

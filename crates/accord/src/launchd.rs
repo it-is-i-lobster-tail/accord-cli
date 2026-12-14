@@ -75,6 +75,7 @@ pub fn plist(label: &str, accordd: &Path, data_dir: &Path, home: Option<&Path>) 
     let mut b = String::new();
     b.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
     b.push_str("<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n");
+    b.push_str("<!-- Managed by accord service v1 -->\n");
     b.push_str("<plist version=\"1.0\">\n<dict>\n");
     let key = |b: &mut String, k: &str| b.push_str(&format!("\t<key>{}</key>\n", escape(k)));
     let string = |b: &mut String, k: &str, v: &str| {
@@ -120,6 +121,101 @@ pub fn plist(label: &str, accordd: &Path, data_dir: &Path, home: Option<&Path>) 
     );
     b.push_str("</dict>\n</plist>\n");
     b
+}
+
+fn validate_label(label: &str) -> Result<(), String> {
+    if label.len() > 249
+        || !label
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_alphanumeric)
+        || !label
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+    {
+        return Err("invalid LaunchAgent label".into());
+    }
+    Ok(())
+}
+
+#[cfg(any(test, target_os = "macos"))]
+fn owned_plist(home: &Path, label: &str) -> Result<Option<String>, String> {
+    validate_label(label)?;
+    let p = plist_path(home, label);
+    for dir in [home.join("Library"), home.join("Library/LaunchAgents")] {
+        match dir.symlink_metadata() {
+            Ok(m) if !m.is_dir() => {
+                return Err(format!("unsafe LaunchAgent directory {}", dir.display()));
+            }
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.to_string()),
+            _ => {}
+        }
+    }
+    match p.symlink_metadata() {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.to_string()),
+        Ok(m) if !m.is_file() => return Err("expected regular LaunchAgent file".into()),
+        _ => {}
+    }
+    let xml = std::fs::read_to_string(&p).map_err(|e| e.to_string())?;
+    if !xml.contains("<!-- Managed by accord service v1 -->")
+        || !xml.contains(&format!("<key>Label</key>\n\t<string>{label}</string>"))
+        || !xml.contains("<key>ACCORD_HOME</key>")
+    {
+        return Err(format!("refusing to modify unmanaged {}", p.display()));
+    }
+    Ok(Some(xml))
+}
+
+/// Create-only on first install. Roll back only bytes that we just wrote.
+#[cfg(any(target_os = "macos", test))]
+fn install_file(
+    path: &Path,
+    xml: &str,
+    old: Option<&str>,
+    loaded: bool,
+    mut load: impl FnMut() -> Result<(), String>,
+) -> Result<(), String> {
+    use std::io::Write;
+    let write = |data: &str| {
+        accord_core::config::write_file_atomic(path, data.as_bytes()).map_err(|e| e.message)
+    };
+    if let Some(previous) = old {
+        if std::fs::read_to_string(path).as_deref().ok() != Some(previous) {
+            return Err("LaunchAgent changed during install".into());
+        }
+        if let Err(err) = write(xml) {
+            if loaded {
+                load()?;
+            }
+            return Err(err);
+        }
+    } else {
+        let parent = path.parent().ok_or("missing LaunchAgents directory")?;
+        let mut temp = tempfile::NamedTempFile::new_in(parent).map_err(|e| e.to_string())?;
+        temp.write_all(xml.as_bytes())
+            .and_then(|()| temp.as_file().sync_all())
+            .map_err(|e| e.to_string())?;
+        temp.persist_noclobber(path).map_err(|e| e.to_string())?;
+    }
+    if let Err(err) = load() {
+        if !path.symlink_metadata().is_ok_and(|m| m.is_file())
+            || std::fs::read_to_string(path).as_deref().ok() != Some(xml)
+        {
+            return Err(format!(
+                "{err}. The plist changed during bootstrap, so rollback was skipped"
+            ));
+        }
+        let restore = match old {
+            Some(previous) => write(previous).and_then(|()| if loaded { load() } else { Ok(()) }),
+            None => std::fs::remove_file(path).map_err(|e| e.to_string()),
+        };
+        return Err(match restore {
+            Ok(()) => err,
+            Err(other) => format!("{err}. Rollback failed: {other}"),
+        });
+    }
+    Ok(())
 }
 
 #[cfg(target_os = "macos")]
@@ -170,31 +266,49 @@ mod mac {
                 accordd.display()
             ));
         }
-        std::fs::metadata(accordd).map_err(|e| format!("accordd binary: {e}"))?;
+        accord_core::storage::require_executable(accordd)
+            .map_err(|e| format!("accordd binary: {e}"))?;
+        let old = super::owned_plist(home, label)?;
+        let dom = domain()?;
+        let target = format!("{dom}/{label}");
+        let loaded = is_loaded(&target)?;
+        if loaded && old.is_none() {
+            return Err("LaunchAgent label already in use".into());
+        }
         let p = super::plist_path(home, label);
         std::fs::create_dir_all(super::log_dir(data_dir)).map_err(|e| e.to_string())?;
         if let Some(d) = p.parent() {
             std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
         }
-        std::fs::write(&p, super::plist(label, accordd, data_dir, Some(home)))
-            .map_err(|e| format!("{}: {e}", p.display()))?;
-        let dom = domain()?;
-        let _ = launchctl(&["bootout", &format!("{dom}/{label}")]);
-        launchctl(&["bootstrap", &dom, &p.display().to_string()])?;
+        let xml = super::plist(label, accordd, data_dir, Some(home));
+        let path = p.display().to_string();
+        if loaded {
+            launchctl(&["bootout", &target])?;
+        }
+        super::install_file(&p, &xml, old.as_deref(), loaded, || {
+            launchctl(&["bootstrap", &dom, &path]).map(|_| ())
+        })?;
         Ok(p)
     }
 
     pub fn uninstall(label: &str, home: &Path) -> Result<(), String> {
         let p = super::plist_path(home, label);
-        let res = launchctl(&["bootout", &format!("{}/{label}", domain()?)]);
-        match std::fs::remove_file(&p) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(format!("{}: {e}", p.display())),
+        if super::owned_plist(home, label)?.is_none() {
+            return Ok(());
         }
-        match res {
-            Ok(_) => Ok(()),
-            Err(e) if e.contains("No such process") || e.contains("Could not find") => Ok(()),
+        let target = format!("{}/{label}", domain()?);
+        if is_loaded(&target)? {
+            launchctl(&["bootout", &target])?;
+        }
+        std::fs::remove_file(&p).map_err(|e| e.to_string())
+    }
+
+    fn is_loaded(target: &str) -> Result<bool, String> {
+        match launchctl(&["print", target]) {
+            Ok(_) => Ok(true),
+            Err(e) if e.contains("No such process") || e.contains("Could not find service") => {
+                Ok(false)
+            }
             Err(e) => Err(e),
         }
     }
@@ -212,6 +326,7 @@ pub fn install(
     data_dir: &Path,
     home: &Path,
 ) -> Result<PathBuf, String> {
+    validate_label(label)?;
     #[cfg(target_os = "macos")]
     {
         mac::install(label, accordd, data_dir, home)
@@ -225,6 +340,7 @@ pub fn install(
 
 /// Unloads the agent (`launchctl bootout`) and removes the plist.
 pub fn uninstall(label: &str, home: &Path) -> Result<(), String> {
+    validate_label(label)?;
     #[cfg(target_os = "macos")]
     {
         mac::uninstall(label, home)
@@ -238,6 +354,7 @@ pub fn uninstall(label: &str, home: &Path) -> Result<(), String> {
 
 /// `launchctl print gui/<uid>/<label>`.
 pub fn status(label: &str) -> Result<String, String> {
+    validate_label(label)?;
     #[cfg(target_os = "macos")]
     {
         mac::status(label)
@@ -349,6 +466,55 @@ mod tests {
     fn path_has_no_duplicates() {
         let p = agent_path(Path::new("/usr/local/bin/accordd"), None);
         assert_eq!(p, DEFAULT_PATH);
+    }
+
+    #[test]
+    fn failed_bootstrap_restores_prior_agent_and_never_clobbers_a_collision() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("agent.plist");
+        std::fs::write(&path, "old").unwrap();
+        assert!(
+            install_file(&path, "new", None, false, || panic!(
+                "must refuse collision"
+            ))
+            .is_err()
+        );
+        let mut attempts = 0;
+        let error = install_file(&path, "new", Some("old"), true, || {
+            attempts += 1;
+            if attempts == 1 {
+                return Err("load failed".into());
+            }
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), "old");
+            Ok(())
+        })
+        .unwrap_err();
+        assert_eq!(error, "load failed");
+        assert_eq!(attempts, 2);
+        let fresh = dir.path().join("fresh.plist");
+        assert!(install_file(&fresh, "new", None, false, || Err("load failed".into())).is_err());
+        assert!(!fresh.exists());
+    }
+
+    #[test]
+    fn ownership_is_required_before_modification() {
+        let d = tempfile::tempdir().unwrap();
+        let home = d.path();
+        for label in ["", "../other", "/usr", "a/b", "-bad", "a b"] {
+            assert!(owned_plist(home, label).is_err());
+        }
+        let p = plist_path(home, "x");
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(&p, "unrelated").unwrap();
+        assert!(owned_plist(home, "x").is_err());
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "unrelated");
+        std::fs::write(&p, plist("x", Path::new("/bin/accordd"), home, Some(home))).unwrap();
+        assert!(owned_plist(home, "x").unwrap().is_some());
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&p, plist_path(home, "y")).unwrap();
+            assert!(owned_plist(home, "y").is_err());
+        }
     }
 
     #[test]

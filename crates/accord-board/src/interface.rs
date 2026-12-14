@@ -33,6 +33,12 @@ pub struct PlanFileChange {
 /// question).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct InterfaceAsk {
+    /// Versions reviewed in this proposal. Legacy proposals require a fresh decision.
+    #[serde(default)]
+    pub base_decision: String,
+    /// SHA-256 of the reviewed plan file.
+    #[serde(default)]
+    pub base_yaml_hash: String,
     /// The asking phase.
     pub asker_phase: String,
     /// The asking job.

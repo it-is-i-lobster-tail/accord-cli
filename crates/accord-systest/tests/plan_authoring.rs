@@ -436,8 +436,8 @@ async fn journey(mut app: App, d: &Daemon, fe: &FakeEnv, sb: &Sandbox) {
     assert_eq!(got.ok("get")["yaml"].as_str().unwrap(), yaml);
 
     // ---- make it the default of a project repo.
-    let proj_repo = sb.repo();
-    let other_repo = sb.repo();
+    let proj_repo = sb.trusted_repo(&d.home).await;
+    let other_repo = sb.trusted_repo(&d.home).await;
     let bad = app
         .call(
             "accord_save_project",
@@ -555,6 +555,19 @@ async fn journey(mut app: App, d: &Daemon, fe: &FakeEnv, sb: &Sandbox) {
         .await;
     assert_eq!(bad.code("unknown plan"), "not_found", "{}", bad.body);
     wait_done(&mut app, &o2).await;
+    let work = app
+        .call("accord_board", json!({"objective_id": o2, "view": "work"}))
+        .await;
+    let work = work.ok("quick plan work");
+    let candidate = work["candidates"]
+        .as_array()
+        .expect("candidates")
+        .iter()
+        .find(|candidate| candidate["id"] == work["current_candidate_id"])
+        .expect("current mechanical merge");
+    assert_eq!(candidate["state"], "merged", "{candidate}");
+    assert_eq!(candidate["build_result"], "skipped", "{candidate}");
+    assert_eq!(candidate["build_ran"], false, "{candidate}");
 
     // ---- objective 3: the authored plan named explicitly, in another
     // repository, at the large level: the writer runs on codex.

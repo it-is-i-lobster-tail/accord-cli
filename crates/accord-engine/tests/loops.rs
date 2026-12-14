@@ -4,12 +4,14 @@
 mod common;
 
 use accord_board::CriterionStatus;
+use accord_core::config::ProviderKind;
+use accord_core::ops::ObjectiveSetPlan;
 use accord_core::record::CheckLevel;
 use accord_core::record::{
     Answer, ApprovalState, BaselineState, Criterion, Escalation, ObjectiveState, Phase, Readiness,
     TaskState, Verdict,
 };
-use accord_core::{Job, JobKind, JobState, Op, Persona};
+use accord_core::{AssignmentState, Config, Job, JobKind, JobState, Op, Persona};
 use accord_engine::workflow::{OPT_CONTINUE, OPT_STOP};
 use accord_engine::{OutcomeKind, REASON_NO_INDEPENDENT_PROVIDER};
 use common::*;
@@ -240,6 +242,131 @@ fn no_independent_provider() {
     assert_eq!(h2.obj_state().0, ObjectiveState::Completed);
 }
 
+fn provider_alias(cfg: &mut Config, source: &str, alias: &str, binary: &str) {
+    let mut provider = cfg.providers[source].clone();
+    provider.binary = binary.into();
+    cfg.providers.insert(alias.into(), provider);
+    let mut profile = cfg.profiles[source].clone();
+    profile.provider = alias.into();
+    cfg.profiles.insert(alias.into(), profile);
+}
+
+#[test]
+fn two_live_provider_aliases_do_not_count_as_independent_checkers() {
+    for (kind, allow_same_provider, completes) in [
+        (ProviderKind::Claude, false, false),
+        (ProviderKind::Claude, true, true),
+        (ProviderKind::Script, false, true),
+    ] {
+        let mut cfg = test_config();
+        cfg.allow_same_provider = allow_same_provider;
+        let provider = cfg.providers.get_mut("claude").unwrap();
+        provider.kind = kind;
+        provider.binary = "/local/workers/first".into();
+        let alias_binary = if kind == ProviderKind::Script {
+            // Script identities stay independent even with the same executable.
+            "/local/workers/first"
+        } else {
+            "/local/workers/second"
+        };
+        provider_alias(&mut cfg, "claude", "other-profile", alias_binary);
+        let mut h = Harness::with_config("provider_aliases", cfg);
+        h.add_plan(
+            "aliases",
+            "version: 1
+name: aliases
+acceptance: none
+agents:
+  author: {profile: claude}
+  checker: {profile: other-profile}
+phases:
+  - id: design
+    kind: design
+    agent: author
+    check: {agent: checker, independent_provider: true}
+",
+        );
+        h.create_with(vec![], Some("aliases"), None, None).unwrap();
+        h.run_all();
+        if completes {
+            assert_eq!(h.obj_state().0, ObjectiveState::Completed);
+            let checker = h.find_asg(Persona::Challenger, &h.obj).expect("checker");
+            assert_eq!(checker.provider, "other-profile");
+        } else {
+            let (state, data) = h.obj_state();
+            assert_eq!(state, ObjectiveState::Blocked);
+            assert_eq!(data.status_reason, REASON_NO_INDEPENDENT_PROVIDER);
+            assert!(
+                h.jobs_in(None)
+                    .iter()
+                    .all(|job| job.kind != JobKind::Challenge)
+            );
+        }
+    }
+}
+
+#[test]
+fn a_replan_reselects_a_reviewer_who_now_shares_the_authors_provider_family() {
+    let mut cfg = test_config();
+    provider_alias(
+        &mut cfg,
+        "codex",
+        "codex-checker",
+        "/local/workers/codex-checker",
+    );
+    let mut h = Harness::with_config("replan_provider_family", cfg);
+    for (name, author) in [("original", "claude"), ("replanned", "codex")] {
+        h.add_plan(
+            name,
+            &format!(
+                "version: 1
+name: {name}
+acceptance: none
+agents:
+  author: {{profile: {author}}}
+  checker: {{profile: [codex-checker, claude]}}
+phases:
+  - id: implement
+    kind: implement
+    agent: author
+    check: {{agent: checker, independent_provider: true}}
+"
+            ),
+        );
+    }
+    h.create_with(vec![], Some("original"), None, None).unwrap();
+    let authored = h.run_until(JobKind::Implement);
+    assert_eq!(h.asg(&authored.assignment_id).provider, "claude");
+    h.run_job(&authored).expect("first implementation");
+    let checked = h.run_until(JobKind::Review);
+    assert_eq!(h.asg(&checked.assignment_id).provider, "codex-checker");
+    h.on.insert(JobKind::Review, always_challenge());
+    h.run_job(&checked).expect("review asks for changes");
+    h.on.remove(&JobKind::Review);
+
+    h.must_user(vec![ch_id(
+        Op::ObjectiveSetPlan,
+        &h.obj,
+        &ObjectiveSetPlan {
+            plan: Some("replanned".into()),
+            reason: "change the implementer's profile".into(),
+            ..Default::default()
+        },
+    )]);
+    let reworked = h.run_until(JobKind::Implement);
+    assert_eq!(h.asg(&reworked.assignment_id).provider, "codex");
+    h.run_job(&reworked).expect("replacement implementation");
+    let review = h.run_until(JobKind::Review);
+    assert_ne!(review.assignment_id, checked.assignment_id);
+    assert_eq!(h.asg(&review.assignment_id).provider, "claude");
+    assert_eq!(
+        h.asg(&checked.assignment_id).state,
+        AssignmentState::Released
+    );
+    h.run_all();
+    assert_eq!(h.obj_state().0, ObjectiveState::Completed);
+}
+
 #[test]
 fn review_cycles_escalation() {
     let mut h = Harness::new("review_cycles_escalation");
@@ -342,4 +469,77 @@ fn add_criterion_reopens_completed() {
     let b = h.board();
     assert_eq!(b.live_tasks().len(), 1);
     assert_eq!(b.tasks().len(), 2);
+}
+
+#[test]
+fn checker_uses_recorded_author_family_after_restart() {
+    for (keep_family, change_author, allowed) in [
+        (true, true, true),
+        (false, false, true),
+        (false, true, false),
+    ] {
+        let mut h = Harness::new("historical_author_family");
+        h.create(vec![]);
+        let checker = h.run_until(JobKind::Challenge);
+        let author = h.find_asg(Persona::Architect, &h.obj).unwrap();
+        let checker_kind = h.cfg.providers[&h.asg(&checker.assignment_id).provider].kind;
+        assert_ne!(h.cfg.providers[&author.provider].kind, checker_kind);
+        if !keep_family {
+            h.store
+                .write(|tx| tx.remove_meta(&format!("engine.provider_kind.{}", author.id)))
+                .unwrap();
+        }
+        if change_author {
+            h.cfg.providers.get_mut(&author.provider).unwrap().kind = checker_kind;
+        }
+        h.reopen();
+        let result = h.run_job(&checker);
+        if allowed {
+            result.unwrap();
+        } else {
+            want_code(result, accord_core::error::Code::Forbidden);
+        }
+    }
+}
+
+#[test]
+fn repurposing_an_author_alias_cannot_unblock_a_same_family_checker() {
+    let mut cfg = test_config();
+    provider_alias(&mut cfg, "claude", "checker-alias", "/local/checker");
+    let mut h = Harness::with_config("reopen_same_family_checker", cfg);
+    h.add_plan(
+        "aliases",
+        "version: 1
+name: aliases
+acceptance: none
+agents:
+  author: {profile: claude}
+  checker: {profile: checker-alias}
+phases:
+  - id: design
+    kind: design
+    agent: author
+    check: {agent: checker, independent_provider: true}
+",
+    );
+    h.create_with(vec![], Some("aliases"), None, None).unwrap();
+    h.run_all();
+    assert_eq!(
+        h.obj_state().1.status_reason,
+        REASON_NO_INDEPENDENT_PROVIDER
+    );
+    h.cfg.providers.get_mut("claude").unwrap().kind = ProviderKind::Codex;
+    h.reopen();
+    h.must_user(vec![ch(
+        Op::ObjectivePause,
+        &accord_core::ops::Reason {
+            reason: "pause".into(),
+        },
+    )]);
+    h.must_user(vec![ch_nil(Op::ObjectiveResume)]);
+    assert_eq!(
+        h.obj_state().1.status_reason,
+        REASON_NO_INDEPENDENT_PROVIDER
+    );
+    assert!(h.queued().iter().all(|j| j.kind != JobKind::Challenge));
 }

@@ -3,8 +3,8 @@
 use std::fmt;
 
 use accord_core::record::{
-    CandidateState, CheckLevel, CheckResult, CriterionState, Escalation, FindingState, Phase,
-    QuestionState, Readiness, Severity, TaskState,
+    CheckLevel, CheckResult, CriterionState, Escalation, FindingState, Phase, QuestionState,
+    Readiness, Severity, TaskState,
 };
 use accord_plan::{Acceptance, PhaseKind};
 use serde::Serialize;
@@ -21,10 +21,10 @@ pub enum CriterionStatus {
     /// A linked task is blocked/escalated, or an open question blocks it.
     Blocked,
     /// The newest evidence (current criterion rev) on the newest
-    /// non-superseded built candidate is `fail`, even while corrective work
+    /// non-superseded integrated candidate is `fail`, even while corrective work
     /// makes that candidate no longer current.
     Failed,
-    /// No linked task, a linked task not approved, or no current built
+    /// No linked task, a linked task not approved, or no current integrated
     /// candidate.
     MissingWork,
     /// Evidence exists but none is current.
@@ -105,8 +105,10 @@ pub enum GapKind {
     Plan,
     /// A non-cancelled task is not approved at its current commit.
     Task,
-    /// No current built candidate.
+    /// No current integrated candidate.
     Candidate,
+    /// The current verification lacks an accepted terminal report.
+    Verification,
     /// An open question.
     Question,
     /// A required active criterion is not satisfied.
@@ -132,6 +134,7 @@ impl GapKind {
             GapKind::Plan => "plan",
             GapKind::Task => "task",
             GapKind::Candidate => "candidate",
+            GapKind::Verification => "verification",
             GapKind::Question => "question",
             GapKind::Criterion => "criterion",
             GapKind::Finding => "finding",
@@ -206,8 +209,8 @@ impl Board {
     /// | status | when |
     /// |---|---|
     /// | blocked | a linked task is blocked/escalated, or an open question blocks it |
-    /// | failed | newest evidence (current criterion rev) on the newest non-superseded built candidate is fail, even while corrective work makes that candidate no longer current |
-    /// | missing_work | no linked task, a linked task not approved, or no current built candidate |
+    /// | failed | newest evidence (current criterion rev) on the newest non-superseded integrated candidate is fail, even while corrective work makes that candidate no longer current |
+    /// | missing_work | no linked task, a linked task not approved, or no current integrated candidate |
     /// | stale_evidence | evidence exists but none is current |
     /// | missing_evidence | integrated, no evidence at all |
     /// | satisfied | newest current evidence is pass |
@@ -295,12 +298,12 @@ impl Board {
         }
 
         // failed: the newest evidence for the current criterion rev on the
-        // newest non-superseded built candidate is a fail. Candidates are
-        // superseded only by a newer candidate.record, so no newer built
+        // newest non-superseded integrated candidate is a fail. Candidates are
+        // superseded only by a newer candidate.record, so no newer integrated
         // candidate (with or without passing evidence) can exist; while
         // corrective work is pending that candidate is no longer current, but
         // the failure stays visible.
-        if let Some(lc) = self.latest_built_candidate() {
+        if let Some(lc) = self.latest_integrated_candidate() {
             let ev = self.evidence_for(id);
             let newest_on_lc = newest(ev.into_iter().filter(|e| self.evidence_current_for(e, lc)));
             if let Some(e) = newest_on_lc.filter(|e| e.data.result == CheckResult::Fail) {
@@ -351,8 +354,7 @@ impl Board {
             return set(
                 cs,
                 CriterionStatus::MissingWork,
-                "Linked tasks are approved but no current built candidate integrates them."
-                    .to_owned(),
+                "Linked tasks are approved but no current candidate integrates them.".to_owned(),
             );
         };
 
@@ -375,7 +377,7 @@ impl Board {
                 return set(cs, CriterionStatus::Satisfied, reason);
             }
             // Unreachable in practice (the current candidate is the newest
-            // built one, handled above); kept so a non-pass never reads
+            // integrated one, handled above); kept so a non-pass never reads
             // satisfied.
             let reason = format!(
                 "Newest current evidence {} on {place} is {}{}.",
@@ -401,13 +403,13 @@ impl Board {
         set(cs, CriterionStatus::MissingEvidence, reason)
     }
 
-    /// The newest candidate that is built (not superseded or build_failed),
+    /// The newest candidate that meets the plan’s integration requirements,
     /// current or not.
-    fn latest_built_candidate(&self) -> Option<&Candidate> {
+    fn latest_integrated_candidate(&self) -> Option<&Candidate> {
         self.candidates
             .iter()
             .rev()
-            .find(|c| c.state == CandidateState::Built)
+            .find(|c| self.candidate_integrated(c))
     }
 
     // ------------------------------------------------------------ blocking helpers
@@ -502,6 +504,34 @@ impl Board {
             ));
         }
         (verdict(&gaps), gaps)
+    }
+
+    /// Stable across partial evidence and unrelated board changes.
+    pub fn verification_key(&self, candidate: &Candidate) -> Option<String> {
+        let phase = self.plan_phase(PhaseKind::Verify)?;
+        let criteria: std::collections::BTreeMap<_, _> = self
+            .active_criteria()
+            .into_iter()
+            .map(|c| (&c.rec.id, c.rec.rev))
+            .collect();
+        let inputs =
+            serde_json::to_vec(&(&candidate.rec.id, &candidate.data.commit, phase, criteria))
+                .ok()?;
+        Some(accord_core::ids::sha256_hex(inputs))
+    }
+
+    /// Read raw service data. Looking up the phase result here would recurse into readiness.
+    pub fn verification_receipt(&self, candidate: &Candidate) -> Option<&str> {
+        let phase = self.plan_phase(PhaseKind::Verify)?;
+        let saved = self
+            .published_for(&phase.id)?
+            .data
+            .service
+            .get(&candidate.rec.id)?;
+        if saved["inputs"].as_str()? != self.verification_key(candidate)? {
+            return None;
+        }
+        saved["request"].as_str().filter(|s| !s.is_empty())
     }
 
     /// Whether verification is done: the plan has a `verify` phase and
@@ -601,7 +631,7 @@ impl Board {
                 gaps.push(Gap::new(
                     GapKind::Candidate,
                     None,
-                    "No current built candidate integrating every approved task.".to_owned(),
+                    "No current candidate integrates every approved task.".to_owned(),
                 ));
             }
         }
@@ -616,6 +646,15 @@ impl Board {
             ));
         }
         if has(PhaseKind::Verify) {
+            if let Some(candidate) = self.current_candidate()
+                && self.verification_receipt(candidate).is_none()
+            {
+                gaps.push(Gap::new(
+                    GapKind::Verification,
+                    Some(&candidate.rec.id),
+                    "Waiting for an accepted final verification report.".to_owned(),
+                ));
+            }
             for cs in self.acceptance() {
                 if !cs.required || cs.status == CriterionStatus::Satisfied {
                     continue;
@@ -660,7 +699,7 @@ impl Board {
     /// | design | no approved baseline |
     /// | planning | no approved plan |
     /// | implementation | no approved plan, or some live task is not approved |
-    /// | integration | no current built candidate |
+    /// | integration | no current integrated candidate |
     /// | verification | not ready (ignoring user gates) |
     ///
     /// `selecting` while the plan is being chosen; `acceptance` when every

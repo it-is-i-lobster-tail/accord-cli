@@ -9,7 +9,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+
 use std::sync::{Mutex, PoisonError};
 
 use accord_core::record::{Objective, TaskCommit, TaskState};
@@ -36,6 +36,47 @@ pub(crate) struct Layout {
 }
 
 impl Layout {
+    // A task's Git base may later become an internal dependency merge.
+    // Keep its original project prerequisite separate for offline recovery.
+    fn record_origin(&self, dir: &Path, external: &str) -> Result<()> {
+        let marker = dir.with_extension("origin");
+        accord_core::storage::check(&marker)?;
+        accord_core::config::write_file_atomic(&marker, external.as_bytes())
+    }
+
+    fn open_repository(&self, repo: &Path) -> Result<wt::Repo> {
+        let auth = accord_core::trust::authorization(&self.data_dir, repo)?;
+        let git = wt::Repo::open(&auth.root).map_err(wt_err("open repository"))?;
+        if git.path() != auth.root
+            || accord_core::trust::authorization(&self.data_dir, git.path())? != auth
+        {
+            return Err(Error::forbidden(
+                "repository identity changed while resolving its Git root",
+            ));
+        }
+        Ok(git)
+    }
+
+    /// Confirm the destination is managed. Existing linked checkouts must
+    /// still belong to the repository before Git can reuse or remove them.
+    fn prepare_checkout(&self, repo: &Path, dir: &Path) -> Result<()> {
+        accord_core::trust::check_worktree_location(&self.data_dir, dir)?;
+        if dir.exists() {
+            let empty = std::fs::read_dir(dir)
+                .map_err(|e| Error::invalid(format!("{}: {e}", dir.display())))?
+                .next()
+                .is_none();
+            if !empty {
+                accord_core::trust::require_worktree(&self.data_dir, repo, dir)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn require_checkout(&self, repo: &Path, dir: &Path) -> Result<()> {
+        accord_core::trust::require_worktree(&self.data_dir, repo, dir).map(|_| ())
+    }
+
     pub(crate) fn obj_dir(&self, obj: &str) -> PathBuf {
         self.data_dir.join("worktrees").join(obj)
     }
@@ -176,8 +217,8 @@ pub(crate) struct Workspace {
     pub(crate) env_desc: String,
     /// review: `git diff --stat base..candidate`.
     pub(crate) diff_stat: String,
-    /// verify: output of the environment setup commands.
-    pub(crate) setup_log: String,
+    /// Setup runs asynchronously under the job deadline.
+    pub(crate) setup: Vec<String>,
 
     /// Disposable checkout (review): removed after the run.
     pub(crate) remove_after: bool,
@@ -214,8 +255,10 @@ pub(crate) fn prepare(
     jc: &JobContext<'_>,
 ) -> std::result::Result<Workspace, String> {
     let od = jc.obj();
-    let repo = wt::Repo::open(&od.repo_path)
-        .map_err(|e| format!("open repository {:?}: {e}", od.repo_path))?;
+    let repo = layout
+        .open_repository(Path::new(&od.repo_path))
+        .map_err(|e| e.message)?;
+    let root = repo.path();
     let base_branch = if od.base_branch.is_empty() {
         repo.current_branch()
             .ok()
@@ -241,6 +284,9 @@ pub(crate) fn prepare(
             let t = jc.task.as_ref().ok_or("implement job without a task")?;
             let tid = t.rec.id.as_str();
             ws.dir = layout.task_dir(obj, tid);
+            layout
+                .prepare_checkout(root, &ws.dir)
+                .map_err(|e| e.message)?;
             ws.branch = task_branch(obj, tid);
             ws.access = Access::WorkspaceWrite;
             // Task.base_commit is set by the coordinator for a task that must
@@ -258,6 +304,11 @@ pub(crate) fn prepare(
                 // approved commits of the dependencies.
                 repo.ensure_task(&ws.dir, &ws.branch, &base_head)
                     .map_err(|e| format!("task worktree: {e}"))?;
+                if wt::head_of(&ws.dir).map_err(|e| e.to_string())? == base_head {
+                    layout
+                        .record_origin(&ws.dir, &base_head)
+                        .map_err(|e| e.message)?;
+                }
                 let deps = dep_commits(jc, t)?;
                 if !deps.is_empty() {
                     wt::merge(
@@ -270,50 +321,43 @@ pub(crate) fn prepare(
                 }
                 base = wt::head_of(&ws.dir).map_err(|e| e.to_string())?;
             } else {
+                // Corrective tasks can begin directly at an integration
+                // candidate. Keep the external prerequisite, not that
+                // unpushed candidate, as the recovery boundary.
+                let new_task = !repo.branch_exists(&ws.branch).map_err(|e| e.to_string())?;
                 repo.ensure_task(&ws.dir, &ws.branch, &base)
                     .map_err(|e| format!("task worktree: {e}"))?;
-                // The service moved the task onto a new base (its commit
-                // conflicted when the service merged the approved tasks):
-                // bring that base into the task branch.
-                let recorded = layout
-                    .read_task_base(obj, tid)
-                    .map_err(|e| format!("read task base: {}", e.message))?;
-                if !recorded.is_empty() && recorded != base {
-                    match wt::merge(
-                        &ws.dir,
-                        std::slice::from_ref(&base),
-                        &author_name(jc.persona, &jc.asg.provider),
-                        AUTHOR_EMAIL,
-                    ) {
-                        Ok(()) => {}
-                        Err(wt::Error::Conflict { files, .. }) => ws.conflicts.push(format!(
-                            "merging the new base {base} into your task branch conflicts in: {}; run `git merge {base}`, resolve the conflicts keeping the intent of both sides, and commit",
-                            files.join(", ")
-                        )),
-                        Err(e) => return Err(format!("merge new base into task worktree: {e}")),
-                    }
+                if new_task
+                    && wt::is_ancestor(&ws.dir, &base_head, &base).map_err(|e| e.to_string())?
+                {
                     layout
-                        .write_task_base(obj, tid, &base)
-                        .map_err(|e| format!("record task base: {}", e.message))?;
+                        .record_origin(&ws.dir, &base_head)
+                        .map_err(|e| e.message)?;
+                }
+                // The base file is a requirement, never proof of a successful merge.
+                if let Some(files) = wt::prepare_resolution(
+                    &ws.dir,
+                    &base,
+                    &author_name(jc.persona, &jc.asg.provider),
+                    AUTHOR_EMAIL,
+                )
+                .map_err(|e| format!("prepare requested task base: {e}"))?
+                {
+                    ws.conflicts.push(format!("A merge of {base} is in progress. Resolve remaining conflicts ({}) preserving both sides, git add resolved files and finish with git commit. Do not abort the merge.",files.join(", ")));
                 }
             }
-            // The inspector reads the base from this file (it cannot read
-            // the store).
-            if layout
-                .read_task_base(obj, tid)
-                .map_err(|e| e.message)?
-                .is_empty()
-            {
-                layout
-                    .write_task_base(obj, tid, &base)
-                    .map_err(|e| format!("record task base: {}", e.message))?;
-            }
+            layout
+                .write_task_base(obj, tid, &base)
+                .map_err(|e| format!("record required task base: {}", e.message))?;
             ws.base = base;
         }
         JobKind::Review => {
             let t = jc.task.as_ref().ok_or("review job without a task")?;
             let tid = t.rec.id.as_str();
             ws.dir = layout.obj_dir(obj).join(format!("review-{tid}"));
+            layout
+                .prepare_checkout(root, &ws.dir)
+                .map_err(|e| e.message)?;
             ws.commit.clone_from(&t.data.candidate_commit);
             ws.access = Access::WorkspaceWrite; // disposable: reviewers build and test
             ws.remove_after = true;
@@ -335,11 +379,17 @@ pub(crate) fn prepare(
         }
         JobKind::Integrate => {
             ws.dir = layout.integration_dir(obj);
+            layout
+                .prepare_checkout(root, &ws.dir)
+                .map_err(|e| e.message)?;
             ws.branch = integration_branch(obj);
             ws.access = Access::WorkspaceWrite;
             ws.base.clone_from(&base_head);
             repo.ensure_integration(&ws.dir, &ws.branch, &base_head)
                 .map_err(|e| format!("integration worktree: {e}"))?;
+            layout
+                .record_origin(&ws.dir, &base_head)
+                .map_err(|e| e.message)?;
             ws.approved = approved_task_commits(jc)?;
             let author = author_name(Persona::Integrator, &jc.asg.provider);
             for tc in &ws.approved {
@@ -377,7 +427,11 @@ pub(crate) fn prepare(
                 .candidate
                 .as_ref()
                 .ok_or("verify job without a candidate")?;
+            ws.remove_after = true;
             ws.dir = layout.obj_dir(obj).join(format!("verify-{}", c.rec.id));
+            layout
+                .prepare_checkout(root, &ws.dir)
+                .map_err(|e| e.message)?;
             ws.commit.clone_from(&c.data.commit);
             ws.access = Access::WorkspaceWrite;
             repo.remove(&ws.dir)
@@ -385,19 +439,7 @@ pub(crate) fn prepare(
             repo.ensure_detached(&ws.dir, &c.data.commit)
                 .map_err(|e| format!("verify worktree: {e}"))?;
             ws.env.clone_from(&env.env);
-            let mut log = String::new();
-            for cmdline in &env.setup {
-                let (out, ok) = run_setup(&ws.dir, cmdline, &env.env);
-                log.push_str(&format!("$ {cmdline}\n{out}\n"));
-                if let Err(status) = ok {
-                    return Err(format!(
-                        "verification environment {:?} setup command {cmdline:?} failed: {status}\n{}",
-                        ws.env_name,
-                        tail(&out, 4000)
-                    ));
-                }
-            }
-            ws.setup_log = log;
+            ws.setup = env.setup;
         }
         JobKind::Research
         | JobKind::Design
@@ -410,7 +452,11 @@ pub(crate) fn prepare(
         | JobKind::Supply
         | JobKind::Consult
         | JobKind::Manage => {
+            ws.remove_after = true;
             ws.dir = layout.obj_dir(obj).join(format!("read-{}", jc.asg.id));
+            layout
+                .prepare_checkout(root, &ws.dir)
+                .map_err(|e| e.message)?;
             ws.commit.clone_from(&base_head);
             ws.access = Access::ReadOnly;
             ws.allow_network = jc.persona == Persona::Researcher;
@@ -418,15 +464,34 @@ pub(crate) fn prepare(
                 .map_err(|e| format!("read-only checkout: {e}"))?;
         }
     }
+    layout
+        .require_checkout(root, &ws.dir)
+        .map_err(|e| e.message)?;
     Ok(ws)
 }
 
 /// Discards a disposable checkout.
-pub(crate) fn cleanup(repo_path: &str, ws: &Workspace) {
+pub(crate) fn cleanup(
+    engine: &accord_engine::Engine,
+    layout: &Layout,
+    objective: &str,
+    ws: &Workspace,
+) {
     if !ws.remove_after {
         return;
     }
-    if let Ok(repo) = wt::Repo::open(repo_path)
+    let repo_path = match engine.authorized_repository(objective) {
+        Ok(repo) => repo,
+        Err(e) => {
+            tracing::warn!(dir = %ws.dir.display(), error = %e, "leaving disposable checkout in place");
+            return;
+        }
+    };
+    if let Err(e) = layout.require_checkout(&repo_path, &ws.dir) {
+        tracing::warn!(dir = %ws.dir.display(), error = %e, "leaving disposable checkout in place");
+        return;
+    }
+    if let Ok(repo) = layout.open_repository(&repo_path)
         && let Err(e) = repo.remove(&ws.dir)
     {
         tracing::warn!(dir = %ws.dir.display(), err = %e, "remove disposable checkout");
@@ -489,46 +554,6 @@ fn approved_task_commits(jc: &JobContext<'_>) -> std::result::Result<Vec<TaskCom
     Ok(out)
 }
 
-/// Runs one verification setup command with `sh -c` in `dir`; returns the
-/// combined output and the exit status.
-fn run_setup(
-    dir: &Path,
-    cmdline: &str,
-    env: &BTreeMap<String, String>,
-) -> (String, std::result::Result<(), String>) {
-    match Command::new("sh")
-        .arg("-c")
-        .arg(cmdline)
-        .current_dir(dir)
-        .envs(env)
-        .output()
-    {
-        Err(e) => (String::new(), Err(e.to_string())),
-        Ok(o) => {
-            let mut s = String::from_utf8_lossy(&o.stdout).into_owned();
-            s.push_str(&String::from_utf8_lossy(&o.stderr));
-            let st = if o.status.success() {
-                Ok(())
-            } else {
-                Err(o.status.to_string())
-            };
-            (s, st)
-        }
-    }
-}
-
-/// The last `n` bytes of `s` (on a char boundary), marked when cut.
-pub(crate) fn tail(s: &str, n: usize) -> String {
-    if s.len() <= n {
-        return s.to_owned();
-    }
-    let mut start = s.len() - n;
-    while !s.is_char_boundary(start) {
-        start += 1;
-    }
-    format!("…{}", &s[start..])
-}
-
 // ---------------------------------------------------------------- recovery
 
 /// Describes what an interrupted attempt left behind. It only reads:
@@ -536,6 +561,7 @@ pub(crate) fn tail(s: &str, n: usize) -> String {
 /// session in the same worktree) can build on them.
 pub(crate) fn observe_effects(
     layout: &Layout,
+    repo: &Path,
     kind: JobKind,
     obj: &str,
     task: Option<(&str, &str)>,
@@ -551,6 +577,9 @@ pub(crate) fn observe_effects(
                     "task worktree {} does not exist; no external effects",
                     dir.display()
                 );
+            }
+            if let Err(e) = layout.require_checkout(repo, &dir) {
+                return e.message;
             }
             let head = match wt::head_of(&dir) {
                 Ok(h) => h,
@@ -581,12 +610,18 @@ pub(crate) fn observe_effects(
             }
             s
         }
-        JobKind::Integrate => match wt::head_of(layout.integration_dir(obj)) {
-            Ok(head) => format!(
-                "integration worktree at {head}; it is rebuilt from the base branch on retry (branch kept until then)"
-            ),
-            Err(_) => "no integration worktree state to inspect".into(),
-        },
+        JobKind::Integrate => {
+            let dir = layout.integration_dir(obj);
+            if let Err(e) = layout.require_checkout(repo, &dir) {
+                return e.message;
+            }
+            match wt::head_of(&dir) {
+                Ok(head) => format!(
+                    "integration worktree at {head}; it is rebuilt from the base branch on retry (branch kept until then)"
+                ),
+                Err(_) => "no integration worktree state to inspect".into(),
+            }
+        }
         JobKind::Review | JobKind::Verify => {
             "disposable checkout; any changes in it are discarded on retry".into()
         }
@@ -633,11 +668,21 @@ impl InspectorState {
 pub(crate) struct Inspector(pub(crate) std::sync::Arc<InspectorState>);
 
 impl WorkspaceInspector for Inspector {
-    fn observe_task(&self, objective_id: &str, task_id: &str) -> Result<ObservedCommit> {
+    fn observe_task(
+        &self,
+        repo: &Path,
+        objective_id: &str,
+        task_id: &str,
+    ) -> Result<ObservedCommit> {
         let l = &self.0.layout;
         let dir = l.task_dir(objective_id, task_id);
         if !dir.is_dir() {
             return Err(Error::not_found(format!("no worktree for task {task_id}")));
+        }
+        l.require_checkout(repo, &dir)?;
+        let base = l.read_task_base(objective_id, task_id)?;
+        if base.is_empty() {
+            return Err(Error::conflict("missing required task base"));
         }
         let (head, _) = wt::commit_all(
             &dir,
@@ -646,15 +691,21 @@ impl WorkspaceInspector for Inspector {
             AUTHOR_EMAIL,
         )
         .map_err(wt_err("commit task worktree"))?;
+        if !wt::is_ancestor(&dir, &base, &head).map_err(wt_err("check task ancestry"))? {
+            return Err(Error::conflict(
+                "task HEAD does not include the required base",
+            ));
+        }
         Ok(ObservedCommit {
-            base: l.read_task_base(objective_id, task_id)?,
+            base,
             head,
             branch: task_branch(objective_id, task_id),
         })
     }
 
     fn integrate(&self, req: &IntegrationRequest) -> Result<IntegrationOutcome> {
-        let repo = wt::Repo::open(&req.repo_path).map_err(wt_err("open repository"))?;
+        let repo = self.0.layout.open_repository(Path::new(&req.repo_path))?;
+        let root = repo.path();
         let base_branch = if req.base_branch.is_empty() {
             repo.current_branch()
                 .ok()
@@ -668,9 +719,12 @@ impl WorkspaceInspector for Inspector {
             .map_err(wt_err("resolve base branch"))?;
         let obj = req.objective_id.as_str();
         let dir = self.0.layout.integration_dir(obj);
+        self.0.layout.prepare_checkout(root, &dir)?;
         let branch = integration_branch(obj);
         repo.ensure_integration(&dir, &branch, &base_head)
             .map_err(wt_err("integration worktree"))?;
+        self.0.layout.record_origin(&dir, &base_head)?;
+        self.0.layout.require_checkout(root, &dir)?;
         for (task_id, commit) in &req.tasks {
             match wt::merge(
                 &dir,
@@ -707,6 +761,12 @@ impl WorkspaceInspector for Inspector {
         let dir = match ws.kind {
             JobKind::Implement => l.task_dir(&ws.objective_id, &ws.subject_id),
             JobKind::Integrate => l.integration_dir(&ws.objective_id),
+            JobKind::Verify => l
+                .obj_dir(&ws.objective_id)
+                .join(format!("verify-{}", ws.subject_id)),
+            JobKind::Review => l
+                .obj_dir(&ws.objective_id)
+                .join(format!("review-{}", ws.subject_id)),
             _ => {
                 let read = l
                     .obj_dir(&ws.objective_id)
@@ -719,7 +779,16 @@ impl WorkspaceInspector for Inspector {
             }
         };
         if !dir.is_dir() {
+            if ws.kind == JobKind::Verify {
+                return Err(Error::gate("verification checkout unavailable"));
+            }
             return Ok(None);
+        }
+        let repo = Path::new(&ws.repo_path);
+        if dir == repo {
+            accord_core::trust::require(&l.data_dir, repo)?;
+        } else {
+            l.require_checkout(repo, &dir)?;
         }
         let rel = Path::new(file);
         if rel.is_absolute()
@@ -733,7 +802,8 @@ impl WorkspaceInspector for Inspector {
     }
 
     fn commit_exists(&self, repo_path: &str, commit: &str) -> Result<Option<bool>> {
-        wt::commit_exists(repo_path, commit)
+        let root = accord_core::trust::require(&self.0.layout.data_dir, Path::new(repo_path))?;
+        wt::commit_exists(root, commit)
             .map(Some)
             .map_err(wt_err("look up commit"))
     }
@@ -747,19 +817,21 @@ impl WorkspaceInspector for Inspector {
         if base.is_empty() || head.is_empty() {
             return Ok(None);
         }
-        match wt::changed_files(repo_path, base, head) {
+        let root = accord_core::trust::require(&self.0.layout.data_dir, Path::new(repo_path))?;
+        match wt::changed_files(root, base, head) {
             Ok(f) => Ok(Some(f)),
             Err(_) => Ok(None),
         }
     }
 
-    fn observe_integration(&self, objective_id: &str) -> Result<ObservedCommit> {
+    fn observe_integration(&self, repo: &Path, objective_id: &str) -> Result<ObservedCommit> {
         let dir = self.0.layout.integration_dir(objective_id);
         if !dir.is_dir() {
             return Err(Error::not_found(format!(
                 "no integration worktree for objective {objective_id}"
             )));
         }
+        self.0.layout.require_checkout(repo, &dir)?;
         let (head, _) = wt::commit_all(
             &dir,
             "accord: uncommitted integration work",

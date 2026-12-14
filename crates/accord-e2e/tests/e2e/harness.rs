@@ -6,7 +6,6 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -19,43 +18,13 @@ use serde_json::Value;
 /// A generous bound for a whole objective to complete.
 pub const LONG_WAIT: Duration = Duration::from_secs(150);
 
-// ------------------------------------------------------------------ binaries
+#[path = "../../../accord-systest/src/binaries.rs"]
+mod binaries;
+pub use binaries::Bins;
 
-pub struct Bins {
-    pub accordd: PathBuf,
-    pub accord: PathBuf,
-    pub fake: PathBuf,
-}
-
-/// Builds `accordd` and `accord` once (the test binary only gets
-/// `fakeworker` from cargo) and returns the three paths.
+/// Return this suite's executable paths.
 pub fn bins() -> &'static Bins {
-    static BINS: OnceLock<Bins> = OnceLock::new();
-    BINS.get_or_init(|| {
-        let fake = PathBuf::from(env!("CARGO_BIN_EXE_fakeworker"));
-        let dir = fake.parent().expect("target dir").to_path_buf();
-        let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
-        let mut cmd = Command::new(cargo);
-        cmd.args(["build", "-p", "accordd", "-p", "accord", "--quiet"])
-            .current_dir(env!("CARGO_MANIFEST_DIR"));
-        if dir.file_name().is_some_and(|n| n == "release") {
-            cmd.arg("--release");
-        }
-        let out = cmd.output().expect("run cargo build");
-        assert!(
-            out.status.success(),
-            "cargo build -p accordd -p accord failed:\n{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        let b = Bins {
-            accordd: dir.join("accordd"),
-            accord: dir.join("accord"),
-            fake,
-        };
-        assert!(b.accordd.exists(), "missing {}", b.accordd.display());
-        assert!(b.accord.exists(), "missing {}", b.accord.display());
-        b
-    })
+    binaries::binaries("fakeworker")
 }
 
 // ------------------------------------------------------------------ soft assertions
@@ -254,7 +223,7 @@ impl Env {
                 p.into(),
                 ProviderConfig {
                     kind: ProviderKind::Script,
-                    binary: b.fake.display().to_string(),
+                    binary: b.fakeworker.display().to_string(),
                     args: vec!["--provider".into(), p.into()],
                     env: BTreeMap::from([(
                         scenario::ENV_VAR.to_owned(),
@@ -296,6 +265,7 @@ impl Env {
             cli_seq: AtomicU64::new(0),
         };
         e.make_repo();
+        e.json(&["trust", "grant", e.repo.to_str().unwrap()]);
         e.start();
         e
     }

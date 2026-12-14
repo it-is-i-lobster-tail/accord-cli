@@ -53,6 +53,7 @@ macro_rules! payload {
 
 /// One write transaction's shared state.
 pub(crate) struct Wtx<'a, 't> {
+    pub(crate) git: crate::effects::Git,
     pub(crate) eng: &'a Inner,
     pub(crate) tx: &'a mut WriteTx<'t>,
     pub(crate) req_id: String,
@@ -80,6 +81,7 @@ impl<'a, 't> Wtx<'a, 't> {
         actor: Actor,
     ) -> Self {
         Wtx {
+            git: Default::default(),
             eng,
             tx,
             req_id: req_id.into(),
@@ -304,7 +306,9 @@ pub(crate) fn load_board(
     }
     let cursor = tx.max_seq()?;
     let od = obj.decode::<Objective>()?;
-    let limits = eng.cfg.resolve(od.overrides.as_ref()).limits;
+    let cfg = eng.cfg.resolve(od.overrides.as_ref());
+    let families = crate::persona::assignment_families(tx, &cfg, objective_id, &assignments)?;
+    let limits = cfg.limits;
     let plan = crate::plan::objective_plan(&od, &eng.legacy_plan)?;
     Board::load(State {
         objective: obj,
@@ -316,4 +320,5 @@ pub(crate) fn load_board(
         limits,
         plan,
     })
+    .map(|b| b.with_assignment_families(families))
 }

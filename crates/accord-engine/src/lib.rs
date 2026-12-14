@@ -36,6 +36,7 @@
 #![warn(missing_docs)]
 
 mod consult;
+mod effects;
 pub mod events;
 mod manager;
 pub mod permission;
@@ -43,6 +44,7 @@ pub mod persona;
 pub mod plan;
 mod reads;
 pub mod report;
+mod repository;
 pub mod runtime;
 pub mod tickets;
 pub mod typed;
@@ -112,6 +114,7 @@ pub struct Engine {
 
 /// Shared engine state.
 pub(crate) struct Inner {
+    effects: effects::Locks,
     pub(crate) store: Store,
     pub(crate) cfg: Config,
     pub(crate) version: String,
@@ -201,6 +204,7 @@ impl Engine {
         let plan_source: Arc<dyn PlanSource> = Arc::new(StaticPlanSource::builtin(&cfg));
         let legacy_plan = accord_board::builtin_default_plan()?;
         let inner = Inner {
+            effects: Default::default(),
             store: o.store,
             cfg,
             version: o.version,
@@ -275,6 +279,11 @@ impl Engine {
     }
 
     /// The current plan configuration.
+    pub fn skill_at(&self, name: &str, commit: &str) -> Result<Option<String>> {
+        self.inner.plan_source().skill_at(name, commit)
+    }
+
+    /// The current plan library.
     pub fn plan_snapshot(&self) -> Result<PlanSnapshot> {
         self.inner.plan_source().loaded()
     }

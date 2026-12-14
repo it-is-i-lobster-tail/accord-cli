@@ -7,7 +7,7 @@ use std::collections::{HashMap, HashSet};
 
 use accord_board::{Baseline, Board, Candidate, Output, Plan, Task};
 use accord_core::record::{
-    BaselineState, CandidateState, Objective, OutputState, PlanState, RecordData, TaskState,
+    BaselineState, Objective, OutputState, PlanState, RecordData, TaskState,
 };
 use accord_core::{Assignment, Attempt, Config, Error, Job, JobKind, Persona, Record, Ref, Result};
 
@@ -216,7 +216,10 @@ pub(crate) fn resolve_subjects(b: &Board, job: &Job, asg: &Assignment) -> Result
                 .iter()
                 .find_map(|id| b.task_by_id(id))
                 .ok_or_else(|| missing("task"))?;
-            if t.state != TaskState::InReview || t.data.candidate_commit.is_empty() {
+            if t.state != TaskState::InReview
+                || t.data.candidate_commit.is_empty()
+                || t.rec.rev != job.subject_rev
+            {
                 return Err(Error::gate(format!(
                     "task {} is {} without a candidate in review",
                     t.rec.id, t.state
@@ -229,15 +232,15 @@ pub(crate) fn resolve_subjects(b: &Board, job: &Job, asg: &Assignment) -> Result
                 .candidates()
                 .iter()
                 .rev()
-                .find(|c| c.state == CandidateState::Built);
+                .find(|c| b.candidate_integrated(c));
             let c = ids
                 .iter()
                 .find_map(|id| b.candidate_by_id(id))
                 .or(fb)
                 .ok_or_else(|| missing("candidate"))?;
-            if c.state != CandidateState::Built {
+            if !b.candidate_integrated(c) {
                 return Err(Error::gate(format!(
-                    "candidate {} is {}, not built",
+                    "candidate {} cannot be verified in state {}",
                     c.rec.id, c.state
                 )));
             }

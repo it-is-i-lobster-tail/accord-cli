@@ -39,7 +39,7 @@ use crate::workflow::retry_options;
 use crate::wtx::{COORDINATOR, Wtx};
 
 /// How an attempt ended.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum OutcomeKind {
     /// The worker made its terminal report.
     Succeeded,
@@ -54,7 +54,7 @@ pub enum OutcomeKind {
 }
 
 /// An attempt's outcome, reported by the scheduler.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct AttemptOutcome {
     /// The attempt.
     pub attempt_id: String,
@@ -105,7 +105,13 @@ pub(crate) fn objective_config(inner: &Inner, objective_id: &str) -> Result<Conf
 }
 
 pub(crate) fn finish_attempt(inner: &Inner, out: AttemptOutcome) -> Result<()> {
-    inner.write(|tx| {
+    let obj = inner.store.read::<_, Error, _>(|tx| {
+        Ok(tx
+            .get_job(&tx.get_attempt(&out.attempt_id)?.job_id)?
+            .objective_id)
+    })?;
+    let action = crate::effects::Action::Finish(out.clone());
+    inner.write_with_git(&obj,&action,|tx,git| {
         let start = tx.max_seq()?;
         let mut at = tx.get_attempt(&out.attempt_id)?;
         if at.state != AttemptState::Running && at.state != AttemptState::Uncertain {
@@ -115,6 +121,7 @@ pub(crate) fn finish_attempt(inner: &Inner, out: AttemptOutcome) -> Result<()> {
         let obj = j.objective_id.clone();
         let now = inner.clock.now();
         let mut w = Wtx::new(inner, tx, format!("finish:{}", at.id), Actor::coordinator());
+        w.git=git;
         w.obj_id.clone_from(&obj);
         // An attempt that parked, or ended while a request that blocks its
         // result is open, ends waiting (no failure, no budget used).

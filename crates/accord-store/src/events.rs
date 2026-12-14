@@ -61,6 +61,19 @@ impl ReadTx<'_> {
             .unwrap_or(0))
     }
 
+    /// Latest event of a given type for one objective, across all raw pages.
+    pub fn latest_event_seq(
+        &self,
+        objective: &str,
+        kind: accord_core::EventType,
+    ) -> Result<Option<i64>> {
+        self.query_one(
+            "SELECT seq FROM events WHERE objective_id = ?1 AND type = ?2 ORDER BY seq DESC LIMIT 1",
+            [objective, kind.as_str()],
+            |row| Ok(row.get(0)?),
+        )
+    }
+
     /// Events with seq > `after`, ascending, for `objective_id` (`""` = all
     /// events), at most `limit` (0 means [`DEFAULT_EVENTS_LIMIT`]). The
     /// boolean reports whether further matching events exist beyond the

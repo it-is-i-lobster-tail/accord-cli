@@ -6,6 +6,10 @@ use crate::exec::{Assignment, Attempt, Event, Job};
 use crate::json::{is_false, is_zero_i64, null_default};
 use crate::record::{Kind, Record, Revision};
 
+/// Leave room for base64 and the JSON envelope in a 4 MiB MCP request.
+/// The scheduler stores its own capped logs locally, outside this protocol.
+pub const MAX_UPLOAD_BYTES: usize = 2 << 20;
+
 /// `snapshot`: a consistent view of an objective's records with the event
 /// cursor that matches it. Reading never schedules work or moves a cursor.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -53,7 +57,10 @@ pub struct EventsRequest {
     /// Explicit position (read-only peek); default: the cursor.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub after: Option<i64>,
-    /// Page size: default 100, max 500.
+    /// Return only current important signals, with identifiers and no free text.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub important_only: bool,
+    /// Raw page size: default 100, max 500.
     #[serde(default, skip_serializing_if = "is_zero_i64")]
     pub limit: i64,
 }
@@ -83,7 +90,7 @@ pub struct EventsPage {
     pub events: Vec<Event>,
     /// The consumer's acknowledged position (unchanged by this call).
     pub cursor: i64,
-    /// Seq of the last event in this page (ack this after processing).
+    /// Seq of the last raw event examined, even if the filtered page is empty.
     pub next_seq: i64,
     /// Whether more events follow.
     #[serde(default)]

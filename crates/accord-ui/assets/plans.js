@@ -433,18 +433,22 @@ export async function planEditor(main, name, params) {
 
   async function onSave() {
     const st = editor.state();
-    if (!st.valid) return;
+    if (!st.valid || st.validating) return;
     const target = st.model.name;
     const renamed = !isNew && target !== name;
+    const expected = isNew || renamed ? '' : Array.from(
+      new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(doc.yaml))),
+      b => b.toString(16).padStart(2, '0')).join('');
     const saved = await saveFlow({
       file: `plans/${target}.yaml`,
       note: renamed ? `This saves a new plan “${target}”; “${name}” stays as it is.` : (isNew ? null : null),
-      save: (message) => api.savePlan(target, st.yaml, message),
+      save: (message) => api.savePlan(target, st.yaml, message, expected),
     });
     if (!saved) return;
     lastCommit = saved.commit;
+    doc.yaml = st.yaml;
     editor.markSaved(st.yaml);
-    if (isNew || renamed) {
+    if ((isNew || renamed) && editor.state().yaml === st.yaml) {
       navigate(`#/plans/${encodeURIComponent(target)}`, { force: true });
     }
   }

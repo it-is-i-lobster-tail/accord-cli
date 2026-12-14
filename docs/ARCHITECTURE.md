@@ -14,14 +14,15 @@ plan, independently reviewed implementation, an integrated candidate and
 recorded verification evidence. AI workers (Claude Code, Codex) do the work in
 the background; the user directs it from an MCP app or the `accord` CLI.
 
-Scope: one user, one Mac, existing Git repositories. Non-goals: team features,
-a custom GUI board, distributed execution, a public service, automatic
-push/publish/deploy.
+Accord runs under one developer account on macOS, Linux or a Windows 11
+WSL 2 guest. An existing Git checkout needs explicit local trust. The
+harness owns any remote session. Accord has no public service, team
+permission model, distributed executor or automatic publishing.
 
 ## Architecture: everything is an MCP client
 
 ```
- Claude / ChatGPT app ──┐ (stdio via `accord mcp`, or URL + bearer)
+ Claude / Codex / Hermes┐ (stdio via `accord mcp`, or URL + bearer)
  accord CLI ────────────┼──▶ accordd: MCP over Streamable HTTP, 127.0.0.1, stateless
  Claude Code / Codex ───┘       (rmcp SDK; tools filtered per identity)
    workers (child processes of accordd, attempt-scoped bearer token)
@@ -50,6 +51,10 @@ push/publish/deploy.
   missing/invalid):
   - *user token*: random 32 bytes (64 hex), `<data>/user.token`, mode 0600,
     compared in constant time → `Identity::User`;
+  - *named client token* grants the same user operations over MCP. The
+    local CLI stores a home-bound verifier in `client-tokens/<name>`.
+    Checking the verifier on every request supports independent rotation
+    and revocation. The editor rejects named client credentials.
   - *attempt token*: random per attempt, only its sha256 stored on the attempt
     row; valid only while the attempt is `running`, its job `running` and its
     assignment `active`; cleared when the attempt ends. Resolves to
@@ -101,7 +106,7 @@ push/publish/deploy.
 | `accord-ui` | lib | web editor: embedded HTML/JS/CSS, axum router, `ConfigBackend` trait, `UiAuth`, `MemoryBackend` + `accord-ui-dev` binary for UI work |
 | `accord-mcp` | lib | transport + tool registry (`EngineBackend`, `with_config`), prompts |
 | `accordd` | bin | wiring: data dir, lock, config, token, config repository, engine, HTTP (MCP + `/ui`), scheduler, signals |
-| `accord` | bin | CLI over MCP, `accord mcp` bridge, `accord connect`, launchd (`accord service`), `accord plan/selector/project`, `accord skill` (offline), `accord ui` |
+| `accord` | bin | CLI over MCP, stdio bridge, trust, doctor, offline checkpoints, connection settings, per-user launchd and systemd registration, plan and project editing, skills and UI |
 | `accord-e2e`, `accord-systest` | test | black-box suites against real `accordd`/`accord` processes with fake script workers; `accord-fakeworker` binary |
 
 Conventions: edition 2024, `#![forbid(unsafe_code)]`, tokio; the engine, store
@@ -121,9 +126,11 @@ Directories are created 0700.
 | `config.json` | optional; merged over the defaults |
 | `config/` | the configuration repository (Git): `plans/<name>.yaml`, `selector.yaml`, `projects.yaml`, `skills/<name>/SKILL.md` (docs/PLANS.md) |
 | `user.token` | user bearer token, 0600, created on first start |
+| `client-tokens/` | local client verifiers, excluded from checkpoints |
 | `endpoint.json` | `{url, pid, instance_key}` of the running service, 0600; removed on shutdown |
 | `accord.lock` | exclusive lock; a second `accordd` on the same directory refuses to start |
-| `worktrees/<objective>/` | `task-<task>` (+ `task-<task>.base.json`), `integration`, `review-<task>`, `verify-<candidate>`, `read-<assignment>` |
+| `worktrees/<objective>/` | Task and integration checkouts with original base in `.origin`, task base in `.base.json` and a guard for a recovered integration. Review, verification and read checkouts are disposable. |
+| `trust/` | Local grants binding the canonical checkout and its Git metadata to this home |
 | `logs/` | `<attempt>.log` worker logs (0600, token redacted); launchd stdout/stderr |
 | `backups/<timestamp>/` | backups (`accord backup`; files 0600); the newest `retention.keep_backups` kept |
 
@@ -156,6 +163,35 @@ Branches created in the user's repository: `accord/<objective>/<task>`,
    accepted, its further reports are refused unless they are exact replays.
 10. **Commits are observed, not claimed.** Task and candidate commits are read
     from the worktrees by the service.
+
+### Git and database recovery
+
+`accord-engine/src/effects.rs` serializes changes per objective. It rolls back
+a preview, journals the requested Git work under `engine.git.<objective>`,
+and releases the SQLite writer during task commits, mechanical integration and
+interface plan saves. Other objectives and lease renewals can proceed. The
+engine records the result and replays the operation with the same identity,
+inputs and expected revisions. The accepting transaction clears the journal.
+The scheduler holds claims on affected objectives and reconciles interruptions
+before normal recovery. An unfinished observation goes through attempt recovery.
+
+An interface proposal identifies the objective plan decision and the SHA-256 of
+the reviewed YAML. A save compares the file under the config lock. Conflicts
+require another review. A matching proposal message and identical bytes
+identify an already committed save on replay. Plan editor renames use a
+create-only precondition. For existing names the editor sends the original
+file hash. Legacy clients that omit the precondition still use unconditional
+saves.
+
+The service checks ancestry on task submission. When integration returns a
+conflicting task to its author, the coordinator starts a merge and preserves
+the index across retries. The author resolves and stages files before
+committing. An unresolved index or missing base ancestry blocks submission.
+Service merges report `merged` or `merge_failed`, `build_ran: false` and
+`build_result: "skipped"`. Legacy records with a blank build command are
+projected as skipped on read. A worker reporting a pass or failure must
+provide the build command. A merge can advance a plan that omits the
+integrator phase, but it cannot satisfy a required build.
 
 ## Identifiers
 
@@ -289,8 +325,11 @@ editor link. Neither is a tool call.
 Merged into the MCP HTTP server (`serve_http_with`); paths it does not serve
 fall through to the MCP router, so they stay behind the bearer check.
 `GET /ui/` and `/ui/assets/*` are public static files (strict CSP, no
-external requests). `/ui/api/*` requires `Authorization: Bearer <user
-token>`, the same Host allowlist and Origin rules as `/mcp`, refuses
+external requests). `/ui/api/*` requires the owner or a temporary editor
+bearer. Only the owner can issue a session via `POST /ui/api/session`.
+The daemon stores a bounded set of session hashes in memory. A session
+expires within an hour and cannot authenticate to MCP. The editor
+uses the same Host allowlist and Origin rules as `/mcp`, refuses
 cross-site state changes and is `no-store`. Routes: `session`; `plans`
 (`GET`, `/{name}` `GET|PUT|DELETE`, `validate`, `preview`); `selector`
 (`GET|PUT`, `validate`); `projects` (`GET|PUT` whole file, `validate`,
@@ -357,8 +396,10 @@ and prompt) when the job's phase has `questions: forbidden`; the check-in
 instructions name only the finding, question and park tools the identity
 has. Agents' free text may not contain control characters other than tab
 and newline (`invalid`, except artifact content). `accord_evidence` by an
-agent reads only artifacts its own objective's records, revisions or
-attempt logs refer to (`not_found` otherwise). A worker retry with the
+agent reads only uploads for its own objective, structured evidence and
+build log references from that objective, or its attempt logs. The same
+access check precedes attaching a reference to a report. Quoting a hash
+in ordinary text grants no access. A worker retry with the
 same request ID replays the stored result, including after the subject's
 revision moved.
 
@@ -419,7 +460,8 @@ docs/PLANS.md "Who a phase may talk to" and "Manager". Engine:
   into an open one is left out (`Board::merged_away`); answering the
   target answers each merged question the same answer validates for
   (not interface requests). `manager.ask`
-  creates a `manager_request` (`trigger: ask`); the manager step
+  creates a `manager_request` (`trigger: ask`). Explicit asks receive
+  separate turns and tickets. Internal triggers can share a turn. The manager step
   (`Wtx::manager_step`, every settle, never held by open questions) also
   raises requests for inbox items its abilities cover, finished phases
   (`digest`) and disputes naming it, keeps at most one `manage` job per
@@ -450,7 +492,7 @@ docs/PLANS.md "Who a phase may talk to" and "Manager". Engine:
 | `objective.update` | user | non-blank title if given; valid overrides |
 | `objective.pause` | user | from active, waiting_input or blocked |
 | `objective.resume` | user | from paused or failed → active |
-| `objective.cancel` | user | → cancelled, queued jobs cancelled; running attempts' reports are then refused |
+| `objective.cancel` | user | → cancelled, queued and active jobs revoked, scheduler stops their worker groups |
 | `criterion.add/update/remove` | user | text required; update/remove only an active criterion. A new revision makes evidence for older revisions stale and the baseline non-current (design reopens) |
 | `brief.put` | researcher | summary; every source titled; creates or updates the objective's single brief (state current). A changed brief does not by itself supersede a baseline |
 | `section.put` / `section.remove` | architect (design attempt) | design open: a current brief and no current approved baseline. Put = create/replace by key (unchanged content writes nothing); remove needs a current section |
@@ -692,15 +734,17 @@ stays current). They are processed in the `advance` of the terminal report, or
 once the job is no longer queued/running (succeeded, failed for good,
 cancelled). An attempt that ends without a terminal report and is retried
 keeps them deferred until the retry's terminal report. Evidence stays recorded;
-questions are not deferred. Completion waits too: while a verify attempt on
-the current candidate is in flight, a ready objective stays `active`
-(phase verification, reason `verification in progress: completion waits for
-attempt <id>`) and completes in the advance of that attempt's terminal
-report, or once the attempt ends without one.
+questions are not deferred.
 
-**Tester binding.** A verify attempt's evidence, findings and
-`verify.complete` bind to the job's candidate (its subject, which must be
-`built`), not to whatever is current.
+**Verification.** A current, accepted `verify.complete` is mandatory even
+when the plan declares no outputs or required criteria. Its request ID and
+input hash are recorded with the phase's published data in the same
+transaction as the receipt. The hash covers the candidate ID, commit,
+verification phase and active criterion revisions. The board reads this
+marker directly. Passing evidence without a report keeps the objective open.
+A retry carries the remaining checks, possibly none. Current failures, blocking
+findings and required user decisions remain independent gates. A changed
+verification report also changes the subject of human approval.
 
 **Escalations** (coordinator questions with `escalation`; at most one open per
 kind and subject):
@@ -771,8 +815,9 @@ commit matches. Gate judgments: approved baseline = state approved, current,
 with current approves from architect-or-user and challenger-or-user (one user
 approve fills both); approved plan = on the approved baseline, current,
 approve from architect or user; task approved = state approved with a current
-reviewer-or-user approve for its commit; current candidate = newest `built`
-candidate listing exactly the live tasks, each approved at its current commit.
+reviewer-or-user approve for its commit. A current candidate can be
+`merged` or `built` and must include exactly the live tasks, each approved
+at its current commit. A service merge with no build records `skipped`.
 Current evidence = for the criterion's current rev and the current candidate
 (ID and commit).
 
@@ -789,7 +834,7 @@ Current evidence = for the criterion's current rev and the current candidate
 
 **Readiness** = list of gaps: no approved baseline; no approved plan; a live
 task not approved at its current commit; no current candidate; any open
-question (except agents' tickets that block `nothing`); a required active criterion not satisfied; an open/routed blocking
+question (except agents' tickets that block `nothing`); a missing current final verification report when verification is configured; a required active criterion not satisfied; an open/routed blocking
 finding. `ready` ⇔ no gaps. `ready_with_accepted_exceptions` ⇔ every gap is a
 criterion or finding gap named by an accepted exception. Else `not_ready`.
 
@@ -815,8 +860,9 @@ queued jobs with `not_before ≤ now` whose objective is `active` or
 `waiting_input`; at most one running/uncertain attempt per job and per
 workspace (`task:<task>`, `review:<task>`, `integration:<obj>`,
 `verify:<cand>`, `read:<assignment>`); under `max_concurrent_jobs` and
-`max_concurrent_per_provider` (counted over all running and uncertain
-attempts; service-wide limits, always from the service config); within the objective's
+`max_concurrent_per_provider` (running and uncertain attempts, service-wide).
+One manager may use a reserved slot above these limits. Additional managers
+use ordinary capacity. All jobs remain within the objective's
 budgets (`max_objective_attempts`, `max_objective_cost_usd`, 0 = unlimited —
 exceeding fails the objective and cancels its queued jobs). Claiming creates
 attempt `n = max(job.attempts, prior n) + 1` owned by this instance with a
@@ -824,6 +870,13 @@ lease (`lease_duration`), the assignment's session ID or a new UUID, sets the
 job running, appends `job.started` and issues the attempt token (kept only in
 executor memory). A heartbeat renews the lease every lease/3; a lost lease
 cancels the executor and leaves the attempt to recovery.
+
+The scheduler checks a fingerprint of the assigned profile and provider
+before launch and reads skills at the recorded configuration commit. Changed
+launch inputs fail the job so the user can restore the configuration or
+reassign it. Manager jobs can finish outstanding phase digests after completion
+within the configured turn limit. A completed objective accepts no new user
+requests for manager work.
 
 **Workspace per job kind**:
 
@@ -836,6 +889,13 @@ cancels the executor and leaves the attempt to recovery.
 | verify | `verify-<cand>` | detached at the candidate commit, recreated each run; verification env `setup` commands run first (failure → retry), env vars set | write |
 | custom, custom_check | `read-<assignment>` | detached at base branch head | read-only; network when the kind says so |
 | supply | `read-<assignment>` | detached at base branch head | read-only |
+
+Read, review and verification checkouts are disposable. Verification setup
+uses a restricted environment, the worker deadline and cancellation token.
+Its raw output is discarded. Before releasing a new child, Accord durably
+records its process group under `logs/<attempt>.pgid`. An uncertain attempt
+holds its workspace until that group has stopped. If a surviving implementer
+was observed, inspect the checkout before explicitly retrying the failed job.
 
 **Executor** (one task per attempt): context (job subject must still be
 actionable, else `Rejected`/gate) → workspace (errors → `Retry`) → prompt
@@ -870,7 +930,7 @@ added to the attempt and assignment; the token is revoked.
 **Recovery** (startup and every tick): running attempts not executing here
 become `uncertain` — at startup all of them; later those owned by this
 instance or with expired leases. Each uncertain attempt is reconciled before
-any retry: terminal report accepted → succeeded; else abandoned (the
+any retry. An accepted terminal report implies success. Unless a surviving implementer needs inspection, missing reports imply abandonment (the
 `attempt.reconciled` event describes worktree effects; commits and
 uncommitted work are kept, the retry resumes the same session in the same
 worktree). Uncertain attempts cannot authenticate. On shutdown, provider runs

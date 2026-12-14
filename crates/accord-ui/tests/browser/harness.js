@@ -15,9 +15,8 @@ const path = require('path');
 const fs = require('fs');
 const os = require('os');
 
-const root = path.resolve(__dirname, '../../../..');
-const binDir = process.argv[2]
-  || path.join(process.env.CARGO_TARGET_DIR || path.join(root, 'target'), 'debug');
+const { root, binDir: defaultBinDir } = require('./binaries');
+const binDir = process.argv[2] || defaultBinDir;
 const shotsDir = process.argv[3] || process.env.UI_SHOTS || path.join(process.cwd(), 'ui-shots-test');
 fs.mkdirSync(shotsDir, { recursive: true });
 
@@ -123,6 +122,7 @@ async function startDaemon(opts = {}) {
  * Returns { id, overview }.
  */
 async function runObjective(d, repo, extraArgs = [], title = 'Browser-test objective') {
+  d.json('trust', 'grant', repo);
   const created = d.json('objective', 'create', '--title', title, '--description', 'created by the browser test',
     '--repo', repo, '--criterion', 'the README mentions the new flag', ...extraArgs);
   const id = created.objective_id;

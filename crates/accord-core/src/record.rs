@@ -135,6 +135,13 @@ pub struct Record {
 }
 
 impl Record {
+    /// Presents older candidates without build commands as merge outcomes.
+    pub fn normalize_legacy_candidate(&mut self) {
+        if self.kind == Kind::Candidate {
+            Candidate::normalize_legacy_build(&mut self.state, &mut self.data);
+        }
+    }
+
     /// Decodes `data` as `T`, checking that the record is a `T::KIND`.
     pub fn decode<T: RecordData>(&self) -> Result<T> {
         if self.kind != T::KIND {
@@ -1087,8 +1094,33 @@ string_enum! {
         Built = "built",
         /// The build failed.
         BuildFailed = "build_failed",
+        /// The service merged all task commits without an integrator build.
+        Merged = "merged",
+        /// The service encountered a merge conflict before any build.
+        MergeFailed = "merge_failed",
         /// A newer `candidate.record` replaced it.
         Superseded = "superseded",
+    }
+}
+
+string_enum! {
+    /// Whether the integrated candidate's build ran and its reported outcome.
+    pub enum BuildResult("build result") {
+        /// The integrator reported a successful build.
+        Pass = "pass",
+        /// The integrator reported a failed build.
+        Fail = "fail",
+        /// No build command ran.
+        Skipped = "skipped",
+    }
+}
+
+impl From<CheckResult> for BuildResult {
+    fn from(result: CheckResult) -> Self {
+        match result {
+            CheckResult::Pass => Self::Pass,
+            CheckResult::Fail => Self::Fail,
+        }
     }
 }
 
@@ -1125,13 +1157,35 @@ pub struct Candidate {
     #[serde(default)]
     pub environment: String,
     /// Build result.
-    pub build_result: CheckResult,
+    pub build_result: BuildResult,
     /// Build log artifact.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub build_log: Option<ArtifactRef>,
     /// Notes.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub notes: String,
+}
+
+impl Candidate {
+    /// Projects pre-skipped candidate rows for reads. Those rows used the
+    /// merge outcome as a build result even when no command was recorded.
+    /// Keep the revision identity, unrelated payload fields and supersession.
+    pub fn normalize_legacy_build(state: &mut String, data: &mut Value) {
+        let no_command = match data.get("build_command") {
+            Some(Value::String(command)) => command.trim().is_empty(),
+            None => true,
+            Some(_) => false,
+        };
+        if !no_command || !matches!(data["build_result"].as_str(), Some("pass" | "fail")) {
+            return;
+        }
+        data["build_result"] = Value::from(BuildResult::Skipped.as_str());
+        match state.as_str() {
+            "built" => *state = CandidateState::Merged.to_string(),
+            "build_failed" => *state = CandidateState::MergeFailed.to_string(),
+            _ => {}
+        }
+    }
 }
 
 impl RecordData for Candidate {
@@ -1607,4 +1661,40 @@ pub struct ManagerNote {
 impl RecordData for ManagerNote {
     const KIND: Kind = Kind::ManagerNote;
     type State = ManagerNoteState;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Candidate;
+    use serde_json::json;
+
+    #[test]
+    fn legacy_merge_builds_preserve_supersession_and_extensions() {
+        for (old, result, expected) in [
+            ("built", "pass", "merged"),
+            ("build_failed", "fail", "merge_failed"),
+            ("superseded", "pass", "superseded"),
+        ] {
+            let mut state = old.to_owned();
+            let mut data = json!({"build_result": result, "extension": 42});
+            Candidate::normalize_legacy_build(&mut state, &mut data);
+            Candidate::normalize_legacy_build(&mut state, &mut data);
+            assert_eq!(state, expected);
+            assert_eq!(data, json!({"build_result": "skipped", "extension": 42}));
+        }
+    }
+
+    #[test]
+    fn only_blank_commands_suppress_legacy_build_results() {
+        for (command, state, result) in [
+            ("  \t", "merged", "skipped"),
+            ("cargo build", "built", "pass"),
+        ] {
+            let mut old_state = "built".to_owned();
+            let mut data = json!({"build_command": command, "build_result": "pass"});
+            Candidate::normalize_legacy_build(&mut old_state, &mut data);
+            assert_eq!(old_state, state);
+            assert_eq!(data["build_result"], result);
+        }
+    }
 }

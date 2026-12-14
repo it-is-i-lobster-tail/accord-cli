@@ -750,6 +750,29 @@ fn assignments() {
 }
 
 #[test]
+fn reassign_only_before_claim() {
+    let (s, _d) = open_test();
+    seed_exec(&s);
+    w(&s, |tx| {
+        let mut replacement = assignment("asg_2");
+        replacement.subject_id = "another task".into();
+        tx.create_assignment(&replacement)?;
+        let queued = job("job_1", "k", GO_ZERO);
+        tx.insert_job(&queued)?;
+        tx.reassign_job(&queued, "asg_2")?;
+        assert!(tx.reassign_job(&queued, "asg_1").is_err());
+        let reordered = tx.get_job("job_1")?;
+        assert_eq!(reordered.assignment_id, "asg_2");
+        let mut running = reordered.clone();
+        running.state = JobState::Running;
+        tx.update_job(&running)?;
+        assert!(tx.reassign_job(&reordered, "asg_1").is_err());
+        assert_eq!(tx.get_job("job_1")?.assignment_id, "asg_2");
+        Ok(())
+    });
+}
+
+#[test]
 fn jobs_and_attempts() {
     let now = datetime!(2026-06-01 12:00:00 UTC);
     let (s, _d) = open_with(Arc::new(TestClock::new(now)));
@@ -1045,8 +1068,87 @@ fn refuses_newer_schema() {
         w(&s, |tx| tx.set_meta("schema_version", "2"));
         s.close().unwrap();
     }
+    let path = dir.path().join(DB_FILE);
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute_batch("DROP INDEX attempts_token_hash").unwrap();
+    drop(db);
     let err = Store::open(dir.path(), Arc::new(accord_core::SystemClock)).unwrap_err();
     assert!(matches!(err, StoreError::Corrupt(_)), "{err}");
+    let db = rusqlite::Connection::open(&path).unwrap();
+    let count: i64 = db
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE name='attempts_token_hash'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(count, 0, "newer schema must not be patched on open");
+}
+
+#[test]
+fn backup_excludes_unindexed_blobs_and_local_credentials() {
+    let (store, home) = open_test();
+    let indexed = store.put_artifact("note", "text/plain", b"owned").unwrap();
+    let orphan = store
+        .artifacts()
+        .put("partial", "text/plain", b"unindexed")
+        .unwrap();
+    std::fs::write(home.path().join("user.token"), "private").unwrap();
+    std::fs::create_dir(home.path().join("trust")).unwrap();
+    let dest = home.path().join("snapshot");
+    let info = store.backup(&dest).unwrap();
+    assert_eq!(info.artifacts, 1);
+    for (blob, expected) in [(&indexed, true), (&orphan, false)] {
+        let path = dest
+            .join(ARTIFACTS_DIR)
+            .join(&blob.sha256[..2])
+            .join(&blob.sha256);
+        assert_eq!(path.is_file(), expected);
+    }
+    assert!(!dest.join("user.token").exists());
+    assert!(!dest.join("trust").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn backup_refuses_indirect_artifact_files() {
+    let (store, home) = open_test();
+    let indexed = store.put_artifact("note", "text/plain", b"owned").unwrap();
+    let blob = store.artifacts().path(&indexed.sha256).unwrap();
+    let outside = home.path().join("unmanaged");
+    std::fs::rename(&blob, &outside).unwrap();
+    std::os::unix::fs::symlink(&outside, &blob).unwrap();
+    assert!(store.artifacts().get(&indexed.sha256).is_err());
+    assert!(store.put_artifact("note", "text/plain", b"owned").is_err());
+    let dest = home.path().join("snapshot");
+    assert!(store.backup(&dest).is_err());
+    assert!(!dest.exists());
+    assert_eq!(std::fs::read(outside).unwrap(), b"owned");
+}
+
+#[test]
+fn a_missing_or_corrupt_blob_cannot_publish_a_backup() {
+    let (store, d) = open_test();
+    let r = store
+        .put_artifact("example", "text/plain", b"good")
+        .unwrap();
+    let blob = d
+        .path()
+        .join(ARTIFACTS_DIR)
+        .join(&r.sha256[..2])
+        .join(&r.sha256);
+    let dest = d.path().join("backup");
+    std::fs::write(&blob, b"oops").unwrap();
+    assert!(store.artifacts().get(&r.sha256).is_err());
+    assert!(store.backup(&dest).is_err());
+    assert!(!dest.exists());
+    store
+        .put_artifact("example", "text/plain", b"good")
+        .unwrap();
+    assert_eq!(store.artifacts().get(&r.sha256).unwrap(), b"good");
+    std::fs::remove_file(blob).unwrap();
+    assert!(store.backup(&dest).is_err());
+    assert!(!dest.exists());
 }
 
 #[test]
@@ -1265,6 +1367,9 @@ fn backup_restorable() {
     verify_populated(&b, &rf);
     drop(b);
 
+    let interrupted = parent.path().join("99991231T000000.000Z");
+    std::fs::create_dir(&interrupted).unwrap();
+    std::fs::write(interrupted.join(DB_FILE), b"incomplete").unwrap();
     // prune_backups keeps the newest N.
     for name in ["20260101T000000.000Z", "20260102T000000.000Z"] {
         s.backup(parent.path().join(name)).unwrap();
@@ -1273,6 +1378,7 @@ fn backup_restorable() {
     let removed = prune_backups(parent.path(), 1).unwrap();
     assert_eq!(removed.len(), 2, "{removed:?}");
     assert!(dest.exists(), "newest backup removed");
+    assert!(interrupted.exists());
     assert!(
         parent.path().join("not-a-backup").exists(),
         "non-backup removed"

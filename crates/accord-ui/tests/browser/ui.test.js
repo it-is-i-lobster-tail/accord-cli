@@ -12,9 +12,7 @@ const path = require('path');
 const fs = require('fs');
 const { chromium } = require('playwright');
 
-const root = path.resolve(__dirname, '../../../..');
-const bin = process.argv[2]
-  || path.join(process.env.CARGO_TARGET_DIR || path.join(root, 'target'), 'debug', 'accord-ui-dev');
+const bin = process.argv[2] || path.join(require('./binaries').binDir, 'accord-ui-dev');
 const shots = process.argv[3] || process.env.UI_SHOTS || path.join(process.cwd(), 'ui-shots');
 fs.mkdirSync(shots, { recursive: true });
 
@@ -72,7 +70,7 @@ async function shot(page, name) {
 
 (async () => {
   const { child, base, token } = await startServer();
-  const browser = await chromium.launch();
+  const browser = await chromium.launch({ executablePath: process.env.E2E_CHROMIUM_PATH });
   const problems = [];
   try {
     const page = await newPage(browser, 'light', problems);
@@ -150,7 +148,14 @@ async function shot(page, name) {
 
     console.log('break the YAML');
     const good = await yaml.inputValue();
-    await yaml.fill(good.replace('max_rounds: 2', 'max_rounds: 0'));
+    const paused = await yaml.evaluate((el, draft) => {
+      el.value = draft;
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+      return document.querySelector('fieldset.form-root').disabled
+        && document.querySelector('[data-path="phases[0].check.max_rounds"] input').matches(':disabled');
+    }, good.replace('max_rounds: 2', 'max_rounds: 0'));
+    check(paused, 'form writes stop synchronously during the YAML debounce');
+    check((await yaml.inputValue()).includes('max_rounds: 0'), 'pending YAML draft stays intact');
     const inline = page.locator('[data-path="phases[0].check.max_rounds"] .field-error');
     await inline.waitFor();
     check((await inline.textContent()).includes('at least 1'), 'semantic problem shown at its field');
@@ -214,6 +219,18 @@ async function shot(page, name) {
       check(true, `${heading} page renders`);
     }
     await shot(page, 'skills-light');
+    const skill = page.locator('.skill-text');
+    const firstDraft = (await skill.inputValue()) + '\nUpdated guidance.';
+    await skill.fill(firstDraft);
+    await page.getByRole('button', { name: 'Save', exact: true }).click();
+    await page.locator('dialog').getByRole('button', { name: 'Save' }).click();
+    await page.waitForFunction(() => document.querySelector('.detail-head .btn-primary').disabled);
+    await skill.fill(firstDraft + ' Keep this draft.');
+    await page.getByRole('link', { name: 'Selector' }).click();
+    await page.getByRole('heading', { name: 'Discard unsaved changes?' }).waitFor();
+    await page.getByRole('button', { name: 'Keep editing' }).click();
+    check((await skill.inputValue()).endsWith('Keep this draft.'), 'navigation guard protects the second skill edit');
+    await skill.fill(firstDraft);
     await page.goto(`${base}#/selector`);
     await page.locator('table.rules').waitFor();
     await shot(page, 'selector-light');

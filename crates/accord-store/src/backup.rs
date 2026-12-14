@@ -5,11 +5,15 @@ use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
 
+use sha2::{Digest, Sha256};
 use time::{OffsetDateTime, UtcOffset};
 
 use crate::{
     ARTIFACTS_DIR, DB_FILE, Result, Store, StoreError, create_dir_private, open_conn, private_file,
 };
+
+const COMPLETE: &str = ".accord-complete";
+const MARKER: &str = "accord-backup-v1\n";
 
 /// What [`Store::backup`] wrote.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -43,15 +47,31 @@ fn backup_err(e: impl std::fmt::Display) -> impl FnOnce(io::Error) -> StoreError
 }
 
 impl Store {
-    /// Writes a consistent copy of the data dir into `dest_dir`, which must
-    /// not exist or be empty: `<dest_dir>/accord.sqlite3` (via `VACUUM
-    /// INTO`, a transactionally consistent snapshot) and
-    /// `<dest_dir>/artifacts/` (every blob present after the snapshot was
-    /// taken, so every artifact the snapshot references is included, since
-    /// blobs are written before the transaction that references them
-    /// commits). [`Store::open`] on `dest_dir` opens the backup.
+    /// Publish a consistent database snapshot and just the blobs indexed
+    /// by that snapshot. Uncommitted uploads and unrelated files stay out.
+    /// A concurrent removal of a required blob fails the entire backup.
     pub fn backup(&self, dest_dir: impl AsRef<Path>) -> Result<BackupInfo> {
         let dest_dir = dest_dir.as_ref();
+        let parent = dest_dir
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        create_dir_private(parent).map_err(backup_err(parent.display()))?;
+        let temp = parent.join(format!(".partial-{}", accord_core::ids::new_uuid()));
+        let result = self.stage_backup(&temp).and_then(|info| {
+            fs::rename(&temp, dest_dir).map_err(backup_err(dest_dir.display()))?;
+            File::open(parent)
+                .and_then(|d| d.sync_all())
+                .map_err(backup_err(parent.display()))?;
+            Ok(info)
+        });
+        if result.is_err() {
+            let _ = fs::remove_dir_all(&temp);
+        }
+        result
+    }
+
+    fn stage_backup(&self, dest_dir: &Path) -> Result<BackupInfo> {
         create_dir_private(dest_dir).map_err(backup_err(dest_dir.display()))?;
         let mut ents = fs::read_dir(dest_dir).map_err(backup_err(dest_dir.display()))?;
         if ents.next().is_some() {
@@ -71,25 +91,35 @@ impl Store {
             let conn = open_conn(self.path(), false)?;
             conn.execute("VACUUM INTO ?1", [dest.to_string_lossy().as_ref()])?;
         }
-        if let Ok(f) = File::open(&dest) {
-            let _ = f.sync_all();
-        }
+        File::open(&dest)
+            .and_then(|f| f.sync_all())
+            .map_err(backup_err(dest.display()))?;
         let db_bytes = fs::metadata(&dest)
             .map_err(backup_err(dest.display()))?
             .len();
         let dst_arts = dest_dir.join(ARTIFACTS_DIR);
         create_dir_private(&dst_arts).map_err(backup_err(dst_arts.display()))?;
-        let mut artifacts = 0;
-        self.artifacts().walk(|sha, path, _| {
-            let d = dst_arts.join(&sha[..2]);
-            create_dir_private(&d).map_err(backup_err("artifacts"))?;
-            match copy_file(path, &d.join(sha)) {
-                Ok(()) => artifacts += 1,
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {} // pruned concurrently
-                Err(e) => return Err(StoreError::io("backup: artifacts", e)),
-            }
-            Ok(())
+        let artifacts = indexed_artifacts(&dest, |sha, size| {
+            let src = self
+                .artifacts()
+                .path(sha)
+                .ok_or_else(|| StoreError::Corrupt("invalid artifact index".into()))?;
+            let shard = dst_arts.join(&sha[..2]);
+            create_dir_private(&shard).map_err(backup_err("artifacts"))?;
+            let dst = shard.join(sha);
+            copy_file(&src, &dst).map_err(backup_err("copy indexed artifact"))?;
+            verify_blob(&dst, sha, size)?;
+            File::open(shard)
+                .and_then(|f| f.sync_all())
+                .map_err(backup_err("sync shard"))
         })?;
+        let marker = dest_dir.join(COMPLETE);
+        fs::write(&marker, MARKER).map_err(backup_err("completion marker"))?;
+        for path in [&marker, &dst_arts, dest_dir] {
+            File::open(path)
+                .and_then(|f| f.sync_all())
+                .map_err(backup_err(path.display()))?;
+        }
         Ok(BackupInfo {
             db_bytes,
             artifacts,
@@ -97,10 +127,57 @@ impl Store {
     }
 }
 
+// Read the index from the frozen copy. Walking the live artifact directory
+// can accidentally include an interrupted upload or data from a later job.
+fn indexed_artifacts(
+    database: &Path,
+    mut visit: impl FnMut(&str, u64) -> Result<()>,
+) -> Result<usize> {
+    let db = rusqlite::Connection::open_with_flags(
+        database,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )?;
+    let check: String = db.query_row("PRAGMA quick_check", [], |r| r.get(0))?;
+    if check != "ok" {
+        return Err(StoreError::Corrupt(check));
+    }
+    let mut stmt = db.prepare("SELECT sha256, size FROM artifacts")?;
+    let mut rows = stmt.query([])?;
+    let mut count = 0;
+    while let Some(row) = rows.next()? {
+        let sha: String = row.get(0)?;
+        let size = u64::try_from(row.get::<_, i64>(1)?)
+            .map_err(|_| StoreError::Corrupt(format!("negative artifact size for {sha}")))?;
+        visit(&sha, size)?;
+        count += 1;
+    }
+    Ok(count)
+}
+
+fn verify_blob(path: &Path, sha: &str, size: u64) -> Result<()> {
+    let mut file = File::open(path).map_err(backup_err("verify artifact"))?;
+    let mut h = Sha256::new();
+    let bytes = io::copy(&mut file, &mut h).map_err(backup_err("hash artifact"))?;
+    if bytes != size || hex::encode(h.finalize()) != sha {
+        return Err(StoreError::Corrupt(format!("corrupt artifact {sha}")));
+    }
+    Ok(())
+}
+
 fn copy_file(src: &Path, dst: &Path) -> io::Result<()> {
+    if !src.symlink_metadata()?.is_file()
+        || !src
+            .parent()
+            .is_some_and(|dir| dir.symlink_metadata().is_ok_and(|m| m.is_dir()))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "expected a regular artifact in a private shard",
+        ));
+    }
     let mut input = File::open(src)?;
     let mut o = fs::OpenOptions::new();
-    o.write(true).create(true).truncate(true);
+    o.write(true).create_new(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
@@ -112,7 +189,7 @@ fn copy_file(src: &Path, dst: &Path) -> io::Result<()> {
 }
 
 /// Keeps the `keep` newest backups in `parent` (subdirectories that contain
-/// an `accord.sqlite3`, ordered by name; see [`backup_dir_name`]) and
+/// a verified completion marker and `accord.sqlite3`, ordered by name; see [`backup_dir_name`]) and
 /// removes the rest. Other entries are left alone. Returns the removed
 /// paths. A missing `parent` is not an error.
 pub fn prune_backups(parent: impl AsRef<Path>, keep: usize) -> Result<Vec<PathBuf>> {
@@ -128,7 +205,10 @@ pub fn prune_backups(parent: impl AsRef<Path>, keep: usize) -> Result<Vec<PathBu
         if !e.file_type().is_ok_and(|t| t.is_dir()) {
             continue;
         }
-        if e.path().join(DB_FILE).exists() {
+        if !e.file_name().to_string_lossy().starts_with(".partial-")
+            && e.path().join(DB_FILE).is_file()
+            && fs::read_to_string(e.path().join(COMPLETE)).as_deref().ok() == Some(MARKER)
+        {
             names.push(e.file_name());
         }
     }

@@ -159,7 +159,7 @@ impl FromStr for Actor {
 /// resolution: the user presents the user token; a worker presents its
 /// attempt-scoped token, which resolves to the attempt and everything it
 /// belongs to.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum Identity {
     /// The owner (user token).
     User,

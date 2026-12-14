@@ -30,8 +30,8 @@ for a in "$@"; do
   if [ "$prev" = "--mcp-config" ]; then
     cp "$a" "$rec/mcp.json"
     printf '%s' "$a" > "$rec/mcp.path"
-    stat -c %a "$a" > "$rec/mcp.mode"
-    stat -c %a "$(dirname "$a")" > "$rec/mcp.dirmode"
+    (stat -c %a "$a" 2>/dev/null || stat -f %Lp "$a") > "$rec/mcp.mode"
+    (stat -c %a "$(dirname "$a")" 2>/dev/null || stat -f %Lp "$(dirname "$a")") > "$rec/mcp.dirmode"
     if [ -n "$ACCORD_FAKE_LEAK" ]; then cat "$a"; echo; cat "$a" >&2; fi
   fi
   if [ "$prev" = "-o" ]; then lastmsg="$a"; fi
@@ -145,8 +145,8 @@ impl Fake {
     fn get(&self) -> Record {
         let args = std::fs::read(self.record.join("args")).expect("fake did not record");
         let args = args
-            .split(|&b| b == 0)
-            .filter(|s| !s.is_empty())
+            .split_inclusive(|&b| b == 0)
+            .map(|arg| arg.strip_suffix(&[0]).unwrap())
             .map(|s| String::from_utf8_lossy(s).into_owned())
             .collect();
         let env = std::fs::read(self.record.join("env")).unwrap();
@@ -247,6 +247,8 @@ async fn claude_new_session_read_only() {
     );
 
     // MCP: one private config file, only Accord's server.
+    assert_eq!(r.after("--setting-sources"), "");
+    assert_eq!(r.after("--settings"), r#"{"disableAllHooks":true}"#);
     assert!(r.has("--strict-mcp-config"));
     assert_eq!(r.flag_values("--mcp-config").len(), 1);
     let cfg: serde_json::Value = serde_json::from_str(&r.file("mcp.json")).unwrap();
@@ -341,6 +343,9 @@ async fn claude_resume_workspace_write() {
         .await
         .unwrap();
     let r = f.get();
+    assert_eq!(r.after("--setting-sources"), "");
+    assert_eq!(r.after("--settings"), r#"{"disableAllHooks":true}"#);
+    assert!(r.has("--strict-mcp-config"));
     assert_eq!(r.flag_value("--resume"), "abc");
     assert!(!r.has("--session-id"));
     let allowed = r.flag_values("--allowedTools");
@@ -546,6 +551,15 @@ const CODEX_OK: &str = r#"{"type":"thread.started","thread_id":"thread-123"}
 {"type":"turn.completed","usage":{"input_tokens":1000,"cached_input_tokens":800,"output_tokens":50}}
 "#;
 
+fn assert_codex_isolation(args: &[String]) {
+    for flag in ["--ignore-user-config", "--ignore-rules"] {
+        assert!(args.iter().any(|arg| arg == flag));
+    }
+    for feature in ["apps", "plugins", "hooks", "skill_mcp_dependency_install"] {
+        assert!(args.windows(2).any(|pair| pair == ["--disable", feature]));
+    }
+}
+
 #[tokio::test]
 async fn codex_new_and_resume() {
     let f = Fake::new();
@@ -579,6 +593,7 @@ async fn codex_new_and_resume() {
         .await
         .unwrap();
     let r = f.get();
+    assert_codex_isolation(&r.args);
     assert_eq!(r.args[0], "exec");
     assert_eq!(r.args.last().map(String::as_str), Some("-"));
     assert!(!r.has("resume") && !r.has("ignored-for-new"));
@@ -644,6 +659,7 @@ async fn codex_new_and_resume() {
         .unwrap();
     let r = f.get();
     let ri = r.pos("resume").expect("resume");
+    assert_codex_isolation(&r.args[..ri]);
     assert_eq!(r.args[ri + 1], "thread-123");
     assert!(r.pos("-s").unwrap() < ri && r.after("-s") == "read-only");
     assert!(r.pos("--json").unwrap() > ri && r.pos("-o").unwrap() > ri);
@@ -660,6 +676,25 @@ async fn codex_new_and_resume() {
     );
     assert_eq!(res.session_id.as_deref(), Some("thread-123"));
     assert_eq!(res.final_message, "from stream");
+}
+
+#[tokio::test]
+async fn incompatible_isolation_flags_explain_which_cli_to_update() {
+    let work = tempfile::tempdir().unwrap();
+    for (kind, option, cli) in [
+        ("codex", "--ignore-user-config", "Codex CLI"),
+        ("claude", "--setting-sources", "Claude Code"),
+    ] {
+        let f = Fake::new();
+        let error = format!("unknown option {option}");
+        let err = f
+            .provider(kind, "", 2, &[("ACCORD_FAKE_STDERR", &error)])
+            .run(inv(work.path()), CancellationToken::new())
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains(&format!("Update {cli}")));
+        assert!(f.get().has(option));
+    }
 }
 
 #[tokio::test]

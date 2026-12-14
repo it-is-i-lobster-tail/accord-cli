@@ -206,10 +206,21 @@ pub fn start_scheduler(cx: SchedulerContext) -> Option<JoinHandle<()>> {
     });
     // Commits are observed from the worktrees, never taken from workers.
     cx.engine.set_inspector(Some(s.inspector()));
-    let info = s.clone();
-    cx.engine
-        .set_scheduler_info(move || (true, i64::try_from(info.running()).unwrap_or(i64::MAX)));
-    Some(tokio::spawn(async move { s.run(cx.shutdown).await }))
+    let info = Arc::downgrade(&s);
+    cx.engine.set_scheduler_info(move || {
+        info.upgrade().map_or((false, 0), |s| {
+            (s.healthy(), i64::try_from(s.running()).unwrap_or(i64::MAX))
+        })
+    });
+    Some(tokio::spawn(async move {
+        let shutdown = cx.shutdown;
+        let stop = shutdown.clone();
+        let result = tokio::spawn(async move { s.run(stop).await }).await;
+        if !shutdown.is_cancelled() {
+            tracing::error!(?result, "scheduler stopped unexpectedly");
+            shutdown.cancel();
+        }
+    }))
 }
 
 /// A started service.
@@ -286,13 +297,22 @@ impl Service {
     pub async fn start(args: &Args, shutdown: CancellationToken) -> Result<Service, DaemonError> {
         let data_dir =
             std::path::absolute(args.data_dir()).map_err(io_setup("data directory".to_owned()))?;
+        accord_core::storage::check_home(&data_dir).map_err(setup("data directory"))?;
+        Store::check_compatibility(&data_dir)
+            .map_err(|e| DaemonError::Setup(format!("check database: {e}")))?;
         create_private_dir(&data_dir).map_err(io_setup(data_dir.display().to_string()))?;
+        let lock = lock(&data_dir)?;
+        if data_dir
+            .join(config::RESTORE_MARKER)
+            .try_exists()
+            .map_err(io_setup("restore marker".to_owned()))?
+        {
+            return Err(DaemonError::Setup("Incomplete checkpoint restore. Keep this directory for inspection and retry in a fresh home.".into()));
+        }
         for sub in ["logs", "worktrees", "backups"] {
             let d = data_dir.join(sub);
             create_private_dir(&d).map_err(io_setup(d.display().to_string()))?;
         }
-        let lock = lock(&data_dir)?;
-
         let cfg = config::load(&data_dir).map_err(|e| DaemonError::Config(e.message))?;
         cfg.validate().map_err(|e| DaemonError::Config(e.message))?;
         let user_token = config::ensure_user_token(&data_dir).map_err(setup("user token"))?;

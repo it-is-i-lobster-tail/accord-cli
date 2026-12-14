@@ -88,7 +88,7 @@ impl Rig {
         let mut args = json!({
             "title": format!("Objective {rid}"),
             "description": "systest objective: add the file",
-            "repo_path": self.sb.repo(),
+            "repo_path": self.sb.trusted_repo(&self.home()).await,
             "request_id": rid,
             "criteria": [{"text": "the file exists"}],
             "plan": plan,

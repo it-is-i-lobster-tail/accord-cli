@@ -1160,3 +1160,125 @@ fn talk_to_requests_amend_the_plan() {
     );
     assert!(kinds_of(&h).iter().all(|k| *k != JobKind::Supply));
 }
+
+#[test]
+fn rejected_batch_cannot_commit_a_plan_edit() {
+    let (mut h, j) = ask_setup("typed_save_rollback", None);
+    let qid = raise(&mut h, &j);
+    let save = ch_id(Op::QuestionAnswer, &qid, &answer_key("add_and_save"));
+    assert!(h.user(vec![save.clone(), save]).is_err());
+    assert!(h.plan_source().saved().is_empty());
+    assert!(h.open_questions().iter().any(|q| q.rec.id == qid));
+}
+
+#[test]
+fn save_replays_after_commit_before_database_receipt() {
+    use accord_engine::{PlanSnapshot, PlanSource, SavePlan, StaticPlanSource};
+    use std::sync::Arc;
+    struct Interrupted(Arc<StaticPlanSource>);
+    impl PlanSource for Interrupted {
+        fn loaded(&self) -> accord_core::Result<PlanSnapshot> {
+            self.0.loaded()
+        }
+        fn save_plan(&self, req: &SavePlan) -> accord_core::Result<String> {
+            self.0.save_plan(req)?;
+            panic!("simulate process loss after config commit")
+        }
+    }
+    let (mut h, j) = ask_setup("interrupted_save", None);
+    let id = raise(&mut h, &j);
+    let src = h.plan_source();
+    h.eng.set_plan_source(Arc::new(Interrupted(src.clone())));
+    let stopped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        h.answer(&id, answer_key("add_and_save"))
+    }));
+    assert!(stopped.is_err());
+    assert_eq!(src.saved().len(), 1);
+    assert!(h.open_questions().iter().any(|q| q.rec.id == id));
+    h.eng.set_plan_source(src.clone());
+    h.eng.recover_git().unwrap();
+    h.eng.recover_git().unwrap();
+    assert_eq!(src.saved().len(), 1);
+    assert!(!h.open_questions().iter().any(|q| q.rec.id == id));
+}
+
+#[test]
+fn a_concurrent_file_edit_invalidates_a_proposal() {
+    let (mut h, j) = ask_setup("stale_save", None);
+    let id = raise(&mut h, &j);
+    let updated = format!(
+        "# concurrent edit\n{}",
+        plan("asks", &format!("{THREATS}{NOTES}{IMPLEMENT}{VERIFY}"))
+    );
+    h.add_plan("asks", &updated);
+    let err = h
+        .user(vec![ch_id(
+            Op::QuestionAnswer,
+            &id,
+            &answer_key("add_and_save"),
+        )])
+        .unwrap_err();
+    assert_eq!(err.code, Code::Conflict);
+    assert!(h.plan_source().saved().is_empty());
+    assert!(h.open_questions().iter().any(|q| q.rec.id == id));
+}
+
+#[test]
+fn verification_requires_valid_outputs_before_conditional_approval() {
+    for risk in ["low", "high"] {
+        let mut h = Harness::new(&format!("verification_{risk}"));
+        typed_plan(
+            &mut h,
+            "risk",
+            &format!(
+                "{IMPLEMENT}{VERIFY}    outputs:
+      risk: {{type: enum, values: [low, high]}}
+    human:
+      approve: when
+      when:
+        - output: {{risk: [high]}}
+"
+            ),
+        );
+        h.on.insert(
+            JobKind::Implement,
+            implement_data(json!({"migration_needed":false})),
+        );
+        h.create_with(vec![], Some("risk"), None, None).unwrap();
+        let job = h.run_until(JobKind::Verify);
+        let mut evidence = verify_changes(&job, &[]);
+        let missing = evidence.pop().unwrap();
+        let (claim, result) = report_in(&mut h, &job, evidence);
+        result.unwrap();
+        want_code(h.report_as(&claim.who, vec![missing]), Code::Invalid);
+        assert_eq!(approval_questions(&h), 0);
+        h.finish(
+            &claim,
+            accord_engine::OutcomeKind::Retry,
+            "missing verification data",
+            "",
+        );
+        assert_ne!(h.obj_state().0, ObjectiveState::Completed);
+        let retry = h.job(&job.id);
+        assert_eq!(job_input(&retry)["criteria"], json!([]));
+        let report = ch(
+            Op::VerifyComplete,
+            &accord_core::ops::VerifyComplete {
+                data: Some(json!({"risk":risk})),
+                summary: "checked".into(),
+            },
+        );
+        let (claim, r) = report_in(&mut h, &retry, vec![report]);
+        r.unwrap();
+        h.finish(&claim, accord_engine::OutcomeKind::Succeeded, "", "");
+        if risk == "high" {
+            assert_eq!(approval_questions(&h), 1);
+            assert_ne!(h.obj_state().0, ObjectiveState::Completed);
+            let id = h.open_questions()[0].rec.id.clone();
+            h.answer(&id, answer_key("approve"));
+        } else {
+            assert_eq!(approval_questions(&h), 0);
+        }
+        assert_eq!(h.obj_state().0, ObjectiveState::Completed);
+    }
+}

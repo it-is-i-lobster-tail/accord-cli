@@ -121,6 +121,7 @@ impl Wtx<'_, '_> {
         let Some(insp) = self.eng.inspector() else {
             return Ok(());
         };
+        self.eng.repository(self.rtx(), &self.obj_id)?;
         let (_, od) = self.objective()?;
         let at = self.workspace_ref()?;
         let mut problems = Vec::new();
@@ -324,6 +325,8 @@ impl Wtx<'_, '_> {
         let req = build_request(p, &phase.id)?;
         let ticket = crate::tickets::ticket(&a.job, p.ticket_blocks, &p.part, "")?;
         let probe = InterfaceAsk {
+            base_decision: String::new(),
+            base_yaml_hash: String::new(),
             asker_phase: phase.id.clone(),
             asker_job: a.job.id.clone(),
             asker_assignment: a.assignment.id.clone(),
@@ -413,6 +416,15 @@ impl Wtx<'_, '_> {
             .with_details(json!({"kind": ALREADY_AVAILABLE, "path": path})));
         }
         let mut ask = probe;
+        ask.base_decision = od
+            .plan
+            .as_ref()
+            .map(|p| p.decision_id.clone())
+            .unwrap_or_default();
+        ask.base_yaml_hash = current
+            .as_deref()
+            .map(accord_core::ids::sha256_hex)
+            .unwrap_or_default();
         ask.changes.clone_from(&amendment.changes);
         let mut amended = amendment.resolved.clone();
         amended.source = SelectionSource::User;
@@ -597,6 +609,16 @@ impl Wtx<'_, '_> {
                     .map_err(|e| Error::internal(format!("interface request {qid}: {e}")))?;
                 plan.source = SelectionSource::User;
                 let (_, od) = self.objective()?;
+                if ask.base_decision.is_empty()
+                    || !od
+                        .plan
+                        .as_ref()
+                        .is_some_and(|p| p.decision_id == ask.base_decision)
+                {
+                    return Err(Error::conflict(
+                        "the objective plan changed; decline this proposal and request a fresh diff",
+                    ));
+                }
                 let mut commit = od
                     .plan
                     .as_ref()
@@ -621,6 +643,7 @@ impl Wtx<'_, '_> {
                         })
                         .unwrap_or_else(|_| "agent".into());
                     let req = crate::plan::SavePlan {
+                        expected: ask.base_yaml_hash.clone(),
                         name: f.name.clone(),
                         yaml: f.yaml.clone(),
                         actor: "user".into(),
@@ -632,7 +655,7 @@ impl Wtx<'_, '_> {
                             describe(&ask.request)
                         ),
                     };
-                    commit = self.eng.plan_source().save_plan(&req)?;
+                    commit = self.git.save(req)?;
                     ask.commit.clone_from(&commit);
                     ask.outcome = OUT_SAVED.into();
                 } else {

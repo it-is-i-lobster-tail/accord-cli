@@ -23,7 +23,7 @@ struct Launch {
     system: String,
     prompt: String,
     ws: Workspace,
-    repo_path: String,
+    objective_id: String,
     provider: String,
     pcfg: ProviderConfig,
     model: String,
@@ -61,6 +61,9 @@ fn prepare_attempt(
         Ok(b) => b,
         Err(e) => return done(OutcomeKind::Retry, "", format!("load board: {e}")),
     };
+    if let Err(e) = eng.authorized_repository(&c.job.objective_id) {
+        return done(OutcomeKind::Failed, e.code.as_str(), e.message);
+    }
     let cfg = eng
         .objective_config(&c.job.objective_id)
         .unwrap_or_else(|_| c.cfg.clone());
@@ -68,6 +71,52 @@ fn prepare_attempt(
         .assignment(&c.asg.id)
         .cloned()
         .unwrap_or_else(|| c.asg.clone());
+    if let Err(e) = accord_engine::permission::check_checker_job(&board, &cfg, &c.job, &asg) {
+        return done(OutcomeKind::Failed, e.code.as_str(), e.message);
+    }
+    let Some(profile) = cfg.profiles.get(&asg.profile).cloned() else {
+        return done(
+            OutcomeKind::Failed,
+            "",
+            "assigned profile unavailable; reassign this job",
+        );
+    };
+    if (
+        profile.provider.as_str(),
+        profile.model.as_str(),
+        profile.effort.as_str(),
+    ) != (
+        asg.provider.as_str(),
+        asg.model.as_str(),
+        asg.effort.as_str(),
+    ) {
+        return done(
+            OutcomeKind::Failed,
+            "",
+            "assigned provider, model or effort changed; restore configuration or reassign",
+        );
+    }
+    let fingerprint = eng.query(|tx| Ok(tx.get_meta(&format!("engine.launch.{}", asg.id))?));
+    match fingerprint {
+        Ok(Some(expected))
+            if accord_engine::persona::launch_fingerprint(&cfg, &asg.profile).as_ref()
+                != Ok(&expected) =>
+        {
+            return done(
+                OutcomeKind::Failed,
+                "",
+                "provider launch configuration changed; restore configuration or reassign",
+            );
+        }
+        Err(e) => {
+            return done(
+                OutcomeKind::Retry,
+                "",
+                format!("check assigned provider: {e}"),
+            );
+        }
+        _ => {}
+    }
     let subjects = match resolve_subjects(&board, &c.job, &asg) {
         Ok(s) => s,
         // The job no longer matches the board (e.g. the subject moved on):
@@ -82,10 +131,23 @@ fn prepare_attempt(
     };
     let feedback = prior_feedback(&board, &c.job, &c.attempt);
     let config_dir = eng.plan_snapshot().ok().and_then(|s| s.config_dir);
-    let extras = match crate::planned::plan_extras(&board, &c.job, config_dir.as_deref()) {
+    let extras = match crate::planned::plan_extras(eng, &board, &c.job, config_dir.as_deref()) {
         Ok(x) => x,
         Err(e) => return done(OutcomeKind::Failed, "", e),
     };
+    let hashes: std::collections::BTreeMap<_, _> = extras
+        .skills
+        .iter()
+        .map(|(name, content)| (name.clone(), ids::sha256_hex(content)))
+        .collect();
+    if !hashes.is_empty() {
+        let key = format!("engine.skills.{}", c.attempt.id);
+        if let Err(e) =
+            eng.exec(|tx| Ok(tx.set_meta(&key, &serde_json::json!(hashes).to_string())?))
+        {
+            return done(OutcomeKind::Retry, "", format!("record skill hashes: {e}"));
+        }
+    }
     let lookup = |id: &str, rev: i64| -> Option<Revision> {
         eng.query(|tx| Ok(tx.get_revision(id, rev)?)).ok()
     };
@@ -121,40 +183,23 @@ fn prepare_attempt(
     }
     // 3. Prompt.
     let (system, prompt) = prompts::build(&jc);
-    let profile = jc
-        .cfg
-        .profiles
-        .get(&jc.asg.profile)
-        .cloned()
-        .unwrap_or_default();
-    let provider = if profile.provider.is_empty() {
-        jc.asg.provider.clone()
-    } else {
-        profile.provider.clone()
-    };
+    let provider = jc.asg.provider.clone();
     let Some(pcfg) = jc.cfg.providers.get(&provider).cloned() else {
-        cleanup(&jc.obj().repo_path, &jc.ws);
+        cleanup(eng, layout, &jc.job.objective_id, &jc.ws);
         return done(
             OutcomeKind::Failed,
             "",
             format!("provider {provider:?} is not configured"),
         );
     };
-    let pick = |a: &str, b: &str| {
-        if a.is_empty() {
-            b.to_owned()
-        } else {
-            a.to_owned()
-        }
-    };
     Prep::Launch(Box::new(Launch {
         system,
         prompt,
-        repo_path: jc.obj().repo_path.clone(),
+        objective_id: jc.job.objective_id.clone(),
         provider,
         pcfg,
-        model: pick(&profile.model, &jc.asg.model),
-        effort: pick(&profile.effort, &jc.asg.effort),
+        model: jc.asg.model.clone(),
+        effort: jc.asg.effort.clone(),
         extra_args: profile.args.clone(),
         tools: jc.extras.tools.clone(),
         tools_deny: jc.extras.tools_deny.clone(),
@@ -227,7 +272,12 @@ impl Scheduler {
             return None;
         }
 
-        // 4. Launch.
+        // 4. Launch. Setup and retries are separate opportunities for the
+        // local operator to revoke access or for a checkout to be replaced.
+        let check_launch = || {
+            let repo = self.engine.authorized_repository(&l.objective_id)?;
+            self.layout.require_checkout(&repo, &l.ws.dir)
+        };
         let prov = match (self.providers)(&l.provider, &l.pcfg) {
             Ok(p) => p,
             Err(e) => {
@@ -238,6 +288,23 @@ impl Scheduler {
         };
         let log_path = self.layout.logs_dir().join(format!("{}.log", c.attempt.id));
         prepare_log(&log_path).await;
+        let started = std::time::Instant::now();
+        if let Err(e) = check_launch() {
+            return finish(out, OutcomeKind::Failed, e.code.as_str(), e.message);
+        }
+        if let Err(message) = accord_provider::run_setup(
+            &l.ws.dir,
+            &log_path.with_extension("pgid"),
+            &l.ws.setup,
+            &l.ws.env,
+            l.job_timeout,
+            cancel,
+        )
+        .await
+        {
+            self.cleanup_async(&l).await;
+            return finish(out, OutcomeKind::Retry, "", message);
+        }
         let mut inv = Invocation {
             session_id: Some(c.attempt.session_id.clone()),
             resume: !l.asg_session.is_empty() && l.asg_session == c.attempt.session_id,
@@ -260,8 +327,14 @@ impl Scheduler {
                 bearer_token: c.token.clone(),
             },
             log_path: log_path.clone(),
-            timeout: l.job_timeout,
+            timeout: l
+                .job_timeout
+                .saturating_sub(started.elapsed())
+                .max(std::time::Duration::from_millis(1)),
         };
+        if let Err(e) = check_launch() {
+            return finish(out, OutcomeKind::Failed, e.code.as_str(), e.message);
+        }
         let mut res = prov.run(inv.clone(), cancel.clone()).await;
         let mut cost = run_parts(&res).map_or(0.0, |r| r.cost_usd);
         let no_output = |r: &Result<RunResult, ProviderError>| match r {
@@ -278,6 +351,13 @@ impl Scheduler {
             inv.resume = false;
             inv.session_id = Some(ids::new_uuid());
             prepare_log(&log_path).await;
+            inv.timeout = l
+                .job_timeout
+                .saturating_sub(started.elapsed())
+                .max(std::time::Duration::from_millis(1));
+            if let Err(e) = check_launch() {
+                return finish(out, OutcomeKind::Failed, e.code.as_str(), e.message);
+            }
             res = prov.run(inv.clone(), cancel.clone()).await;
             cost += run_parts(&res).map_or(0.0, |r| r.cost_usd);
         }
@@ -295,9 +375,9 @@ impl Scheduler {
         // 5. Outcome, from what the worker reported.
         let eng = self.engine.clone();
         let (attempt_id, token) = (c.attempt.id.clone(), c.token.clone());
-        let (repo_path, ws) = (l.repo_path.clone(), l.ws.clone());
+        let (layout, objective, ws) = (self.layout.clone(), l.objective_id.clone(), l.ws.clone());
         let after = blocking(move || {
-            cleanup(&repo_path, &ws);
+            cleanup(&eng, &layout, &objective, &ws);
             let log = store_log(&eng, &log_path, &attempt_id, &token);
             Ok((log, eng.attempt_terminal(&attempt_id)?))
         })
@@ -341,9 +421,10 @@ impl Scheduler {
     }
 
     async fn cleanup_async(&self, l: &Launch) {
-        let (repo, ws) = (l.repo_path.clone(), l.ws.clone());
+        let (eng, layout) = (self.engine.clone(), self.layout.clone());
+        let (objective, ws) = (l.objective_id.clone(), l.ws.clone());
         let _ = blocking(move || {
-            cleanup(&repo, &ws);
+            cleanup(&eng, &layout, &objective, &ws);
             Ok(())
         })
         .await;

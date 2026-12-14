@@ -13,8 +13,12 @@
 
 #![forbid(unsafe_code)]
 
+pub mod checkpoint;
+mod doctor;
 pub mod launchd;
+pub mod linux_service;
 pub mod plan_cmd;
+pub mod trust;
 
 use std::ffi::OsString;
 use std::io::{Read, Write};
@@ -131,6 +135,12 @@ pub struct Cli {
 pub enum Cmd {
     /// Service health.
     Status,
+    /// Check the local installation and optionally a repository grant without starting workers.
+    Doctor {
+        /// Check the existing grant without running Git or granting access.
+        #[arg(long)]
+        repo: Option<PathBuf>,
+    },
     /// create | list | show | pause | resume | cancel
     #[command(subcommand)]
     Objective(ObjectiveCmd),
@@ -239,7 +249,10 @@ pub enum Cmd {
         /// Peek after this seq instead of the cursor.
         #[arg(long)]
         after: Option<i64>,
-        /// Acknowledge the page after printing it.
+        /// Show only current important signals, omitting free text.
+        #[arg(long)]
+        important: bool,
+        /// Acknowledge the raw page after printing it, including filtered events.
         #[arg(long)]
         ack: bool,
         /// Wait up to N seconds (max 50) for new events.
@@ -302,11 +315,20 @@ pub enum Cmd {
     /// show | path | validate
     #[command(subcommand)]
     Config(ConfigCmd),
+    /// Owner-local repository grants: grant | revoke | status.
+    #[command(subcommand)]
+    Trust(trust::TrustCmd),
+    /// Manage named credentials for local HTTP MCP clients.
+    #[command(subcommand)]
+    Client(ClientCmd),
+    /// Offline recovery of Accord state and managed task edits.
+    #[command(subcommand)]
+    Checkpoint(checkpoint::CheckpointCmd),
     /// Print the client version.
     Version,
     /// MCP over stdio, bridged to accordd (for hosts that only speak stdio).
     Mcp,
-    /// install | uninstall | status | plist (launchd, macOS)
+    /// Manage the per-user service or render its configuration.
     #[command(subcommand)]
     Service(ServiceCmd),
     /// Orchestration plans: init, list, show, validate, preview, save,
@@ -324,20 +346,36 @@ pub enum Cmd {
     Skill(plan_cmd::SkillCmd),
     /// Print the web editor's sign-in URL (--open: open it in the browser).
     ///
-    /// The URL carries your user token in its #fragment, which the browser
-    /// does not send to the server; anyone with the URL can change your
-    /// configuration, so do not share or paste it anywhere.
+    /// The fragment contains an editor credential valid for up to one hour
+    /// or until the daemon stops. Keep the link private.
     Ui {
         /// Open the URL with `open` (macOS) or `xdg-open`.
         #[arg(long)]
         open: bool,
     },
-    /// Print MCP client configuration for Claude Desktop / Claude Code.
+    /// Print owner MCP setup for Claude, Codex and Hermes.
     Connect {
-        /// Include the bearer token in the URL form.
+        /// Reveal the selected bearer (defaults to the owner token) in HTTP output.
         #[arg(long)]
         show_token: bool,
+        /// Include a Windows stdio entry for this WSL 2 distribution.
+        #[arg(long, requires = "wsl_user")]
+        wsl_distro: Option<String>,
+        /// Linux account inside the named distribution.
+        #[arg(long, requires = "wsl_distro")]
+        wsl_user: Option<String>,
     },
+}
+
+/// Local credential management. Each client gets the user's full MCP privileges.
+#[derive(Debug, Subcommand)]
+pub enum ClientCmd {
+    /// Print a new secret once. Reusing a name invalidates the previous secret.
+    Issue { name: String },
+    /// Show names only.
+    List,
+    /// Reject future requests with this client's credential.
+    Revoke { name: String },
 }
 
 /// `accord objective …`
@@ -640,7 +678,7 @@ pub enum ConfigCmd {
 /// `accord service …`
 #[derive(Debug, Subcommand)]
 pub enum ServiceCmd {
-    /// Install and load the LaunchAgent.
+    /// Install and start the per-user service.
     Install {
         /// LaunchAgent label.
         #[arg(long, default_value = launchd::DEFAULT_LABEL)]
@@ -649,13 +687,13 @@ pub enum ServiceCmd {
         #[arg(long)]
         accordd: Option<PathBuf>,
     },
-    /// Unload and remove the LaunchAgent.
+    /// Stop and remove the per-user service.
     Uninstall {
         /// LaunchAgent label.
         #[arg(long, default_value = launchd::DEFAULT_LABEL)]
         label: String,
     },
-    /// launchctl print of the agent.
+    /// Show the per-user service status.
     Status {
         /// LaunchAgent label.
         #[arg(long, default_value = launchd::DEFAULT_LABEL)]
@@ -664,6 +702,15 @@ pub enum ServiceCmd {
     /// Print the LaunchAgent plist.
     Plist {
         /// LaunchAgent label.
+        #[arg(long, default_value = launchd::DEFAULT_LABEL)]
+        label: String,
+        /// Path to accordd (default: next to accord, else $PATH).
+        #[arg(long)]
+        accordd: Option<PathBuf>,
+    },
+    /// Print the systemd user unit.
+    Unit {
+        /// User service label.
         #[arg(long, default_value = launchd::DEFAULT_LABEL)]
         label: String,
         /// Path to accordd (default: next to accord, else $PATH).
@@ -887,6 +934,7 @@ impl App {
         let cmd = std::mem::replace(&mut self.cli.cmd, Cmd::Version);
         match cmd {
             Cmd::Version => self.text(&format!("accord {VERSION}\n")),
+            Cmd::Doctor { repo } => self.doctor(repo.as_deref()).await,
             Cmd::Status => {
                 let st = self.call("accord_status", json!({})).await?;
                 if self.cli.pretty {
@@ -1000,6 +1048,7 @@ impl App {
                 objective,
                 limit,
                 after,
+                important,
                 ack,
                 wait,
             } => {
@@ -1007,17 +1056,21 @@ impl App {
                 opt(&mut a, "objective_id", objective.clone());
                 opt(&mut a, "limit", limit);
                 opt(&mut a, "after", after);
+                if important {
+                    a["important_only"] = json!(true);
+                }
                 opt(&mut a, "wait_seconds", wait);
                 let page = self.call("accord_events", a).await?;
                 if self.cli.pretty {
-                    let t = render_events(&page);
+                    let t = render_events(&page, important);
                     self.text(&t)?;
                 } else {
                     self.out(&page)?;
                 }
                 let events = page["events"].as_array().map_or(0, Vec::len);
-                if ack && events > 0 {
-                    let next = page["next_seq"].as_i64().unwrap_or(0);
+                let next = page["next_seq"].as_i64().unwrap_or(0);
+                let start = after.unwrap_or_else(|| page["cursor"].as_i64().unwrap_or(0));
+                if ack && (events > 0 || (important && next > start)) {
                     let mut a = json!({"consumer": consumer, "seq": next});
                     opt(&mut a, "objective_id", objective);
                     let r = self.call("accord_ack", a).await?;
@@ -1089,9 +1142,16 @@ impl App {
                 self.print_call("accord_backup", a).await
             }
             Cmd::Config(c) => self.config(c),
+            Cmd::Trust(c) => self.trust(c),
+            Cmd::Client(c) => self.client_credential(c),
+            Cmd::Checkpoint(c) => self.checkpoint(c),
             Cmd::Mcp => self.mcp().await,
             Cmd::Service(c) => self.service(c),
-            Cmd::Connect { show_token } => self.connect(show_token),
+            Cmd::Connect {
+                show_token,
+                wsl_distro,
+                wsl_user,
+            } => self.connect(show_token, wsl_distro.zip(wsl_user)),
             Cmd::Plan(c) => self.plan(c).await,
             Cmd::Selector(c) => self.selector(c).await,
             Cmd::Project(c) => self.project(c).await,
@@ -1127,7 +1187,9 @@ impl App {
                 if !skip.is_empty() {
                     a["skip_phases"] = json!(skip);
                 }
-                opt(&mut a, "request_id", request_id);
+                let request_id = request_id.unwrap_or_else(accord_core::ids::new_request_id);
+                eprintln!("request_id: {request_id}");
+                a["request_id"] = json!(request_id);
                 self.print_call("accord_start_objective", a).await
             }
             ObjectiveCmd::Plan {
@@ -1356,8 +1418,17 @@ impl App {
                 name,
                 media_type,
             } => {
-                let b = std::fs::read(&file)
-                    .map_err(|e| CliError::Other(format!("{}: {e}", file.display())))?;
+                use accord_core::service::MAX_UPLOAD_BYTES;
+                let mut b = Vec::new();
+                std::fs::File::open(&file)
+                    .map_err(|e| CliError::Other(format!("{}: {e}", file.display())))?
+                    .take(MAX_UPLOAD_BYTES as u64 + 1)
+                    .read_to_end(&mut b)?;
+                if b.len() > MAX_UPLOAD_BYTES {
+                    return Err(CliError::Usage(format!(
+                        "artifact exceeds {MAX_UPLOAD_BYTES} bytes"
+                    )));
+                }
                 let name = name.unwrap_or_else(|| {
                     file.file_name()
                         .map(|n| n.to_string_lossy().into_owned())
@@ -1440,6 +1511,11 @@ impl App {
         let data = std::path::absolute(self.data_dir())?;
         let home = user_home();
         match c {
+            ServiceCmd::Unit { label, accordd } => {
+                let bin = find_accordd(accordd)?;
+                let unit = linux_service::unit(&label, &bin, &data).map_err(CliError::Other)?;
+                self.text(&unit)
+            }
             ServiceCmd::Plist { label, accordd } => {
                 let bin = find_accordd(accordd)?;
                 let x = launchd::plist(&label, &bin, &data, home.as_deref());
@@ -1449,7 +1525,15 @@ impl App {
                 let bin = find_accordd(accordd)?;
                 let home = home
                     .ok_or_else(|| CliError::Other("cannot determine the home directory".into()))?;
+                #[cfg(target_os = "linux")]
+                let t = {
+                    let p = linux_service::install(&label, &bin, &data, &home)
+                        .map_err(CliError::Other)?;
+                    format!("installed {label} ({})\n", p.display())
+                };
+                #[cfg(not(target_os = "linux"))]
                 let p = launchd::install(&label, &bin, &data, &home).map_err(CliError::Other)?;
+                #[cfg(not(target_os = "linux"))]
                 let t = format!(
                     "installed {label} ({}); logs in {}\n",
                     p.display(),
@@ -1460,17 +1544,43 @@ impl App {
             ServiceCmd::Uninstall { label } => {
                 let home = home
                     .ok_or_else(|| CliError::Other("cannot determine the home directory".into()))?;
+                #[cfg(target_os = "linux")]
+                linux_service::uninstall(&label, &home).map_err(CliError::Other)?;
+                #[cfg(not(target_os = "linux"))]
                 launchd::uninstall(&label, &home).map_err(CliError::Other)?;
                 self.text(&format!("uninstalled {label}\n"))
             }
             ServiceCmd::Status { label } => {
+                #[cfg(target_os = "linux")]
+                let out = linux_service::status(&label).map_err(CliError::Other)?;
+                #[cfg(not(target_os = "linux"))]
                 let out = launchd::status(&label).map_err(CliError::Other)?;
                 self.text(&format!("{out}\n"))
             }
         }
     }
 
-    fn connect(&mut self, show_token: bool) -> Result<()> {
+    fn client_credential(&mut self, cmd: ClientCmd) -> Result<()> {
+        use accord_core::client_token;
+        if self.cli.url.is_some() || self.cli.token.is_some() {
+            return Err(CliError::Usage(
+                "manage credentials locally with --home. Omit --url and --token and unset ACCORD_TOKEN.".into(),
+            ));
+        }
+        let home = self.data_dir();
+        let response = match cmd {
+            ClientCmd::Issue { name } => {
+                client_token::issue(&home, &name).map(|token| json!({"name": name, "token": token}))
+            }
+            ClientCmd::List => client_token::list(&home).map(|names| json!({"clients": names})),
+            ClientCmd::Revoke { name } => client_token::revoke(&home, &name)
+                .map(|revoked| json!({"name": name, "revoked": revoked})),
+        }
+        .map_err(|e| CliError::Other(e.to_string()))?;
+        self.out(&response)
+    }
+
+    fn connect(&mut self, show_token: bool, wsl: Option<(String, String)>) -> Result<()> {
         let home = std::path::absolute(self.data_dir())?;
         let exe = std::env::current_exe()
             .ok()
@@ -1482,6 +1592,9 @@ impl App {
             .clone()
             .or_else(|| config::read_endpoint(&home).ok().map(|e| e.url));
         let token_file = config::user_token_file(&home);
+        if let Some(endpoint) = &url {
+            accord_mcp::check_local_url(endpoint)?;
+        }
         let token = if show_token {
             self.cli
                 .token
@@ -1490,13 +1603,16 @@ impl App {
         } else {
             None
         };
-        let bearer = format!(
-            "Bearer {}",
-            token
-                .clone()
-                .unwrap_or_else(|| format!("<contents of {}>", token_file.display()))
-        );
+        let bearer = format!("Bearer {}", token.as_deref().unwrap_or("<client token>"));
         let home_s = home.display().to_string();
+        let codex = format!(
+            "codex mcp add accord -- {} --home {} mcp",
+            shell_quote(&exe),
+            shell_quote(&home_s)
+        );
+        let hermes = json!({"mcp_servers":{"accord":{
+            "command":exe, "args":["--home",home_s,"mcp"]
+        }}});
         let claude_code = format!(
             "claude mcp add accord --scope user -e ACCORD_HOME={} -- {} mcp",
             shell_quote(&home_s),
@@ -1510,7 +1626,9 @@ impl App {
             shell_quote(&url_s),
             shell_quote(&format!("Authorization: {bearer}"))
         );
-        let v = json!({
+        let mut v = json!({
+            "codex": codex,
+            "hermes": hermes,
             "claude_desktop": {
                 "mcpServers": {
                     "accord": {
@@ -1530,16 +1648,38 @@ impl App {
             "notes": [
                 "stdio (`accord mcp`) works even while accordd is down and follows it across restarts; prefer it for desktop apps.",
                 "The HTTP URL changes if accordd has to pick another port; the stdio form does not.",
-                "The token is the owner's credential: keep it private.",
+                "For direct HTTP use accord client issue NAME. It grants full user MCP access. Keep the returned token private.",
             ],
         });
+        if let Some((distro, user)) = wsl {
+            if [&distro, &user].iter().any(|v| {
+                v.trim().is_empty() || v.starts_with('-') || v.chars().any(char::is_control)
+            }) {
+                return Err(CliError::Usage(
+                    "provide the WSL distribution and Linux user names".into(),
+                ));
+            }
+            // Windows clients launch wsl.exe directly, without a shell. The
+            // owner token and all project paths stay inside the distribution.
+            v["windows_stdio"] = json!({
+                "command":"wsl.exe",
+                "args":["--distribution",distro,"--user",user,"--exec",exe,"--home",home_s,"mcp"],
+            });
+        }
         if self.cli.pretty {
             let desktop = serde_json::to_string_pretty(&v["claude_desktop"])
                 .map_err(|e| CliError::Other(e.to_string()))?;
             let t = format!(
                 "Claude Desktop (claude_desktop_config.json):\n{desktop}\n\nClaude Code (stdio):\n  {claude_code}\n\nClaude Code (HTTP):\n  {claude_code_http}\n\nHTTP: {url_s}\n  Authorization: {bearer}\n"
             );
-            self.text(&t)
+            self.text(&t)?;
+            self.text(&format!(
+                "\nCodex (stdio)\n  {codex}\n\nHermes (config.yaml)\n{hermes}\n"
+            ))?;
+            if let Some(entry) = v.get("windows_stdio") {
+                self.text(&format!("\nWindows client (stdio)\n{entry}\n"))?;
+            }
+            Ok(())
         } else {
             self.out(&v)
         }
@@ -1681,7 +1821,7 @@ fn render_questions(qs: &[Value]) -> String {
     out
 }
 
-fn render_events(page: &Value) -> String {
+fn render_events(page: &Value, important: bool) -> String {
     let rows: Vec<Vec<String>> = page["events"]
         .as_array()
         .into_iter()
@@ -1690,6 +1830,22 @@ fn render_events(page: &Value) -> String {
             let mut rec = plain(&e["record_id"]);
             if !rec.is_empty() {
                 rec = format!("{rec}@{}", plain(&e["record_rev"]));
+            }
+            if important {
+                let p = &e["payload"];
+                let detail = ["state", "job_id", "attempt_id", "target_id"]
+                    .iter()
+                    .filter_map(|k| p[*k].as_str())
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                return vec![
+                    plain(&e["seq"]),
+                    plain(&e["at"]),
+                    plain(&e["objective_id"]),
+                    plain(&p["signal"]),
+                    rec,
+                    detail,
+                ];
             }
             vec![
                 plain(&e["seq"]),
@@ -1702,7 +1858,11 @@ fn render_events(page: &Value) -> String {
         })
         .collect();
     let mut t = render_table(
-        &["SEQ", "AT", "OBJECTIVE", "TYPE", "RECORD", "ACTOR"],
+        if important {
+            &["SEQ", "AT", "OBJECTIVE", "SIGNAL", "RECORD", "DETAIL"]
+        } else {
+            &["SEQ", "AT", "OBJECTIVE", "TYPE", "RECORD", "ACTOR"]
+        },
         &rows,
     );
     t.push_str(&format!(
@@ -1772,14 +1932,14 @@ fn find_accordd(given: Option<PathBuf>) -> Result<PathBuf> {
         && let Some(dir) = exe.parent()
     {
         let cand = dir.join("accordd");
-        if cand.is_file() {
+        if accord_core::storage::require_executable(&cand).is_ok() {
             return Ok(cand);
         }
     }
     if let Some(path) = std::env::var_os("PATH") {
         for d in std::env::split_paths(&path) {
             let cand = d.join("accordd");
-            if cand.is_file() {
+            if accord_core::storage::require_executable(&cand).is_ok() {
                 return Ok(std::path::absolute(cand)?);
             }
         }

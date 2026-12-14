@@ -601,6 +601,16 @@ async fn argument_errors_and_conflicts() {
     let env = Env::new().await;
     let u = env.user().await;
     let obj = env.start(&u).await;
+    let too_large = "x".repeat(accord_core::service::MAX_UPLOAD_BYTES + 1);
+    let e = u
+        .call(
+            "accord_put_artifact",
+            json!({"name":"large", "content":too_large}),
+        )
+        .await
+        .expect_err("oversize");
+    assert_eq!(e.code, INVALID_ARGUMENTS);
+    assert!(e.message.contains("exceeds"), "{e}");
 
     let e = u
         .call("accord_board", json!({}))
@@ -678,6 +688,15 @@ async fn long_poll_events() {
         json!({"consumer": "poller", "limit": 500}),
     )
     .await;
+    let filtered = Env::call(
+        &u,
+        "accord_events",
+        json!({"consumer":"poller","limit":500,"important_only":true}),
+    )
+    .await;
+    assert_eq!(filtered["next_seq"], page["next_seq"]);
+    assert_eq!(filtered["cursor"], page["cursor"]);
+    assert_eq!(filtered["events"], json!([]));
     let next = page["next_seq"].as_i64().expect("next");
     Env::call(&u, "accord_ack", json!({"consumer": "poller", "seq": next})).await;
 
@@ -771,6 +790,9 @@ async fn worker_identity_rules() {
     let b = Env::call(&w, "accord_board", json!({})).await;
     assert_eq!(b["objective_id"], obj.as_str());
     let p = Env::call(&w, "accord_events", json!({})).await;
+    let filtered = Env::call(&w, "accord_events", json!({"important_only":true})).await;
+    assert_eq!(filtered["next_seq"], p["next_seq"]);
+    assert_eq!(filtered["events"], json!([]));
     let next = p["next_seq"].as_i64().unwrap_or(0);
     let a = Env::call(&w, "accord_ack", json!({"seq": next})).await;
     assert_eq!(a["cursor"], next);

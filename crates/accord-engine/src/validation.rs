@@ -23,8 +23,8 @@
 //!   explains each uncovered one with a finding or question naming it (an
 //!   objective-wide question explains all of them).
 //! * A verify attempt's evidence, `verify.complete` and findings bind to the
-//!   candidate its job is for (the job's subject, which must be `built`),
-//!   not to whatever candidate is current.
+//!   integrated candidate named by the job, even if corrective work has
+//!   changed the live task set.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
@@ -107,7 +107,19 @@ pub fn repo_info(path: &str, branch: &str) -> Result<(String, String)> {
         )));
     }
     let git = |args: &[&str]| -> Option<String> {
-        let out = Command::new("git")
+        let mut cmd = Command::new("git");
+        for key in [
+            "GIT_DIR",
+            "GIT_WORK_TREE",
+            "GIT_INDEX_FILE",
+            "GIT_OBJECT_DIRECTORY",
+            "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+            "GIT_COMMON_DIR",
+            "GIT_NAMESPACE",
+        ] {
+            cmd.env_remove(key);
+        }
+        let out = cmd
             .arg("-C")
             .arg(&abs)
             .args(args)
@@ -532,22 +544,21 @@ pub struct Caller<'a> {
 }
 
 /// The candidate a tester change binds to: the verify job's subject (which
-/// must still be `built`), else — callers outside a verify attempt — the
-/// current built candidate.
+/// must still be integrated), else the current integrated candidate.
 fn tester_candidate<'b>(b: &'b Board, who: Caller<'_>) -> Result<&'b accord_board::Candidate> {
     let Some(id) = who.verifies else {
         return b
             .current_candidate()
-            .ok_or_else(|| Error::gate("there is no current built candidate"));
+            .ok_or_else(|| Error::gate("there is no current integrated candidate"));
     };
     let Some(c) = b.candidate_by_id(id) else {
         return Err(Error::not_found(format!(
             "candidate {id} of this verification not found"
         )));
     };
-    if c.state != CandidateState::Built {
+    if !b.candidate_integrated(c) {
         return Err(Error::gate(format!(
-            "candidate {id} of this verification is {}, not built",
+            "candidate {id} of this verification cannot be verified in state {}",
             c.state
         )));
     }
@@ -908,6 +919,16 @@ pub struct CandidateDecision {
     pub supersede: Vec<String>,
 }
 
+/// Check before observing the integration worktree, which can commit changes.
+pub(crate) fn require_build_command(p: &CandidateRecord) -> Result<()> {
+    if blank(&p.build_command) {
+        return Err(Error::invalid(
+            "build_command is required to record a build result",
+        ));
+    }
+    Ok(())
+}
+
 /// `candidate.record`: every live task approved at its current commit and
 /// listed at that commit; nothing else listed. The commit and branch are the
 /// observed integration HEAD when an inspector is configured.
@@ -917,6 +938,7 @@ pub fn candidate_record(
     observed: Option<&ObservedCommit>,
     default_env: &str,
 ) -> Result<CandidateDecision> {
+    require_build_command(p)?;
     let (commit, branch) = match observed {
         Some(o) => (o.head.trim().to_owned(), o.branch.clone()),
         None => (p.commit.trim().to_owned(), p.branch.clone()),
@@ -991,7 +1013,7 @@ pub fn candidate_record(
             tasks,
             build_command: p.build_command.clone(),
             environment,
-            build_result: p.build_result,
+            build_result: p.build_result.into(),
             build_log: p.build_log.clone(),
             notes: p.notes.clone(),
         },
@@ -1006,7 +1028,7 @@ pub fn candidate_record(
 }
 
 /// `evidence.record`: an active criterion at its current rev, the current
-/// built candidate (the tester's own), a procedure.
+/// integrated candidate (the tester's own), a procedure.
 pub fn evidence_record(b: &Board, who: Caller<'_>, p: &EvidenceRecord) -> Result<Evidence> {
     if blank(&p.procedure) {
         return Err(Error::invalid("procedure is required"));
@@ -1067,7 +1089,11 @@ pub fn verify_complete(b: &Board, who: Caller<'_>, created: &[String]) -> Result
     let mut evidenced: BTreeSet<&str> = BTreeSet::new();
     let mut explained: BTreeSet<&str> = BTreeSet::new();
     let mut wide = false;
-    for e in b.evidence().iter().filter(|e| mine(&e.rec.id)) {
+    for e in b
+        .evidence()
+        .iter()
+        .filter(|e| mine(&e.rec.id) && evidence_current_on(b, e, cand))
+    {
         evidenced.insert(&e.data.criterion.id);
     }
     for f in b.findings().iter().filter(|f| mine(&f.rec.id)) {
@@ -1104,7 +1130,7 @@ pub fn verify_complete(b: &Board, who: Caller<'_>, created: &[String]) -> Result
 
 /// `finding.open`: title; active criteria; an existing task. The finding's
 /// candidate is the one a verify attempt is for (`who.verifies`), else the
-/// current built candidate (if any).
+/// current integrated candidate (if any).
 pub fn finding_open(b: &Board, who: Caller<'_>, p: &FindingOpen, source: &str) -> Result<Finding> {
     if blank(&p.title) {
         return Err(Error::invalid("finding title is required"));

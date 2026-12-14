@@ -58,20 +58,28 @@ async function saveDialog(page, message) {
     const siteRepo = d.repo('site');
     const otherRepo = d.repo('other');
     console.log(`accordd at ${d.base} (home ${d.home})`);
-    browser = await chromium.launch();
+    browser = await chromium.launch({ executablePath: process.env.E2E_CHROMIUM_PATH });
     const page = await H.newPage(browser, { problems });
 
     // ------------------------------------------------------------ sign in
     section('sign in through the link of `accord ui`');
     const link = d.accord('ui').trim();
-    check(link === `${d.base}#token=${d.token}`, 'the link carries the token in the fragment only');
+    const signInPrefix = `${d.base}#token=`;
+    const editorToken = link.slice(signInPrefix.length);
+    if (!link.startsWith(signInPrefix) || !/^[A-Za-z0-9_-]+$/.test(editorToken) || link.includes(d.token)) {
+      throw new Error('accord ui must print a link with a distinct editor token in the fragment');
+    }
+    check(true, 'the link carries a distinct editor token in the fragment only');
     await page.goto(link);
     await page.getByRole('heading', { name: 'Plans', level: 1 }).waitFor();
-    check(!page.url().includes(d.token), 'the token is gone from the address bar');
+    const containsToken = (url) => url.includes(editorToken) || url.includes(d.token);
+    check(!containsToken(page.url()), 'the address bar has no token');
     const cdp = await page.context().newCDPSession(page);
     const hist = await cdp.send('Page.getNavigationHistory');
-    check(hist.entries.every((e) => !e.url.includes(d.token)), 'no history entry keeps the token');
-    check(await page.evaluate(() => sessionStorage.length === 1 && !document.cookie && localStorage.length === 0), 'the token is only in sessionStorage (one key), no cookie, no localStorage');
+    check(hist.entries.every((e) => !containsToken(e.url)), 'no history entry keeps a token');
+    check(await page.evaluate((token) => sessionStorage.getItem('accord-ui-token') === token
+      && sessionStorage.length === 1 && !document.cookie && localStorage.length === 0, editorToken),
+    'only the editor token is kept in sessionStorage');
     await H.shot(page, 'a01-plans-list');
 
     // -------------------------------------------- a new plan, form only
@@ -463,10 +471,10 @@ async function saveDialog(page, message) {
     check((await bad.locator('.signin-error').textContent()).includes('not accepted'), 'a wrong token is explained');
     check(await bad.evaluate(() => sessionStorage.length === 0), 'a refused token is not kept');
     await H.shot(bad, 'a16-wrong-token');
-    await bad.getByLabel('User token').fill(d.token);
+    await bad.getByLabel('User token').fill(editorToken);
     await bad.getByRole('button', { name: 'Sign in' }).click();
     await bad.getByRole('heading', { name: 'Plans', level: 1 }).waitFor();
-    check(true, 'the right token then signs in');
+    check(true, 'the editor token then signs in');
     // (same tab, already signed in: a link with a bad token in its fragment)
     await bad.evaluate(() => { location.hash = '#token=also-wrong'; });
     await bad.getByRole('heading', { name: 'Sign in to the configuration editor' }).waitFor();
@@ -479,9 +487,8 @@ async function saveDialog(page, message) {
     // (a fresh tab: after the bad-token case above the first tab is in an odd state)
     await bad.context().close();
     bad = await H.newPage(browser, { problems, allow: [/401/] });
-    await bad.goto(`${d.base}#token=${d.token}`);
+    await bad.goto(link);
     await bad.getByRole('heading', { name: 'Plans', level: 1 }).waitFor();
-    await bad.route('**/ui/api/**', (route) => route.fulfill({ status: 401, contentType: 'application/json', body: '{"code":"unauthorized","message":"the token is not valid"}' }));
     await bad.locator('.plan-card').first().waitFor();
     await H.until('the shell to stop re-rendering', () => bad.evaluate(() => {
       const a = document.querySelector('.nav-link[data-section="selector"]');
@@ -489,6 +496,8 @@ async function saveDialog(page, message) {
       const key = r ? `${r.x},${r.y},${r.width},${r.height}` : '';
       const same = window.__navKey === key; window.__navKey = key; return same && !!key;
     }), 10000, 150);
+    // Expire the session only after all initial navigation requests finished.
+    await bad.route('**/ui/api/**', (route) => route.fulfill({ status: 401, contentType: 'application/json', body: '{"code":"unauthorized","message":"the token is not valid"}' }));
     await nav(bad, 'selector').click();
     await bad.locator('.signin-error').waitFor({ timeout: 8000 }).catch(async (e) => {
       console.log('DEBUG', bad.url(), await bad.evaluate(() => document.body.innerText.slice(0, 300) + ' | ss=' + sessionStorage.length));
@@ -503,7 +512,7 @@ async function saveDialog(page, message) {
     check((await H.cspViolations(page)).length === 0, 'no CSP violations');
     check((await H.cspViolations(bad)).length === 0, 'no CSP violations (second page)');
     check(problems.length === 0, `no console errors, failed or external requests${problems.length ? `: ${problems.slice(0, 5).join(' | ')}` : ''}`);
-    check(!d.log().includes(d.token), 'the daemon log never contains the token');
+    check(!containsToken(d.log()), 'the daemon log contains neither credential');
     check(d.git('status', '--porcelain').trim() === '', 'the configuration repository is clean');
   } catch (e) {
     console.log(`  FAIL ${e.stack || e}`);

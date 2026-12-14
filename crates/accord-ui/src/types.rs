@@ -391,6 +391,8 @@ pub struct Saved {
 /// Who changes the configuration and why; becomes the commit message.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChangeNote {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_sha256: Option<String>,
     /// The authenticated principal (from the token verifier).
     pub author: String,
     /// Through what: always `web editor` from this crate's router.

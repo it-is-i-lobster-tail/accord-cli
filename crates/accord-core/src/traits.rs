@@ -77,7 +77,7 @@ impl<C: Clock + ?Sized> Clock for std::sync::Arc<C> {
 }
 
 /// A worktree's commit as observed by the service.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Default, serde::Serialize, serde::Deserialize)]
 pub struct ObservedCommit {
     /// The commit the worktree's branch started from.
     pub base: String,
@@ -100,12 +100,21 @@ pub trait WorkspaceInspector: Send + Sync {
     /// The task worktree of `task_id` in `objective_id`.
     ///
     /// Returns [`crate::Code::NotFound`] if the task has no worktree.
-    fn observe_task(&self, objective_id: &str, task_id: &str) -> Result<ObservedCommit>;
+    fn observe_task(
+        &self,
+        repo: &std::path::Path,
+        objective_id: &str,
+        task_id: &str,
+    ) -> Result<ObservedCommit>;
 
     /// The integration worktree of `objective_id`.
     ///
     /// Returns [`crate::Code::NotFound`] if there is none.
-    fn observe_integration(&self, objective_id: &str) -> Result<ObservedCommit>;
+    fn observe_integration(
+        &self,
+        repo: &std::path::Path,
+        objective_id: &str,
+    ) -> Result<ObservedCommit>;
 
     /// Merges approved task commits mechanically, for plans without an
     /// `integrate` phase: in the integration worktree, from the base
@@ -163,7 +172,7 @@ pub struct WorkspaceRef {
 }
 
 /// What to merge mechanically.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub struct IntegrationRequest {
     /// The objective.
     pub objective_id: String,
@@ -176,7 +185,7 @@ pub struct IntegrationRequest {
 }
 
 /// The result of a mechanical integration.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum IntegrationOutcome {
     /// Every task merged cleanly.
     Merged {
@@ -283,7 +292,12 @@ impl FixedInspector {
 }
 
 impl WorkspaceInspector for FixedInspector {
-    fn observe_task(&self, objective_id: &str, task_id: &str) -> Result<ObservedCommit> {
+    fn observe_task(
+        &self,
+        _repo: &std::path::Path,
+        objective_id: &str,
+        task_id: &str,
+    ) -> Result<ObservedCommit> {
         self.tasks
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -292,7 +306,11 @@ impl WorkspaceInspector for FixedInspector {
             .ok_or_else(|| Error::not_found(format!("no worktree for task {task_id}")))
     }
 
-    fn observe_integration(&self, objective_id: &str) -> Result<ObservedCommit> {
+    fn observe_integration(
+        &self,
+        _repo: &std::path::Path,
+        objective_id: &str,
+    ) -> Result<ObservedCommit> {
         self.integrations
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -375,11 +393,20 @@ impl WorkspaceInspector for FixedInspector {
 }
 
 impl<W: WorkspaceInspector + ?Sized> WorkspaceInspector for std::sync::Arc<W> {
-    fn observe_task(&self, objective_id: &str, task_id: &str) -> Result<ObservedCommit> {
-        (**self).observe_task(objective_id, task_id)
+    fn observe_task(
+        &self,
+        repo: &std::path::Path,
+        objective_id: &str,
+        task_id: &str,
+    ) -> Result<ObservedCommit> {
+        (**self).observe_task(repo, objective_id, task_id)
     }
-    fn observe_integration(&self, objective_id: &str) -> Result<ObservedCommit> {
-        (**self).observe_integration(objective_id)
+    fn observe_integration(
+        &self,
+        repo: &std::path::Path,
+        objective_id: &str,
+    ) -> Result<ObservedCommit> {
+        (**self).observe_integration(repo, objective_id)
     }
     fn integrate(&self, req: &IntegrationRequest) -> Result<IntegrationOutcome> {
         (**self).integrate(req)

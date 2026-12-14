@@ -10,10 +10,10 @@
 use std::collections::{BTreeMap, HashMap};
 
 use accord_core::record::{
-    Answer, ApprovalState, ArtifactRef, BaselineState, BriefState, CandidateState, CheckResult,
-    Escalation, ExceptionState, FindingState, Kind, ObjectiveState, OutputState, Phase, PlanState,
-    QuestionOption, QuestionState, Readiness, Record, Ref, Route, SectionState, Severity, Source,
-    TaskCommit, TaskState, Verdict,
+    Answer, ApprovalState, ArtifactRef, BaselineState, BriefState, BuildResult, CandidateState,
+    CheckResult, Escalation, ExceptionState, FindingState, Kind, ObjectiveState, OutputState,
+    Phase, PlanState, QuestionOption, QuestionState, Readiness, Record, Ref, Route, SectionState,
+    Severity, Source, TaskCommit, TaskState, Verdict,
 };
 use accord_core::service::ViewName;
 use accord_core::timefmt::{GO_ZERO, format_rfc3339};
@@ -374,8 +374,10 @@ pub struct Budget {
     pub attempts: i64,
     /// Attempt bound.
     pub max_attempts: i64,
-    /// Cost so far.
+    /// Total reported cost. Zero does not imply that a provider was free.
     pub cost_usd: f64,
+    /// At least one attempt has no positive cost measurement.
+    pub cost_incomplete: bool,
     /// Cost bound; 0 = unlimited.
     pub max_cost_usd: f64,
 }
@@ -619,7 +621,19 @@ impl Board {
         let cost: f64 = self.assignments.iter().map(|a| a.cost_usd).sum();
         let cost2: f64 = self.attempts.iter().map(|a| a.cost_usd).sum();
         Budget {
-            attempts: n.max(i64::try_from(self.attempts.len()).unwrap_or(i64::MAX)),
+            attempts: n
+                .max(i64::try_from(self.attempts.len()).unwrap_or(i64::MAX))
+                .saturating_sub(
+                    i64::try_from(
+                        self.attempts
+                            .iter()
+                            .filter(|a| a.state == accord_core::AttemptState::Parked)
+                            .count(),
+                    )
+                    .unwrap_or(i64::MAX),
+                ),
+            cost_incomplete: self.attempts.iter().any(|a| a.cost_usd == 0.0)
+                || (self.attempts.is_empty() && n > 0 && cost == 0.0),
             max_attempts: self.limits.max_objective_attempts,
             cost_usd: cost.max(cost2),
             max_cost_usd: self.limits.max_objective_cost_usd,
@@ -1401,8 +1415,10 @@ pub struct CandidateItem {
     /// Build command.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub build_command: String,
+    /// Whether an integrator recorded a build command and outcome.
+    pub build_ran: bool,
     /// Build result.
-    pub build_result: CheckResult,
+    pub build_result: BuildResult,
     /// Environment.
     pub environment: String,
     /// Included task commits.
@@ -1605,6 +1621,7 @@ impl Board {
                     commit: c.data.commit.clone(),
                     branch: c.data.branch.clone(),
                     build_command: c.data.build_command.clone(),
+                    build_ran: c.data.build_result != BuildResult::Skipped,
                     build_result: c.data.build_result,
                     environment: c.data.environment.clone(),
                     tasks: c.data.tasks.clone(),
@@ -1775,7 +1792,7 @@ impl Board {
             result: e.data.result,
             details: truncate(&e.data.details, 400),
             artifacts: e.data.artifacts.clone(),
-            // failed may rest on the newest built candidate while corrective
+            // failed may rest on the newest integrated candidate while corrective
             // work keeps it from being current: report currency honestly.
             current: self.evidence_current(e),
             at: whole_seconds(format_rfc3339(e.rec.created_at)),

@@ -29,7 +29,6 @@ accord-engine = { path = "../accord-engine" }
 accord-board = { path = "../accord-board" }
 accord-config = { path = "../accord-config" }
 accord-plan = { path = "../accord-plan" }
-accord-ui = { path = "../accord-ui" }
 
 [dev-dependencies]
 accord-store = { path = "../accord-store" }

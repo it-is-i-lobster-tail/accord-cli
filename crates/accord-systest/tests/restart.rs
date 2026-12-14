@@ -29,7 +29,7 @@ async fn kill9_restart_keeps_everything() {
     let sb = Sandbox::new();
     let mut d = Daemon::start(&sb.home(), &["--no-scheduler"]).await;
     let c = d.api().await;
-    let repo = sb.repo();
+    let repo = sb.trusted_repo(&d.home).await;
     let (obj, create_rc) = c
         .start_objective(&repo, "create-1", &["first criterion", "second criterion"])
         .await;
@@ -220,7 +220,7 @@ async fn kill9_during_a_write_storm_keeps_acknowledged_requests() {
     let mut d = Daemon::start(&sb.home(), &["--no-scheduler"]).await;
     let api = d.api().await;
     let (obj, _) = api
-        .start_objective(&sb.repo(), "storm-seed", &["seed"])
+        .start_objective(&sb.trusted_repo(&d.home).await, "storm-seed", &["seed"])
         .await;
 
     const WRITERS: usize = 6;
@@ -319,7 +319,9 @@ async fn sigterm_then_restart_keeps_data() {
     let sb = Sandbox::new();
     let mut d = Daemon::start(&sb.home(), &["--no-scheduler"]).await;
     let c = d.api().await;
-    let (obj, _) = c.start_objective(&sb.repo(), "term-seed", &["seed"]).await;
+    let (obj, _) = c
+        .start_objective(&sb.trusted_repo(&d.home).await, "term-seed", &["seed"])
+        .await;
     for i in 0..5 {
         c.add_criterion(&obj, &format!("t-{i}"), &format!("crit {i}"))
             .await
@@ -353,7 +355,9 @@ async fn a_client_connected_before_the_restart_keeps_working_after_it() {
     let sb = Sandbox::new();
     let mut d = Daemon::start(&sb.home(), &["--no-scheduler"]).await;
     let c = d.api().await; // connected to the first process
-    let (obj, _) = c.start_objective(&sb.repo(), "conn-seed", &["seed"]).await;
+    let (obj, _) = c
+        .start_objective(&sb.trusted_repo(&d.home).await, "conn-seed", &["seed"])
+        .await;
     c.add_criterion(&obj, "before", "written before the restart")
         .await
         .expect("add");
@@ -410,7 +414,11 @@ async fn inflight(hang: &str, key: &str) -> Inflight {
     fe.set_control(&json!({key: [hang], "dump_token": true}));
     let c = d.api().await;
     let (obj, _) = c
-        .start_objective(&sb.repo(), "inflight", &["the thing works"])
+        .start_objective(
+            &sb.trusted_repo(&d.home).await,
+            "inflight",
+            &["the thing works"],
+        )
         .await;
     let kind = hang.to_owned();
     wait_until(

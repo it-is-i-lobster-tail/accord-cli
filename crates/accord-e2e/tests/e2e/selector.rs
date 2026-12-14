@@ -722,6 +722,7 @@ rules:
     let src = e.repo.display().to_string();
     let dst = other.display().to_string();
     e.git(&e.root, &["clone", "-q", &src, &dst]);
+    e.json(&["trust", "grant", &dst]);
     e.start_plan_in(&other, "elsewhere", None, None, &[]);
     e.wait_completed(LONG_WAIT);
     let ov = e.overview();

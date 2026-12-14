@@ -246,6 +246,22 @@ fn private_db_files(path: &Path) -> std::io::Result<()> {
 }
 
 impl Store {
+    /// Check an existing database before creating or changing home files.
+    /// Migrations repeat this check inside the writer transaction.
+    pub fn check_compatibility(dir: &Path) -> Result<()> {
+        let path = dir.join(DB_FILE);
+        if path
+            .try_exists()
+            .map_err(|e| StoreError::io("check database", e))?
+        {
+            let db =
+                Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+            db.busy_timeout(BUSY_TIMEOUT)?;
+            checked_version(&db)?;
+        }
+        Ok(())
+    }
+
     /// Opens (creating if needed) the data directory `dir`: the database
     /// `<dir>/accord.sqlite3` (WAL, foreign keys on, busy timeout,
     /// synchronous NORMAL) with the embedded schema applied, and
@@ -253,10 +269,11 @@ impl Store {
     /// mode 0600 on Unix. `clock` stamps every stored timestamp.
     pub fn open(dir: impl AsRef<Path>, clock: Arc<dyn Clock>) -> Result<Store> {
         let dir = dir.as_ref();
+        Self::check_compatibility(dir)?;
         create_dir_private(dir).map_err(|e| StoreError::io("create dir", e))?;
         let abs = std::path::absolute(dir).map_err(|e| StoreError::io("resolve dir", e))?;
-        let artifacts = ArtifactStore::new(abs.join(ARTIFACTS_DIR))?;
         let path = abs.join(DB_FILE);
+        let artifacts = ArtifactStore::new(abs.join(ARTIFACTS_DIR))?;
         private_db_files(&path).map_err(|e| StoreError::io("create database file", e))?;
         let writer = open_conn(&path, false)?;
         migrate(&writer)?;
@@ -385,7 +402,39 @@ impl Store {
     }
 }
 
+fn checked_version(conn: &Connection) -> Result<Option<String>> {
+    let has_meta: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='meta')",
+        [],
+        |r| r.get(0),
+    )?;
+    let v: Option<String> = if !has_meta {
+        None
+    } else {
+        let mut stmt = conn.prepare("SELECT value FROM meta WHERE key = 'schema_version'")?;
+        let mut rows = stmt.query([])?;
+        match rows.next()? {
+            Some(r) => Some(r.get(0)?),
+            None => None,
+        }
+    };
+    if let Some(v) = &v {
+        let n: i64 = v
+            .parse()
+            .map_err(|_| StoreError::Corrupt(format!("bad schema_version {v:?}")))?;
+        if n > SCHEMA_VERSION {
+            return Err(StoreError::Corrupt(format!(
+                "database schema version {n} is newer than supported {SCHEMA_VERSION}"
+            )));
+        }
+    }
+    Ok(v)
+}
+
 fn migrate(conn: &Connection) -> Result<()> {
+    conn.execute_batch("BEGIN IMMEDIATE")?;
+    let mut guard = TxGuard { conn, armed: true };
+    let v = checked_version(conn)?;
     conn.execute_batch(SCHEMA_SQL)?;
     // Columns new in the Rust port, for databases created by the Go build.
     for (table, column, decl) in [
@@ -413,26 +462,6 @@ fn migrate(conn: &Connection) -> Result<()> {
     )?;
     if n > 0 {
         conn.execute_batch("ALTER TABLE assignments DROP COLUMN token_hash")?;
-    }
-    conn.execute_batch("BEGIN IMMEDIATE")?;
-    let mut guard = TxGuard { conn, armed: true };
-    let v: Option<String> = {
-        let mut stmt = conn.prepare("SELECT value FROM meta WHERE key = 'schema_version'")?;
-        let mut rows = stmt.query([])?;
-        match rows.next()? {
-            Some(r) => Some(r.get(0)?),
-            None => None,
-        }
-    };
-    if let Some(v) = &v {
-        let n: i64 = v
-            .parse()
-            .map_err(|_| StoreError::Corrupt(format!("bad schema_version {v:?}")))?;
-        if n > SCHEMA_VERSION {
-            return Err(StoreError::Corrupt(format!(
-                "database schema version {n} is newer than supported {SCHEMA_VERSION}"
-            )));
-        }
     }
     if v.as_deref() != Some(&SCHEMA_VERSION.to_string()) {
         conn.execute(
@@ -519,6 +548,12 @@ impl ReadTx<'_> {
 }
 
 impl WriteTx<'_> {
+    /// Clear one metadata key atomically with its consuming transaction.
+    pub fn remove_meta(&mut self, key: &str) -> Result<()> {
+        self.exec("DELETE FROM meta WHERE key=?1", [key])?;
+        Ok(())
+    }
+
     /// Sets `meta[key] = value`.
     pub fn set_meta(&mut self, key: &str, value: &str) -> Result<()> {
         self.exec(

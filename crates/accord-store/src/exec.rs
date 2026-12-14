@@ -133,6 +133,21 @@ impl ReadTx<'_> {
         )
     }
 
+    /// Fetch per-assignment metadata for an objective in one indexed query.
+    pub fn assignment_meta(
+        &self,
+        objective_id: &str,
+        prefix: &str,
+    ) -> Result<std::collections::HashMap<String, String>> {
+        let rows = self.query_all(
+            "SELECT a.id, m.value FROM assignments a JOIN meta m ON m.key = ?2 || a.id
+             WHERE a.objective_id = ?1",
+            [objective_id, prefix],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        Ok(rows.into_iter().collect())
+    }
+
     /// The newest *active* assignment for (`objective_id`, `persona`,
     /// `subject_id`), or [`StoreError::NotFound`]. Use
     /// [`ReadTx::list_assignments`] to see released ones.
@@ -300,7 +315,7 @@ impl ReadTx<'_> {
     pub fn objective_usage(&self, objective_id: &str) -> Result<(i64, f64)> {
         Ok(self
             .query_one(
-                "SELECT COUNT(a.id), COALESCE(SUM(a.cost_usd), 0) FROM attempts a
+                "SELECT COUNT(CASE WHEN a.state != 'parked' THEN 1 END), COALESCE(SUM(a.cost_usd), 0) FROM attempts a
                  JOIN jobs j ON j.id = a.job_id WHERE j.objective_id = ?1",
                 [objective_id],
                 |r| Ok((r.get(0)?, r.get(1)?)),
@@ -430,6 +445,29 @@ impl WriteTx<'_> {
             ],
         )?;
         Ok(n == 1)
+    }
+
+    /// Reassign an unclaimed job during reconciliation. Check the previous
+    /// assignment and claim state in the same write as the new assignment.
+    pub fn reassign_job(&mut self, job: &Job, assignment_id: &str) -> Result<()> {
+        let n = self.exec(
+            "UPDATE jobs SET assignment_id = ?1, updated_at = ?2
+             WHERE id = ?3 AND assignment_id = ?4 AND state IN ('queued', 'cancelled')
+             AND NOT EXISTS (SELECT 1 FROM attempts WHERE job_id = ?3 AND state = 'running')",
+            rusqlite::params![
+                assignment_id,
+                fmt_time(self.now()),
+                job.id,
+                job.assignment_id
+            ],
+        )?;
+        if n == 0 {
+            return Err(StoreError::Invalid(format!(
+                "job {} is no longer available for reassignment",
+                job.id
+            )));
+        }
+        Ok(())
     }
 
     /// Writes the mutable fields of `j` (`state`, `attempts`,

@@ -203,7 +203,13 @@ fn kinds_prefixes_and_states() {
     assert_eq!(QuestionState::STRS, ["open", "answered", "withdrawn"]);
     assert_eq!(
         CandidateState::STRS,
-        ["built", "build_failed", "superseded"]
+        [
+            "built",
+            "build_failed",
+            "merged",
+            "merge_failed",
+            "superseded"
+        ]
     );
     assert_eq!(ExceptionState::STRS, ["accepted", "revoked"]);
     assert_eq!(DecisionState::STRS, ["recorded"]);
@@ -656,7 +662,7 @@ fn candidate_and_exception_payloads() {
         }],
         build_command: "make".into(),
         environment: "default".into(),
-        build_result: CheckResult::Pass,
+        build_result: CheckResult::Pass.into(),
         build_log: Some(ArtifactRef {
             sha256: "b".repeat(64),
             name: "build.log".into(),
@@ -676,7 +682,7 @@ fn candidate_and_exception_payloads() {
     let min = Candidate {
         build_log: None,
         notes: String::new(),
-        build_result: CheckResult::Fail,
+        build_result: CheckResult::Fail.into(),
         ..c
     };
     wire(
@@ -1739,6 +1745,7 @@ fn service_types() {
             objective_id: "obj_1".into(),
             after: Some(0),
             limit: 50,
+            important_only: false,
         },
         json!({"consumer": "asg_1", "objective_id": "obj_1", "after": 0, "limit": 50}),
     );

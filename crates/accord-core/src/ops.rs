@@ -13,7 +13,7 @@ use serde_json::Value;
 
 use crate::config::ConfigOverrides;
 use crate::error::{Error, Result};
-use crate::exec::{JobKind, Persona};
+use crate::exec::Persona;
 use crate::json::{decode_strict, is_false, is_zero_i64, null_default};
 use crate::record::{
     Answer, ArtifactRef, Brief, CheckResult, Criterion, Exception, QuestionOption, Ref, Route,
@@ -225,23 +225,7 @@ pub fn is_permitted(op: Op, persona: Persona) -> bool {
 /// either a submission or a block. A worker may make other reports first
 /// (questions, findings, evidence); a process that exits without a terminal
 /// report is retried.
-pub const fn terminal_ops(kind: JobKind) -> &'static [Op] {
-    match kind {
-        JobKind::Research => &[Op::BriefPut],
-        JobKind::Design => &[Op::BaselinePropose],
-        JobKind::Challenge | JobKind::PlanCheck | JobKind::Review => &[Op::ApprovalSubmit],
-        JobKind::Plan => &[Op::PlanPropose],
-        JobKind::Implement => &[Op::TaskSubmit, Op::TaskBlock],
-        JobKind::Integrate => &[Op::CandidateRecord],
-        JobKind::Verify => &[Op::VerifyComplete],
-        JobKind::Select => &[Op::PlanSelect],
-        JobKind::Custom => &[Op::OutputSubmit],
-        JobKind::CustomCheck => &[Op::ApprovalSubmit],
-        JobKind::Supply => &[Op::FieldSupply],
-        JobKind::Consult => &[Op::ConsultAnswer],
-        JobKind::Manage => &[Op::ManagerReply],
-    }
-}
+pub use crate::worker_tools::terminal_ops;
 
 // ------------------------------------------------------------------ report
 

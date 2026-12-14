@@ -157,6 +157,7 @@ pub struct Scheduler {
     state: Mutex<State>,
     running: watch::Sender<usize>,
     wake: Notify,
+    healthy: AtomicBool,
     stopping: AtomicBool,
 }
 
@@ -192,6 +193,7 @@ impl Scheduler {
             state: Mutex::new(State::default()),
             running,
             wake: Notify::new(),
+            healthy: AtomicBool::new(false),
             stopping: AtomicBool::new(false),
         })
     }
@@ -208,6 +210,11 @@ impl Scheduler {
         Arc::new(workspace::Inspector(self.insp.clone()))
     }
 
+    /// True after a successful scheduling tick and until a failure or shutdown.
+    pub fn healthy(&self) -> bool {
+        self.healthy.load(Ordering::Acquire)
+    }
+
     /// Recovers once, then ticks on the timer, on [`Scheduler::wake`] and on
     /// every engine commit notice until `shutdown` fires. On shutdown it
     /// stops claiming, cancels the provider runs and waits for the
@@ -221,6 +228,7 @@ impl Scheduler {
             && let Err(e) = self.recover().await
         {
             tracing::error!(err = %e, "recovery failed");
+            return;
         }
         let mut timer = tokio::time::interval(self.tick);
         timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -228,7 +236,9 @@ impl Scheduler {
             if shutdown.is_cancelled() {
                 break;
             }
-            if let Err(e) = self.tick_once().await {
+            let tick = self.tick_once().await;
+            self.healthy.store(tick.is_ok(), Ordering::Release);
+            if let Err(e) = tick {
                 tracing::error!(err = %e, "tick failed");
             }
             tokio::select! {
@@ -242,6 +252,7 @@ impl Scheduler {
                 }
             }
         }
+        self.healthy.store(false, Ordering::Release);
         self.stopping.store(true, Ordering::SeqCst);
         for c in self.lock().inflight.values() {
             c.cancel.cancel();
@@ -306,6 +317,8 @@ impl Scheduler {
     /// calls it once at start.
     pub async fn recover(&self) -> Result<()> {
         let _g = self.tick_lock.lock().await;
+        let eng = self.engine.clone();
+        blocking(move || eng.recover_git()).await?;
         self.recover_locked(true).await
     }
 

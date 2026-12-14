@@ -80,12 +80,13 @@ export async function skillsPage(main, selected) {
       const ok = await dialog({ title: `Replace skill “${name}”?`, body: 'A skill with this name exists. Saving replaces its SKILL.md.', confirm: 'Replace', danger: true });
       if (!ok) return;
     }
-    const r = await saveFlow({ file: `skills/${name}/SKILL.md`, save: (msg) => api.saveSkill(name, ta.value, msg) });
+    const submitted = ta.value;
+    const r = await saveFlow({ file: `skills/${name}/SKILL.md`, save: (msg) => api.saveSkill(name, submitted, msg) });
     if (!r) return;
-    saved = ta.value;
+    saved = submitted;
     refresh();
-    if (isNew) navigate(`#/skills/${encodeURIComponent(name)}`, { force: true });
-    else skillsPage(main, selected);
+    if (isNew && ta.value === submitted) navigate(`#/skills/${encodeURIComponent(name)}`, { force: true });
+
   }
 
   async function onDelete() {

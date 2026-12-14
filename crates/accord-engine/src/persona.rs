@@ -21,15 +21,16 @@
 //!   valid exactly while its attempt runs.
 
 use accord_board::Board;
-use accord_core::config::Config;
+use accord_core::config::{Config, ProviderKind};
 use accord_core::record::{Escalation, Question, QuestionOption};
 use accord_core::{
     Assignment, AssignmentState, Attempt, AttemptState, Error, EventType, JobKind, Persona, Result,
     ids,
 };
 use accord_plan::{PhaseKind, ResolvedProfile};
-use accord_store::WriteTx;
+use accord_store::{ReadTx, WriteTx};
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 
 use crate::REASON_NO_INDEPENDENT_PROVIDER;
 use crate::wtx::{COORDINATOR, Wtx};
@@ -59,6 +60,79 @@ pub(crate) struct Role {
     pub(crate) phase: Option<(String, bool)>,
 }
 
+const FAMILY_PREFIX: &str = "engine.provider_kind.";
+
+pub(crate) fn assignment_families(
+    tx: &ReadTx<'_>,
+    cfg: &Config,
+    objective: &str,
+    assignments: &[Assignment],
+) -> Result<HashMap<String, ProviderKind>> {
+    let stored = tx.assignment_meta(objective, FAMILY_PREFIX)?;
+    let mut families = HashMap::new();
+    let mut fingerprints = None;
+    for a in assignments {
+        let kind = if let Some(kind) = stored.get(&a.id) {
+            kind.parse().ok()
+        } else {
+            // Pre-fix records have only a launch fingerprint. It attests the
+            // adapter exactly when the complete original configuration matches.
+            if fingerprints.is_none() {
+                fingerprints = Some(tx.assignment_meta(objective, "engine.launch.")?);
+            }
+            fingerprints
+                .as_ref()
+                .and_then(|values| values.get(&a.id))
+                .filter(|expected| launch_fingerprint(cfg, &a.profile).as_ref() == Ok(expected))
+                .and_then(|_| cfg.providers.get(&a.provider))
+                .map(|p| p.kind)
+        };
+        if let Some(kind) = kind {
+            families.insert(a.id.clone(), kind);
+        }
+    }
+    Ok(families)
+}
+
+/// A required independent checker must avoid this historical author.
+#[derive(Default)]
+pub(crate) struct Exclusion {
+    name: String,
+    kind: Option<ProviderKind>,
+}
+
+impl Exclusion {
+    pub(crate) fn from_assignment(b: &Board, a: &Assignment) -> Self {
+        Self {
+            name: a.provider.clone(),
+            kind: b.assignment_family(&a.id),
+        }
+    }
+
+    pub(crate) fn allows(&self, name: &str, kind: Option<ProviderKind>) -> bool {
+        self.name.is_empty()
+            || matches!((self.kind, kind), (Some(a), Some(b))
+            if a != b || (a == ProviderKind::Script && self.name != name))
+    }
+
+    fn allows_configured(&self, cfg: &Config, name: &str) -> bool {
+        self.allows(name, cfg.providers.get(name).map(|p| p.kind))
+    }
+}
+
+pub(crate) fn historically_independent(
+    b: &Board,
+    author: &str,
+    id: &str,
+    checker: &Assignment,
+) -> bool {
+    let excluded = Exclusion {
+        name: author.to_owned(),
+        kind: b.assignment_family(id),
+    };
+    excluded.allows(&checker.provider, b.assignment_family(&checker.id))
+}
+
 /// The profiles a role may run on: the plan's candidates that exist in
 /// the config (all profiles for `ask`), filtered by provider independence
 /// from `exclude` (relaxed by `allow_same_provider`).
@@ -67,6 +141,19 @@ pub fn candidate_profiles(
     per: Persona,
     choice: &ResolvedProfile,
     exclude: &str,
+) -> std::result::Result<Vec<String>, String> {
+    let author = Exclusion {
+        name: exclude.to_owned(),
+        kind: cfg.providers.get(exclude).map(|p| p.kind),
+    };
+    eligible_profiles(cfg, per, choice, &author)
+}
+
+fn eligible_profiles(
+    cfg: &Config,
+    per: Persona,
+    choice: &ResolvedProfile,
+    exclude: &Exclusion,
 ) -> std::result::Result<Vec<String>, String> {
     let none = || format!("no_profile_configured_for_{per}");
     let names: Vec<String> = match choice {
@@ -79,7 +166,7 @@ pub fn candidate_profiles(
         let Some(p) = cfg.profiles.get(&name) else {
             continue;
         };
-        if exclude.is_empty() || p.provider != exclude {
+        if exclude.allows_configured(cfg, &p.provider) {
             indep.push(name.clone());
         }
         valid.push(name);
@@ -160,6 +247,60 @@ pub fn revoke_attempt_token(at: &mut Attempt) {
 }
 
 impl Wtx<'_, '_> {
+    /// An explicit owner resume consumes a restore marker exactly once. Permit
+    /// the new machine's launch settings after verifying the assignment's
+    /// original identity in the same transaction. Routine resumes keep their
+    /// existing fingerprints.
+    pub(crate) fn resume_restored_assignments(&mut self) -> Result<()> {
+        let marker = format!("engine.restored.{}", self.obj_id);
+        if self.tx.get_meta(&marker)?.is_none() {
+            return Ok(());
+        }
+        if self.actor.persona != Persona::User {
+            return Err(Error::forbidden(
+                "only the owner may resume a restored objective",
+            ));
+        }
+        let cfg = self.config()?;
+        let assignments = self.tx.list_assignments(&self.obj_id)?;
+        let families = assignment_families(self.rtx(), &cfg, &self.obj_id, &assignments)?;
+        for mut a in assignments {
+            // A previously released assignment may be reactivated by a retry.
+            // No resumed worker may open a session from the original machine.
+            if !a.session_id.is_empty() {
+                a.session_id.clear();
+                self.tx.update_assignment(&a)?;
+            }
+            if a.state != AssignmentState::Active {
+                continue;
+            }
+            let mismatch = || {
+                Error::gate(format!(
+                    "cannot resume restored assignment {}: configure its original profile {:?}, provider family, model and effort",
+                    a.id, a.profile
+                ))
+            };
+            let kind = families.get(&a.id).ok_or_else(mismatch)?;
+            if cfg.providers.get(&a.provider).map(|p| &p.kind) != Some(kind)
+                || cfg.profiles.get(&a.profile).is_none_or(|p| {
+                    p.provider != a.provider || p.model != a.model || p.effort != a.effort
+                })
+            {
+                return Err(mismatch());
+            }
+            // Retain a verified pre-family fingerprint's provenance before
+            // replacing it with the local launch configuration.
+            self.tx
+                .set_meta(&format!("{FAMILY_PREFIX}{}", a.id), kind.as_str())?;
+            self.tx.set_meta(
+                &format!("engine.launch.{}", a.id),
+                &launch_fingerprint(&cfg, &a.profile)?,
+            )?;
+        }
+        self.tx.remove_meta(&marker)?;
+        Ok(())
+    }
+
     /// The role that runs jobs of `kind` under the objective's plan (for
     /// custom phases' jobs, the phase `phase` names); `None` when the plan
     /// has no such role (or is still being selected).
@@ -233,53 +374,64 @@ impl Wtx<'_, '_> {
 
     /// The provider the role must not use (the author's, when the phase's
     /// check requires an independent provider), or empty.
-    pub(crate) fn exclusion(&self, b: &Board, role: &Role, subject: &str) -> String {
+    pub(crate) fn exclusion(&self, b: &Board, role: &Role, subject: &str) -> Exclusion {
         let Some((phase_id, true)) = &role.phase else {
-            return String::new();
+            return Exclusion::default();
         };
         let Some(phase) = b.plan().and_then(|p| p.phase_by_id(phase_id)) else {
-            return String::new();
+            return Exclusion::default();
         };
-        let independent = phase.check.as_ref().is_some_and(|c| c.independent_provider);
-        if !independent {
-            return String::new();
+        if !phase.check.as_ref().is_some_and(|c| c.independent_provider) {
+            return Exclusion::default();
         }
-        if phase.is_document() {
-            return self
-                .active_assignment(b, Persona::Author, subject, None)
-                .map(|a| a.provider)
-                .unwrap_or_default();
-        }
-        if phase.is_changes() {
-            return self
-                .active_assignment(b, Persona::Implementer, subject, None)
-                .map(|a| a.provider)
-                .unwrap_or_default();
-        }
-        match phase.kind.builtin() {
-            Some(PhaseKind::Design) => {
-                if let Some(a) = self.active_assignment(b, Persona::Architect, &self.obj_id, None) {
-                    return a.provider;
-                }
-                if let Some(lb) = b.latest_baseline() {
-                    for a in b.approvals_for(&lb.rec.id) {
-                        if a.data.persona == Persona::Architect && !a.data.provider.is_empty() {
-                            return a.data.provider.clone();
-                        }
-                    }
-                }
-                String::new()
+        let (persona, subject) = if phase.is_document() {
+            (Persona::Author, subject)
+        } else if phase.is_changes() {
+            (Persona::Implementer, subject)
+        } else {
+            match phase.kind.builtin() {
+                Some(PhaseKind::Design) => (Persona::Architect, self.obj_id.as_str()),
+                Some(PhaseKind::Breakdown) => (Persona::Planner, self.obj_id.as_str()),
+                Some(PhaseKind::Implement) => (Persona::Implementer, subject),
+                _ => return Exclusion::default(),
             }
-            Some(PhaseKind::Breakdown) => self
-                .active_assignment(b, Persona::Planner, &self.obj_id, None)
-                .map(|a| a.provider)
-                .unwrap_or_default(),
-            Some(PhaseKind::Implement) => self
-                .active_assignment(b, Persona::Implementer, subject, None)
-                .map(|a| a.provider)
-                .unwrap_or_default(),
-            _ => String::new(),
+        };
+        if let Some(a) = self.active_assignment(b, persona, subject, None) {
+            return Exclusion::from_assignment(b, &a);
         }
+        if persona == Persona::Architect
+            && let Some(lb) = b.latest_baseline()
+            && let Some(a) = b
+                .approvals_for(&lb.rec.id)
+                .into_iter()
+                .find(|a| a.data.persona == persona && !a.data.provider.is_empty())
+        {
+            return Exclusion {
+                name: a.data.provider.clone(),
+                kind: b.assignment_family(&a.data.assignment_id),
+            };
+        }
+        Exclusion::default()
+    }
+
+    pub(crate) fn task_author_exclusion(
+        &self,
+        b: &Board,
+        author: &Assignment,
+    ) -> Result<Exclusion> {
+        // The implementer can be created in this very transaction immediately
+        // before its reviewer. Its metadata is already present in the store.
+        let kind = match b.assignment_family(&author.id) {
+            Some(kind) => Some(kind),
+            None => self
+                .tx
+                .get_meta(&format!("{FAMILY_PREFIX}{}", author.id))?
+                .and_then(|v| v.parse().ok()),
+        };
+        Ok(Exclusion {
+            name: author.provider.clone(),
+            kind,
+        })
     }
 
     /// The newest active assignment for (`per`, `subject`) running as
@@ -315,10 +467,18 @@ impl Wtx<'_, '_> {
         b: &Board,
         role: &Role,
         subject: &str,
-        exclude: &str,
+        exclude: &Exclusion,
     ) -> Result<AsgStatus> {
-        if let Some(a) = self.active_assignment(b, role.per, subject, Some(&role.agent)) {
-            return Ok(AsgStatus::Ready(Box::new(a)));
+        if let Some(mut a) = self.active_assignment(b, role.per, subject, Some(&role.agent)) {
+            let cfg = self.config()?;
+            if crate::workflow::planning::assignment_fits(&a, role)
+                && (cfg.allow_same_provider
+                    || exclude.allows(&a.provider, b.assignment_family(&a.id)))
+            {
+                return Ok(AsgStatus::Ready(Box::new(a)));
+            }
+            a.state = AssignmentState::Released;
+            self.tx.update_assignment(&a)?;
         }
         self.new_assignment(b, role, subject, exclude)
     }
@@ -349,11 +509,11 @@ impl Wtx<'_, '_> {
         b: &Board,
         role: &Role,
         subject: &str,
-        exclude: &str,
+        exclude: &Exclusion,
     ) -> Result<AsgStatus> {
         let cfg = self.config()?;
         let per = role.per;
-        let profiles = match candidate_profiles(&cfg, per, &role.profile, exclude) {
+        let profiles = match eligible_profiles(&cfg, per, &role.profile, exclude) {
             Ok(p) => p,
             Err(reason) => {
                 self.blocked = reason;
@@ -416,16 +576,17 @@ impl Wtx<'_, '_> {
         role: &Role,
         subject: &str,
         profile: &str,
-        exclude: &str,
+        exclude: &Exclusion,
     ) -> Result<Assignment> {
         let cfg = self.config()?;
         let per = role.per;
         let Some(p) = cfg.profiles.get(profile).cloned() else {
             return Err(Error::invalid(format!("unknown profile {profile:?}")));
         };
-        if !cfg.allow_same_provider && !exclude.is_empty() && exclude == p.provider {
+        if !cfg.allow_same_provider && !exclude.allows_configured(&cfg, &p.provider) {
             return Err(Error::invalid(format!(
-                "profile {profile} uses provider {exclude}; the {per} must use a different provider"
+                "the {per} on profile {profile} must use a provider independent of {}",
+                exclude.name
             )));
         }
         let n = self
@@ -451,7 +612,17 @@ impl Wtx<'_, '_> {
             cost_usd: 0.0,
             created_at: self.now(),
         };
+        let kind = cfg
+            .providers
+            .get(&a.provider)
+            .ok_or_else(|| Error::invalid(format!("unknown provider {:?}", a.provider)))?
+            .kind;
         self.tx.create_assignment(&a)?;
+        self.tx
+            .set_meta(&format!("{FAMILY_PREFIX}{id}"), kind.as_str())?;
+        let fingerprint = launch_fingerprint(&cfg, profile)?;
+        self.tx
+            .set_meta(&format!("engine.launch.{id}"), &fingerprint)?;
         let payload = crate::payload! {
             "assignment_id": id,
             "persona": per,
@@ -469,5 +640,58 @@ impl Wtx<'_, '_> {
             Some(payload),
         )?;
         Ok(a)
+    }
+}
+
+/// Hash the exact adapter, profile, arguments and configured environment.
+/// Keep secrets out of assignment history and invalidate changed launch inputs.
+pub fn launch_fingerprint(cfg: &accord_core::Config, name: &str) -> Result<String> {
+    let profile = cfg
+        .profiles
+        .get(name)
+        .ok_or_else(|| Error::invalid("unknown profile"))?;
+    let bytes = serde_json::to_vec(&(profile, cfg.providers.get(&profile.provider)))
+        .map_err(|e| Error::internal(format!("encode provider profile: {e}")))?;
+    Ok(ids::sha256_hex(bytes))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn filter_checker_profiles_by_adapter_family() {
+        let mut cfg = Config::default();
+        let mut alias = cfg.providers["claude"].clone();
+        alias.binary = "/custom/claude".into();
+        cfg.providers.insert("alternate".into(), alias);
+        cfg.profiles.get_mut("claude").unwrap().provider = "alternate".into();
+        let profiles = ResolvedProfile::OneOf(vec!["claude".into(), "codex".into()]);
+        let eligible = candidate_profiles(&cfg, Persona::Reviewer, &profiles, "claude").unwrap();
+        assert_eq!(eligible, ["codex"]);
+        let alias_only = ResolvedProfile::Fixed("claude".into());
+        assert!(candidate_profiles(&cfg, Persona::Reviewer, &alias_only, "claude").is_err());
+        cfg.allow_same_provider = true;
+        assert_eq!(
+            candidate_profiles(&cfg, Persona::Reviewer, &alias_only, "claude").unwrap(),
+            ["claude"]
+        );
+    }
+
+    #[test]
+    fn scripted_doubles_keep_their_explicit_identities() {
+        let mut cfg = Config::default();
+        let mut script = cfg.providers["codex"].clone();
+        script.kind = ProviderKind::Script;
+        for key in ["fixture-a", "fixture-b"] {
+            cfg.providers.insert(key.into(), script.clone());
+        }
+        let excluded = Exclusion {
+            name: "fixture-a".into(),
+            kind: Some(ProviderKind::Script),
+        };
+        assert!(excluded.allows_configured(&cfg, "fixture-b"));
+        assert!(!excluded.allows_configured(&cfg, "fixture-a"));
+        assert!(!excluded.allows_configured(&cfg, "missing"));
     }
 }

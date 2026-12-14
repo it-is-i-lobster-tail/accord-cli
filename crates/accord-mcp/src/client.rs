@@ -49,6 +49,30 @@ fn http_client() -> Result<reqwest::Client, ToolError> {
         .map_err(|e| ToolError::new(codes::INTERNAL, format!("build http client: {e}")))
 }
 
+/// Restrict both endpoint discovery and explicit overrides to local HTTP.
+/// Validate before sending the instance challenge or a credential.
+pub fn check_local_url(url: &str) -> Result<(), ToolError> {
+    let valid = reqwest::Url::parse(url).is_ok_and(|u| {
+        u.scheme() == "http"
+            && u.username().is_empty()
+            && u.password().is_none()
+            && u.query().is_none()
+            && u.fragment().is_none()
+            && u.host_str().is_some_and(|host| {
+                host.trim_matches(['[', ']'])
+                    .parse::<std::net::IpAddr>()
+                    .is_ok_and(|ip| ip.is_loopback())
+            })
+    });
+    if !valid {
+        return Err(ToolError::new(
+            "invalid_arguments",
+            "use a loopback HTTP URL with a numeric address, such as http://127.0.0.1:7337/mcp",
+        ));
+    }
+    Ok(())
+}
+
 impl Client {
     /// Connect and complete the MCP `initialize` handshake.
     ///
@@ -65,6 +89,7 @@ impl Client {
         client_name: &str,
         client_version: &str,
     ) -> Result<Client, ToolError> {
+        check_local_url(url)?;
         let mut cfg = StreamableHttpClientTransportConfig::with_uri(url.to_owned());
         if let Some(tok) = bearer {
             cfg = cfg.auth_header(tok.to_owned());
@@ -270,6 +295,7 @@ fn init_error(url: &str, e: &ClientInitializeError) -> ToolError {
 /// listening, another program, another Accord service that took over a
 /// stale port — is `unavailable`, so a token is never sent to it.
 pub async fn verify_instance(url: &str, instance_key: &str) -> Result<(), ToolError> {
+    check_local_url(url)?;
     let nonce = accord_core::ids::random_hex(16);
     let probe = format!(
         "{}{}?nonce={nonce}",
@@ -303,6 +329,71 @@ pub async fn verify_instance(url: &str, instance_key: &str) -> Result<(), ToolEr
         return Err(stale("wrong instance proof"));
     }
     Ok(())
+}
+
+/// Exchange an owner credential for a short-lived editor link on the local
+/// daemon. Endpoint discovery supplies an instance key for the usual probe.
+pub async fn editor_session_url(
+    url: &str,
+    owner: &str,
+    instance_key: Option<&str>,
+) -> Result<String, ToolError> {
+    check_local_url(url)?;
+    if let Some(key) = instance_key {
+        verify_instance(url, key).await?;
+    }
+    let mut endpoint = reqwest::Url::parse(url)
+        .map_err(|_| ToolError::new(codes::PROTOCOL, "invalid editor endpoint URL"))?;
+    endpoint.set_path("/ui/api/session");
+    let mut resp = http_client()?
+        .post(endpoint.clone())
+        .timeout(CONNECT_TIMEOUT)
+        .bearer_auth(owner)
+        .send()
+        .await
+        .map_err(|e| unavailable(url, &e))?;
+    match resp.status() {
+        reqwest::StatusCode::OK => {}
+        reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN => {
+            return Err(ToolError::new(
+                codes::UNAUTHORIZED,
+                "opening an editor session requires the daemon's owner token",
+            ));
+        }
+        status => {
+            return Err(ToolError::new(
+                codes::PROTOCOL,
+                format!(
+                    "editor session request returned {status}; check that accordd is running the same version as accord"
+                ),
+            ));
+        }
+    }
+
+    let invalid = || ToolError::new(codes::PROTOCOL, "invalid editor session response");
+    let mut body = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(|_| invalid())? {
+        if body.len() + chunk.len() > 4096 {
+            return Err(invalid());
+        }
+        body.extend_from_slice(&chunk);
+    }
+    let grant: Value = serde_json::from_slice(&body).map_err(|_| invalid())?;
+    let token = grant
+        .get("token")
+        .and_then(Value::as_str)
+        .ok_or_else(invalid)?;
+    if token == owner
+        || token.len() != 67
+        || !token
+            .strip_prefix("ui_")
+            .is_some_and(|s| s.bytes().all(|b| b.is_ascii_hexdigit()))
+    {
+        return Err(invalid());
+    }
+    endpoint.set_path("/ui/");
+    endpoint.set_fragment(Some(&format!("token={token}")));
+    Ok(endpoint.into())
 }
 
 pub(crate) fn unavailable(url: &str, e: &dyn std::fmt::Display) -> ToolError {

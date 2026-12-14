@@ -258,7 +258,9 @@ async fn graceful_shutdown_finishes_in_flight_and_stops_listening() {
     let (fake, srv, ct) = start().await;
     let user = Client::connect(&srv.url, Some(USER_TOKEN)).await.unwrap();
     let slow = tokio::spawn(async move { user.call("slow", json!({})).await });
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    tokio::time::timeout(Duration::from_secs(5), fake.slow_started.notified())
+        .await
+        .expect("request reached backend");
     ct.cancel();
     let joined = tokio::time::timeout(Duration::from_secs(5), srv.join)
         .await
@@ -266,7 +268,6 @@ async fn graceful_shutdown_finishes_in_flight_and_stops_listening() {
         .unwrap();
     assert!(joined.is_ok());
     // The backend work always completes (it runs on its own task).
-    tokio::time::sleep(Duration::from_millis(500)).await;
     assert_eq!(fake.completed.lock().unwrap().as_slice(), ["slow"]);
     // ... and its response is delivered (graceful drain).
     assert_eq!(slow.await.unwrap().unwrap(), json!({"done": true}));
@@ -275,4 +276,20 @@ async fn graceful_shutdown_finishes_in_flight_and_stops_listening() {
         .await
         .unwrap_err();
     assert_eq!(err.code, codes::UNAVAILABLE, "{err}");
+}
+#[test]
+fn owner_connections_only_accept_numeric_loopback_addresses() {
+    for good in ["http://127.0.0.1:7337/mcp", "http://[::1]:7337/mcp"] {
+        accord_mcp::check_local_url(good).unwrap();
+    }
+    for bad in [
+        "https://example.invalid/mcp",
+        "http://localhost/mcp",
+        "http://192.0.2.12/mcp",
+        "http://name@127.0.0.1/mcp",
+        "http://127.0.0.1/mcp?credential=private",
+    ] {
+        let error = accord_mcp::check_local_url(bad).unwrap_err();
+        assert!(!error.message.contains("private"));
+    }
 }

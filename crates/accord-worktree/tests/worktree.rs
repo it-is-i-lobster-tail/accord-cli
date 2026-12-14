@@ -343,6 +343,55 @@ fn integration_merge() {
 }
 
 #[test]
+fn recovering_integration_preserves_dirty_work_and_the_reconciled_commit() {
+    let f = new_repo();
+    let integration = f.wts.join("integration");
+    let branch = "accord/o/integration";
+    f.repo
+        .ensure_integration(&integration, branch, &f.base)
+        .unwrap();
+    write(
+        &integration.join("a.txt"),
+        "version restored from the checkpoint\n",
+    );
+    let (tip, _) = commit_all(&integration, "checkpoint tip", "T", "t@x").unwrap();
+    let marker = integration.with_extension("restored");
+    write(&marker, &tip);
+    write(&integration.join("a.txt"), "staged recovery\n");
+    run(&integration, &["add", "--", "a.txt"]);
+    write(&integration.join("a.txt"), "working recovery\n");
+
+    let error = f
+        .repo
+        .ensure_integration(&integration, branch, &f.base)
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("reconcile recovered changes"),
+        "{error}"
+    );
+    assert_eq!(head_of(&integration).unwrap(), tip);
+    assert_eq!(read(&marker), tip);
+    assert_eq!(run(&integration, &["show", ":a.txt"]), "staged recovery");
+    assert_eq!(read(&integration.join("a.txt")), "working recovery\n");
+
+    let (reconciled, _) = commit_all(&integration, "reconciled recovery", "T", "t@x").unwrap();
+    assert_ne!(reconciled, tip);
+    let reference = format!("refs/accord/recovered/{reconciled}");
+    for _ in 0..2 {
+        f.repo
+            .ensure_integration(&integration, branch, &f.base)
+            .unwrap();
+        assert_eq!(head_of(&integration).unwrap(), f.base);
+        assert!(!marker.exists());
+        assert_eq!(f.repo.head(&reference).unwrap(), reconciled);
+        assert_eq!(
+            run(f.repo.path(), &["show", &format!("{reference}:a.txt")]),
+            "working recovery"
+        );
+    }
+}
+
+#[test]
 fn merge_conflict() {
     let f = new_repo();
     let (r, base, wts) = (&f.repo, f.base.as_str(), &f.wts);
@@ -379,6 +428,18 @@ fn merge_conflict() {
         "option-like commit accepted"
     );
 
+    for _ in 0..2 {
+        assert_eq!(
+            accord_worktree::prepare_resolution(&id, &c2, "I", "i@x").unwrap(),
+            Some(vec!["a.txt".to_owned()])
+        );
+        assert!(commit_all(&id, "unresolved", "I", "i@x").is_err());
+    }
+    std::fs::write(id.join("a.txt"), "both").unwrap();
+    try_run(&id, &["add", "a.txt"]).unwrap();
+    let (resolved, _) = commit_all(&id, "resolved", "I", "i@x").unwrap();
+    assert!(is_ancestor(&id, &c2, &resolved).unwrap());
+    assert!(is_ancestor(&id, &c1, &resolved).unwrap());
     // An integration re-ensure after a conflict starts clean.
     r.ensure_integration(&id, "accord/o/int", base).unwrap();
     assert_eq!(head_of(&id).unwrap(), base);
@@ -418,4 +479,188 @@ fn concurrent_ensure() {
             h.join().unwrap().unwrap();
         }
     });
+}
+
+fn clone_before_task(f: &Fixture) -> PathBuf {
+    let dir = f._tmp.path().join("independent restore repository");
+    run(
+        f._tmp.path(),
+        &[
+            "clone",
+            "--quiet",
+            "--no-local",
+            f.repo.path().to_str().unwrap(),
+            dir.to_str().unwrap(),
+        ],
+    );
+    dir
+}
+
+#[test]
+fn active_worktree_round_trip_preserves_owned_history_index_and_selected_files() {
+    use accord_core::trust::grant;
+    use accord_worktree::active::{Spec, capture, restore};
+
+    let f = new_repo();
+    let root = f._tmp.path();
+    let target_repo = clone_before_task(&f);
+    let source_home = root.join("source home");
+    let restored_home = root.join("restore home");
+    let source = source_home.join("worktrees/obj_cfffffffffffffff/task-task_bfffffffffffffff");
+    let restored = restored_home.join("worktrees/obj_cfffffffffffffff/task-task_bfffffffffffffff");
+    let branch = "accord/obj_cfffffffffffffff/task_bfffffffffffffff";
+    grant(&source_home, f.repo.path()).expect("grant source");
+    f.repo.ensure_task(&source, branch, &f.base).unwrap();
+
+    write(
+        &source.join("local.txt"),
+        "only in the task's local commit\n",
+    );
+    let (tip, _) = commit_all(&source, "unpushed work", "T", "t@x").unwrap();
+    assert!(try_run(&target_repo, &["cat-file", "-e", &tip]).is_err());
+    write(&source.join("a.txt"), "staged version\n");
+    run(&source, &["add", "--", "a.txt"]);
+    write(&source.join("a.txt"), "working version\n");
+    let binary = [0, 1, 0xff, 0x80, 0, b'\n'];
+    std::fs::write(source.join("raw data.bin"), binary).unwrap();
+    write(&source.join("build/untracked.bin"), "ignored build output");
+    let status = |dir: &Path| run(dir, &["status", "--porcelain", "--untracked-files=all"]);
+    let original_status = status(&source);
+
+    let mut spec = Spec {
+        branch: branch.to_owned(),
+        tip: tip.clone(),
+        bases: vec![f.base.clone()],
+        dependencies: vec![],
+        merge_tips: vec![],
+        untracked: vec![],
+    };
+    let backup = root.join("active backup");
+    assert!(capture(&source_home, f.repo.path(), &source, &spec, &backup).is_err());
+    spec.untracked.push(PathBuf::from("raw data.bin"));
+    spec.untracked.push(PathBuf::from("build/untracked.bin"));
+    assert!(capture(&source_home, f.repo.path(), &source, &spec, &backup).is_err());
+    spec.untracked.pop();
+    capture(&source_home, f.repo.path(), &source, &spec, &backup).unwrap();
+    assert_eq!(status(&source), original_status);
+    assert_eq!(head_of(&source).unwrap(), tip);
+    assert_eq!(run(&source, &["show", ":a.txt"]), "staged version");
+
+    let missing_repo = root.join("repository without the pinned base");
+    std::fs::create_dir(&missing_repo).unwrap();
+    run(&missing_repo, &["init", "-q", "-b", "main"]);
+    run(
+        &missing_repo,
+        &["commit", "--allow-empty", "-qm", "other root"],
+    );
+    let missing_home = root.join("missing base home");
+    grant(&missing_home, &missing_repo).expect("grant unrelated checkout");
+    let missing_tree =
+        missing_home.join("worktrees/obj_cfffffffffffffff/task-task_bfffffffffffffff");
+    assert!(try_run(&missing_repo, &["cat-file", "-e", &f.base]).is_err());
+    assert!(restore(&missing_home, &missing_repo, &missing_tree, &spec, &backup).is_err());
+    assert!(!missing_tree.exists());
+    assert!(try_run(&missing_repo, &["rev-parse", "--verify", branch]).is_err());
+    assert!(try_run(&missing_repo, &["cat-file", "-e", &tip]).is_err());
+
+    let target = Repo::open(&target_repo).unwrap();
+    let before = main_state(&target);
+    assert!(restore(&restored_home, &target_repo, &restored, &spec, &backup).is_err());
+    assert!(!restored.exists());
+    assert!(try_run(&target_repo, &["cat-file", "-e", &tip]).is_err());
+    grant(&restored_home, &target_repo).expect("grant destination");
+    restore(&restored_home, &target_repo, &restored, &spec, &backup).unwrap();
+    assert_eq!(head_of(&restored).unwrap(), tip);
+    assert_eq!(run(&restored, &["branch", "--show-current"]), branch);
+    assert_eq!(
+        read(&restored.join("local.txt")),
+        "only in the task's local commit\n"
+    );
+    assert_eq!(run(&restored, &["show", ":a.txt"]), "staged version");
+    assert_eq!(read(&restored.join("a.txt")), "working version\n");
+    assert_eq!(
+        std::fs::read(restored.join("raw data.bin")).unwrap(),
+        binary
+    );
+    assert!(!restored.join("build/untracked.bin").exists());
+    assert_eq!(status(&restored), original_status);
+    assert_eq!(main_state(&target), before);
+}
+
+#[test]
+fn active_worktree_restores_a_partial_merge_with_its_original_parents() {
+    use accord_core::trust::grant;
+    use accord_worktree::active::{Spec, capture, restore};
+
+    let f = new_repo();
+    let root = f._tmp.path();
+    let repo = f.repo.path();
+    write(&repo.join("b.txt"), "second shared file\n");
+    let (base, _) = commit_all(repo, "extend pinned base", "T", "t@x").unwrap();
+    run(repo, &["switch", "-c", "integration-base"]);
+    for file in ["a.txt", "b.txt"] {
+        write(&repo.join(file), "integration version\n");
+    }
+    let (incoming, _) = commit_all(repo, "integration work", "T", "t@x").unwrap();
+    run(repo, &["switch", "main"]);
+    let target_repo = clone_before_task(&f);
+    let source_home = root.join("source home");
+    let restored_home = root.join("restore home");
+    let source = source_home.join("worktrees/obj_cfffffffffffffff/task-task_bfffffffffffffff");
+    let restored = restored_home.join("worktrees/obj_cfffffffffffffff/task-task_bfffffffffffffff");
+    let branch = "accord/obj_cfffffffffffffff/task_bfffffffffffffff";
+    grant(&source_home, repo).unwrap();
+    grant(&restored_home, &target_repo).unwrap();
+    f.repo.ensure_task(&source, branch, &base).unwrap();
+    for file in ["a.txt", "b.txt"] {
+        write(&source.join(file), "task version\n");
+    }
+    let (tip, _) = commit_all(&source, "active task", "T", "t@x").unwrap();
+    let conflicts = accord_worktree::prepare_resolution(&source, &incoming, "T", "t@x")
+        .unwrap()
+        .expect("expected a conflict");
+    assert_eq!(conflicts, ["a.txt", "b.txt"]);
+    write(&source.join("a.txt"), "resolved first conflict\n");
+    run(&source, &["add", "--", "a.txt"]);
+    write(&source.join("b.txt"), "draft for the remaining conflict\n");
+    let index = run(&source, &["ls-files", "--stage"]);
+
+    let backup = root.join("active conflict");
+    let mut spec = Spec {
+        branch: branch.to_owned(),
+        tip: tip.clone(),
+        bases: vec![base],
+        dependencies: vec![],
+        merge_tips: vec![],
+        untracked: vec![],
+    };
+    assert!(capture(&source_home, repo, &source, &spec, &backup).is_err());
+    spec.merge_tips.push(incoming.clone());
+    capture(&source_home, repo, &source, &spec, &backup).unwrap();
+    assert_eq!(run(&source, &["ls-files", "--stage"]), index);
+    assert_eq!(run(&source, &["rev-parse", "MERGE_HEAD"]), incoming);
+    restore(&restored_home, &target_repo, &restored, &spec, &backup).unwrap();
+    assert_eq!(head_of(&restored).unwrap(), tip);
+    assert_eq!(run(&restored, &["rev-parse", "MERGE_HEAD"]), incoming);
+    assert_eq!(run(&restored, &["ls-files", "--stage"]), index);
+    assert_eq!(
+        run(&restored, &["diff", "--name-only", "--diff-filter=U"]),
+        "b.txt"
+    );
+    assert_eq!(
+        run(&restored, &["show", ":a.txt"]),
+        "resolved first conflict"
+    );
+    assert_eq!(
+        read(&restored.join("b.txt")),
+        "draft for the remaining conflict\n"
+    );
+
+    write(&restored.join("b.txt"), "resolved second conflict\n");
+    run(&restored, &["add", "--", "b.txt"]);
+    run(&restored, &["commit", "-qm", "finish the restored merge"]);
+    assert_eq!(
+        run(&restored, &["show", "-s", "--format=%P", "HEAD"]),
+        format!("{tip} {incoming}")
+    );
 }

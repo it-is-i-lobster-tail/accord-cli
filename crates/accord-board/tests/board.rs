@@ -1055,6 +1055,8 @@ fn phase_at_every_stage() {
     f.candidate("cand_1", "ci1", &["task_1"]);
     want(&f, Phase::Verification);
     f.evidence("evid_1", "crit_a", "cand_1", PASS);
+    want(&f, Phase::Verification);
+    f.complete_verification();
     want(&f, Phase::Done);
     // an assumption finding invalidates the brief -> research again
     f.set_state("brief_1", "invalidated");
@@ -1205,7 +1207,7 @@ fn views_field_names() {
     assert_eq!(crit_b["status"], "failed");
     assert_eq!(crit_b["evidence_id"], "evid_b2");
     assert_eq!(crit_b["evidence"]["id"], "evid_b2");
-    assert_eq!(crit_b["evidence"]["at"], "2026-01-01T00:00:29Z");
+    assert_eq!(crit_b["evidence"]["at"], "2026-01-01T00:00:30Z");
     assert_eq!(crit_b["evidence_count"], 2);
     let wv = b.view(ViewName::Work).to_value().expect("encode");
     assert_eq!(wv["tasks"][0]["jobs"][0]["attempt_list"][0]["id"], "att_1");

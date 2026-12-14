@@ -25,7 +25,7 @@ async fn snapshots_are_consistent_under_concurrent_writes() {
     let sb = Sandbox::new();
     let d = Daemon::start(&sb.home(), &["--no-scheduler"]).await;
     let api = d.api().await;
-    let repo = sb.repo();
+    let repo = sb.trusted_repo(&d.home).await;
     let (obj_a, _) = api
         .start_objective(&repo, "snap-a", &["criterion zero"])
         .await;
@@ -153,7 +153,7 @@ async fn independent_cursors_and_read_only_reads() {
     let sb = Sandbox::new();
     let d = Daemon::start(&sb.home(), &["--no-scheduler"]).await;
     let c = d.api().await;
-    let repo = sb.repo();
+    let repo = sb.trusted_repo(&d.home).await;
     let (obj_a, _) = c.start_objective(&repo, "cur-a", &["A zero"]).await;
     let (obj_b, _) = c.start_objective(&repo, "cur-b", &["B zero"]).await;
     for i in 0..11 {
@@ -428,7 +428,7 @@ async fn cli_events_ack_and_cursors() {
     let d = Daemon::start(&sb.home(), &["--no-scheduler"]).await;
     let api = d.api().await;
     let (obj, _) = api
-        .start_objective(&sb.repo(), "clievents", &["first"])
+        .start_objective(&sb.trusted_repo(&d.home).await, "clievents", &["first"])
         .await;
     for i in 0..6 {
         api.add_criterion(&obj, &format!("r{i}"), &format!("crit {i}"))
@@ -526,7 +526,7 @@ async fn duplicate_requests_apply_once() {
     let sb = Sandbox::new();
     let d = Daemon::start(&sb.home(), &["--no-scheduler"]).await;
     let api = d.api().await;
-    let repo = sb.repo();
+    let repo = sb.trusted_repo(&d.home).await;
     let (obj, _) = api.start_objective(&repo, "dup-base", &["base"]).await;
 
     const CLIENTS: usize = 5;
@@ -706,7 +706,7 @@ async fn duplicate_requests_via_cli() {
     let sb = Sandbox::new();
     let d = Daemon::start(&sb.home(), &["--no-scheduler"]).await;
     let api = d.api().await;
-    let repo = sb.repo();
+    let repo = sb.trusted_repo(&d.home).await;
     let repo_s = repo.to_str().unwrap().to_owned();
     let create = |rid: &'static str, title: &'static str| {
         let (home, repo_s) = (d.home.clone(), repo_s.clone());
@@ -837,7 +837,9 @@ async fn conflicting_edits_exactly_one_wins() {
     let sb = Sandbox::new();
     let d = Daemon::start(&sb.home(), &["--no-scheduler"]).await;
     let c = d.api().await;
-    let (obj, _) = c.start_objective(&sb.repo(), "conf-seed", &["seed"]).await;
+    let (obj, _) = c
+        .start_objective(&sb.trusted_repo(&d.home).await, "conf-seed", &["seed"])
+        .await;
     let added = c
         .add_criterion(&obj, "c-seed", "contested")
         .await
@@ -988,7 +990,9 @@ async fn failed_report_leaves_nothing_behind() {
     let sb = Sandbox::new();
     let d = Daemon::start(&sb.home(), &["--no-scheduler"]).await;
     let c = d.api().await;
-    let (obj, _) = c.start_objective(&sb.repo(), "atom-seed", &["seed"]).await;
+    let (obj, _) = c
+        .start_objective(&sb.trusted_repo(&d.home).await, "atom-seed", &["seed"])
+        .await;
     let added = c
         .add_criterion(&obj, "c-seed", "existing")
         .await

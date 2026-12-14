@@ -10,8 +10,10 @@
 //!
 //! The API is synchronous; async callers should use `spawn_blocking`.
 
+pub mod active;
+
 use std::collections::HashMap;
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
@@ -97,66 +99,102 @@ fn git<S: AsRef<str>>(dir: &Path, args: &[S]) -> Result<String> {
 fn git_raw<S: AsRef<str>>(dir: &Path, args: &[S]) -> Result<String> {
     let args: Vec<String> = args.iter().map(|a| a.as_ref().to_string()).collect();
     let mut cmd = Command::new("git");
+    for k in [
+        "GIT_DIR",
+        "GIT_COMMON_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_NAMESPACE",
+    ] {
+        cmd.env_remove(k);
+    }
     cmd.arg("-C")
         .arg(dir)
         .args(BASE_ARGS)
         .args(&args)
         .envs(GIT_ENV.iter().copied())
-        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let mut child = cmd
-        .spawn()
-        .map_err(io_err(format!("git {}", args.join(" "))))?;
-    let out_reader = child.stdout.take().map(spawn_reader);
-    let err_reader = child.stderr.take().map(spawn_reader);
-
-    let deadline = Instant::now() + GIT_TIMEOUT;
-    let mut pause = Duration::from_millis(1);
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(st)) => break Some(st),
-            Ok(None) if Instant::now() >= deadline => {
-                let _ = child.kill();
-                let _ = child.wait();
-                break None;
-            }
-            Ok(None) => {
-                thread::sleep(pause);
-                pause = (pause * 2).min(Duration::from_millis(50));
-            }
-            Err(e) => {
-                let _ = child.kill();
-                return Err(io_err(format!("git {}: wait", args.join(" ")))(e));
-            }
-        }
-    };
-    let stdout = out_reader.map(join_reader).unwrap_or_default();
-    let stderr = err_reader.map(join_reader).unwrap_or_default();
-    match status {
-        Some(st) if st.success() => Ok(stdout),
-        Some(st) => Err(Error::Git {
-            args,
-            code: st.code().unwrap_or(-1),
-            stderr,
-        }),
-        None => Err(Error::Git {
-            args,
-            code: -1,
-            stderr: format!("timed out after {GIT_TIMEOUT:?}\n{stderr}"),
-        }),
-    }
+    Ok(String::from_utf8_lossy(&git_output(cmd, args, None)?).into_owned())
 }
 
-fn spawn_reader<R: Read + Send + 'static>(mut r: R) -> thread::JoinHandle<String> {
-    thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = r.read_to_end(&mut buf);
-        String::from_utf8_lossy(&buf).into_owned()
+fn git_output(mut cmd: Command, args: Vec<String>, input: Option<&[u8]>) -> Result<Vec<u8>> {
+    let stdin = if input.is_some() {
+        Stdio::piped()
+    } else {
+        Stdio::null()
+    };
+    let mut child = cmd
+        .stdin(stdin)
+        .spawn()
+        .map_err(io_err(format!("git {}", args.join(" "))))?;
+    thread::scope(|scope| {
+        let writer = child
+            .stdin
+            .take()
+            .zip(input)
+            .map(|(mut pipe, data)| scope.spawn(move || pipe.write_all(data)));
+        let out_reader = child.stdout.take().map(spawn_reader);
+        let err_reader = child.stderr.take().map(spawn_reader);
+
+        let deadline = Instant::now() + GIT_TIMEOUT;
+        let mut pause = Duration::from_millis(1);
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(st)) => break Some(st),
+                Ok(None) if Instant::now() >= deadline => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+                Ok(None) => {
+                    thread::sleep(pause);
+                    pause = (pause * 2).min(Duration::from_millis(50));
+                }
+                Err(e) => {
+                    let _ = child.kill();
+                    return Err(io_err(format!("git {}: wait", args.join(" ")))(e));
+                }
+            }
+        };
+        let stdout = out_reader.map(join_reader).unwrap_or_default();
+        let stderr =
+            String::from_utf8_lossy(&err_reader.map(join_reader).unwrap_or_default()).into_owned();
+        if let Some(w) = writer {
+            let result = w
+                .join()
+                .map_err(|_| Error::Invalid("git stdin writer panicked".into()))?;
+            if status.is_some_and(|st| st.success()) {
+                result.map_err(io_err("git stdin"))?;
+            }
+        }
+        match status {
+            Some(st) if st.success() => Ok(stdout),
+            Some(st) => Err(Error::Git {
+                args,
+                code: st.code().unwrap_or(-1),
+                stderr,
+            }),
+            None => Err(Error::Git {
+                args,
+                code: -1,
+                stderr: format!("timed out after {GIT_TIMEOUT:?}\n{stderr}"),
+            }),
+        }
     })
 }
 
-fn join_reader(h: thread::JoinHandle<String>) -> String {
+fn spawn_reader<R: Read + Send + 'static>(mut r: R) -> thread::JoinHandle<Vec<u8>> {
+    thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = r.read_to_end(&mut buf);
+        buf
+    })
+}
+
+fn join_reader(h: thread::JoinHandle<Vec<u8>>) -> Vec<u8> {
     h.join().unwrap_or_default()
 }
 
@@ -366,7 +404,9 @@ impl Repo {
         Ok((cdir, wt))
     }
 
-    fn branch_exists(&self, branch: &str) -> Result<bool> {
+    /// Check a local branch without resolving tags or remote tracking refs.
+    pub fn branch_exists(&self, branch: &str) -> Result<bool> {
+        check_branch(branch)?;
         let r = format!("refs/heads/{branch}");
         match git(&self.path, &["show-ref", "--verify", "--quiet", &r]) {
             Ok(_) => Ok(true),
@@ -449,6 +489,27 @@ impl Repo {
         let _g = lock.guard();
         let base = resolve_commit(&self.path, "base commit", base_commit)?;
         let (cdir, wt) = self.prepare_dir(dir.as_ref())?;
+        // Rebuilding an integration normally discards its working files.
+        // Protect the first rebuild after offline recovery and retain the
+        // reconciled commit even if the integration branch is then reset.
+        let marker = cdir.with_extension("restored");
+        if marker
+            .try_exists()
+            .map_err(io_err("check recovery marker"))?
+        {
+            if wt.is_none() || is_dirty(&cdir)? || merge_pending(&cdir)? {
+                return Err(Error::Invalid(format!(
+                    "reconcile recovered changes and finish any pending merge in {} before rebuilding integration",
+                    cdir.display()
+                )));
+            }
+            let tip = head_of(&cdir)?;
+            git(
+                &cdir,
+                &["update-ref", &format!("refs/accord/recovered/{tip}"), &tip],
+            )?;
+            std::fs::remove_file(marker).map_err(io_err("clear recovery marker"))?;
+        }
         if wt.is_none() {
             git(
                 &self.path,
@@ -549,6 +610,14 @@ pub fn head_of(dir: impl AsRef<Path>) -> Result<String> {
     git(dir.as_ref(), &["rev-parse", "--verify", "HEAD"])
 }
 
+fn merge_pending(dir: &Path) -> Result<bool> {
+    match git(dir, &["rev-parse", "--verify", "--quiet", "MERGE_HEAD"]) {
+        Ok(_) => Ok(true),
+        Err(e) if exit_code(&e) == Some(1) => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
 /// Whether `dir` has staged, unstaged or untracked changes (ignored files
 /// do not count).
 pub fn is_dirty(dir: impl AsRef<Path>) -> Result<bool> {
@@ -589,7 +658,13 @@ pub fn commit_all(
     author_email: &str,
 ) -> Result<(String, bool)> {
     let dir = dir.as_ref();
-    if !is_dirty(dir)? {
+    let unresolved = git(dir, &["diff", "--name-only", "--diff-filter=U"])?;
+    if !unresolved.is_empty() {
+        return Err(Error::Invalid(format!(
+            "unresolved merge conflicts: {unresolved}"
+        )));
+    }
+    if !is_dirty(dir)? && !merge_pending(dir)? {
         return Ok((head_of(dir)?, false));
     }
     git(dir, &["add", "--all"])?;
@@ -623,7 +698,48 @@ pub fn merge<S: AsRef<str>>(
     author_name: &str,
     author_email: &str,
 ) -> Result<()> {
-    let dir = dir.as_ref();
+    merge_inner(dir.as_ref(), commits, author_name, author_email, true)
+}
+
+/// Start or resume a coordinator-directed merge in the implementer's checkout.
+/// Unlike integration, this must preserve the index, including partial resolutions.
+pub fn prepare_resolution(
+    dir: &Path,
+    base: &str,
+    name: &str,
+    email: &str,
+) -> Result<Option<Vec<String>>> {
+    let full = resolve_commit(dir, "requested base", base)?;
+    match git(dir, &["rev-parse", "--verify", "--quiet", "MERGE_HEAD"]) {
+        Ok(pending) if pending == full => {
+            return Ok(Some(
+                git(dir, &["diff", "--name-only", "--diff-filter=U"])?
+                    .lines()
+                    .map(String::from)
+                    .collect(),
+            ));
+        }
+        Ok(_) => return Err(Error::Invalid("a different merge is still pending".into())),
+        Err(e) if exit_code(&e) == Some(1) => (),
+        Err(e) => return Err(e),
+    }
+    if is_ancestor(dir, &full, &head_of(dir)?)? {
+        return Ok(None);
+    }
+    match merge_inner(dir, &[full], name, email, false) {
+        Ok(()) => Ok(None),
+        Err(Error::Conflict { files, .. }) => Ok(Some(files)),
+        Err(e) => Err(e),
+    }
+}
+
+fn merge_inner<S: AsRef<str>>(
+    dir: &Path,
+    commits: &[S],
+    author_name: &str,
+    author_email: &str,
+    abort: bool,
+) -> Result<()> {
     for c in commits {
         let c = c.as_ref();
         let full = resolve_commit(dir, "merge commit", c)?;
@@ -645,7 +761,9 @@ pub fn merge<S: AsRef<str>>(
             let files = git(dir, &["diff", "--name-only", "--diff-filter=U"]).unwrap_or_default();
             // Abort fails harmlessly when no merge is in progress (e.g. the
             // merge refused to start because of local changes).
-            let _ = git(dir, &["merge", "--abort"]);
+            if abort {
+                let _ = git(dir, &["merge", "--abort"]);
+            }
             if !files.is_empty() {
                 return Err(Error::Conflict {
                     commit: c.to_string(),

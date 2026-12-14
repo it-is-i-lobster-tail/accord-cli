@@ -104,12 +104,80 @@ async fn missing_or_wrong_token_is_http_401() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn named_clients_rotate_and_revoke_without_interrupting_other_clients() {
+    let sb = Sandbox::new();
+    let mut d = Daemon::start(&sb.home(), &["--no-scheduler"]).await;
+    let home = d.home.clone();
+    async fn issue(home: &std::path::Path, name: &str) -> String {
+        let result = cli(home, &["client", "issue", name]).await;
+        assert_eq!(result.code, 0, "{}", result.stderr);
+        let token = result.json()["token"].as_str().unwrap().to_owned();
+        assert!(!result.stderr.contains(&token));
+        token
+    }
+    let first = issue(&home, "first").await;
+    let other = issue(&home, "second").await;
+    let client = Client::connect(&d.url(), Some(&first)).await.unwrap();
+    client.call("accord_status", json!({})).await.unwrap();
+    let list = cli(&home, &["client", "list"]).await;
+    assert_eq!(list.json(), json!({"clients":["first", "second"]}));
+    assert_ne!(first, d.token());
+    assert_ne!(first, other);
+    let bearer = format!("Bearer {first}");
+    for method in ["GET", "POST"] {
+        let response = http::request(
+            &d.addr(),
+            method,
+            "/ui/api/session",
+            None,
+            &[("Authorization", &bearer)],
+            None,
+        )
+        .await;
+        assert_eq!(response.status, 401);
+    }
+    let bogus = cli_env(
+        &home,
+        &[("ACCORD_TOKEN", &first)],
+        &["client", "issue", "third"],
+    )
+    .await;
+    assert_eq!(bogus.code, 2);
+    assert!(!bogus.stderr.contains(&first));
+
+    let replacement = issue(&home, "first").await;
+    assert_ne!(first, replacement);
+    assert!(client.call("accord_status", json!({})).await.is_err());
+    drop(client);
+    d.kill9().await;
+    d.restart(&["--no-scheduler"]).await;
+    for token in [&other, &replacement] {
+        let r = http::rpc(&d.addr(), Some(token), "ping", json!({}), &[]).await;
+        assert_eq!(r.status, 200);
+    }
+    for expected in [true, false] {
+        let result = cli(&home, &["client", "revoke", "first"]).await;
+        assert_eq!(result.json(), json!({"name":"first","revoked":expected}));
+    }
+    for (token, status) in [
+        (&first, 401),
+        (&replacement, 401),
+        (&other, 200),
+        (&d.token(), 200),
+    ] {
+        let r = http::rpc(&d.addr(), Some(token), "ping", json!({}), &[]).await;
+        assert_eq!(r.status, status);
+        assert!(!d.log().contains(token));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn bad_credentials_never_act_as_the_user() {
     let sb = Sandbox::new();
     let d = Daemon::start(&sb.home(), &["--no-scheduler"]).await;
     let api = d.api().await;
     let (obj, _) = api
-        .start_objective(&sb.repo(), "perm-seed", &["seed"])
+        .start_objective(&sb.trusted_repo(&d.home).await, "perm-seed", &["seed"])
         .await;
     // The CLI honours ACCORD_TOKEN; a bogus one must never fall back to the
     // user token in <home>/user.token.
@@ -488,7 +556,7 @@ async fn second_daemon_on_the_same_home_refuses_whatever_its_bind() {
     let mut d = Daemon::start(&sb.home(), &["--no-scheduler"]).await;
     let api = d.api().await;
     let (obj, _) = api
-        .start_objective(&sb.repo(), "second-seed", &["seed"])
+        .start_objective(&sb.trusted_repo(&d.home).await, "second-seed", &["seed"])
         .await;
     let (pid, endpoint, token) = (d.pid(), d.endpoint().unwrap(), d.token());
     let instance = api.status().await["instance"].clone();

@@ -61,6 +61,7 @@ pub(crate) fn mcp_tool(name: &str) -> String {
 /// Computes the plan's contribution for `job`; an error (a missing skill)
 /// fails the job.
 pub(crate) fn plan_extras(
+    engine: &accord_engine::Engine,
     b: &Board,
     job: &Job,
     config_dir: Option<&Path>,
@@ -137,6 +138,15 @@ pub(crate) fn plan_extras(
         out.tools_deny.push(mcp_tool(tools::ASK_QUESTION.name));
     }
     for name in &agent.skills {
+        if let Some(plan) = &b.objective_data().plan
+            && !plan.config_commit.is_empty()
+            && let Some(content) = engine
+                .skill_at(name, &plan.config_commit)
+                .map_err(|e| e.to_string())?
+        {
+            out.skills.push((name.clone(), content));
+            continue;
+        }
         let Some(dir) = config_dir else {
             return Err(format!(
                 "skill {name:?} of agent {:?}: there is no configuration directory to read skills from",

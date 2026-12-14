@@ -69,7 +69,7 @@ async fn real_claude_code_completes_a_research_job() {
     let api = d.api().await;
 
     // A tiny repository with something to research.
-    let repo = sb.repo();
+    let repo = sb.trusted_repo(&d.home).await;
     std::fs::write(
         repo.join("greet.py"),
         "def greet(name):\n    return 'hello ' + name\n",
@@ -284,7 +284,7 @@ async fn live_checks_hold_for_the_fake_worker() {
     let (d, _fe) = Daemon::start_with_fake(&sb, &[]).await;
     let api = d.api().await;
     let (obj, _) = api
-        .start_objective(&sb.repo(), "fake-live", &["x works"])
+        .start_objective(&sb.trusted_repo(&d.home).await, "fake-live", &["x works"])
         .await;
     api.wait_completed(&obj, Duration::from_secs(60)).await;
     let snap = api.snapshot(&obj).await;
@@ -337,7 +337,7 @@ async fn live_configuration_is_valid() {
     let (obj, _) = d
         .api()
         .await
-        .start_objective(&sb.repo(), "cfg", &["x"])
+        .start_objective(&sb.trusted_repo(&d.home).await, "cfg", &["x"])
         .await;
     assert!(obj.starts_with("obj_"));
 }

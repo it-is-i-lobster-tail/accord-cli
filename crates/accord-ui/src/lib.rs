@@ -14,6 +14,7 @@ mod backend;
 pub mod diff;
 pub mod fields;
 mod memory;
+mod preview;
 pub mod schema;
 mod server;
 pub mod types;
@@ -21,5 +22,6 @@ pub mod validate;
 
 pub use backend::{BackendError, BackendResult, ConfigBackend};
 pub use memory::MemoryBackend;
+pub use preview::PreviewLimits;
 pub use server::{CSP, TokenVerifier, UiAuth, constant_time_eq, router, valid_name};
 pub use types::*;

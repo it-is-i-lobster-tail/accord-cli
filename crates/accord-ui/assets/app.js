@@ -223,7 +223,7 @@ function showSignIn(message) {
   } } },
   h('div', { class: 'brand brand-lg' }, h('span', { class: 'brand-mark', 'aria-hidden': 'true' }), h('span', { text: 'Accord' })),
   h('h1', { class: 'signin-title', text: 'Sign in to the configuration editor' }),
-  h('p', { class: 'signin-text' }, 'Run ', h('code', { text: 'accord ui' }), ' to open this page already signed in, or paste your user token.'),
+  h('p', { class: 'signin-text' }, 'Run ', h('code', { text: 'accord ui' }), ' to open a fresh editor link. Keep your owner token private.'),
   h('div', { class: 'field' }, h('label', { class: 'field-label', for: 'token', text: 'User token' }), input,
     h('p', { class: 'hint', id: 'token-hint', text: 'Kept for this tab only and sent as a bearer header.' })),
   err,
@@ -245,7 +245,7 @@ async function start() {
     if (mine !== startSeq) return; // a newer sign-in superseded this one
     if (e.status === 401) {
       if (getToken() === tried) setToken('');
-      showSignIn(tried ? 'That token was not accepted. Check it and try again.' : '');
+      showSignIn(tried ? 'That token was not accepted. Run accord ui to open a fresh editor link.' : '');
     } else {
       showSignIn(e.message);
     }
@@ -290,7 +290,7 @@ function boot() {
     const refused = e.detail ? e.detail.token : undefined;
     if (refused !== undefined && refused !== getToken()) return;
     setToken('');
-    showSignIn('Your session ended. Sign in again.');
+    showSignIn('Your session ended. Run accord ui to open a fresh editor link.');
   });
   document.getElementById('signout').addEventListener('click', () => {
     setToken('');

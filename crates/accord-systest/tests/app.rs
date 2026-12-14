@@ -186,7 +186,7 @@ async fn stdio_user_journey() {
     fe.set_control(&json!({"ask_in": "research"}));
     let mut app = StdioMcp::spawn(&sb, &d.home);
     app.handshake().await;
-    let repo = sb.repo();
+    let repo = sb.trusted_repo(&d.home).await;
 
     // --- start an objective: argument validation first.
     let r = app
@@ -288,6 +288,17 @@ async fn stdio_user_journey() {
                 .is_some_and(|q| !q.is_empty())
         }
     })
+    .await;
+    // The question is committed before its worker exits and parks.
+    wait_until(
+        Duration::from_secs(20),
+        "researcher waiting for input",
+        || {
+            let api = api.clone();
+            let obj = obj.clone();
+            async move { api.objective_state(&obj).await.0 == "waiting_input" }
+        },
+    )
     .await;
     let qs = app
         .tool("accord_questions", json!({"objective_id": obj}))
@@ -694,7 +705,7 @@ async fn stdio_mutation_tools_on_a_quiet_workspace() {
         .tool(
             "accord_start_objective",
             json!({
-                "title": "Quiet", "description": "no scheduler", "repo_path": sb.repo(),
+                "title": "Quiet", "description": "no scheduler", "repo_path": sb.trusted_repo(&d.home).await,
                 "criteria": [{"text": "required one"}, {"text": "required two"}, {"text": "optional", "required": false}],
             }),
         )
@@ -952,7 +963,7 @@ async fn bridge_starts_before_the_daemon_and_survives_its_restarts() {
     let names = app.tool_names().await;
     assert_eq!(names, USER_TOOLS);
     let args = json!({
-        "title": "Outage", "description": "survive", "repo_path": sb.repo(), "request_id": "outage-start",
+        "title": "Outage", "description": "survive", "repo_path": sb.trusted_repo(&d.home).await, "request_id": "outage-start",
         "criteria": [{"text": "works"}],
     });
     let first = app
@@ -1101,7 +1112,7 @@ async fn objective_completes_through_user_tools_alone() {
         .tool(
             "accord_start_objective",
             json!({
-                "title": "End to end", "description": "everything through the app", "repo_path": sb.repo(),
+                "title": "End to end", "description": "everything through the app", "repo_path": sb.trusted_repo(&d.home).await,
                 "criteria": [{"text": "first behaviour"}, {"text": "second behaviour"}],
             }),
         )
@@ -1243,7 +1254,7 @@ async fn tool_lists_differ_by_identity() {
     fe.set_control(&json!({"hang_kinds": ["research"], "dump_token": true}));
     let user = d.api().await;
     let (obj, _) = user
-        .start_objective(&sb.repo(), "ident-1", &["a criterion"])
+        .start_objective(&sb.trusted_repo(&d.home).await, "ident-1", &["a criterion"])
         .await;
     wait_until(Duration::from_secs(20), "a worker token", || {
         let fe = &fe;
@@ -1392,7 +1403,7 @@ async fn retrying_an_applied_mutation_with_the_same_request_id_replays_it() {
         .tool(
             "accord_start_objective",
             json!({
-                "title": "Retry", "description": "d", "repo_path": sb.repo(), "request_id": "rt-start",
+                "title": "Retry", "description": "d", "repo_path": sb.trusted_repo(&d.home).await, "request_id": "rt-start",
                 "criteria": [{"text": "one"}, {"text": "two"}, {"text": "three"}],
             }),
         )

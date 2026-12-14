@@ -15,9 +15,7 @@ const fs = require('fs');
 const os = require('os');
 const { chromium } = require('playwright');
 
-const root = path.resolve(__dirname, '../../../..');
-const binDir = process.argv[2]
-  || path.join(process.env.CARGO_TARGET_DIR || path.join(root, 'target'), 'debug');
+const binDir = process.argv[2] || require('./binaries').binDir;
 const shots = process.argv[3] || process.env.UI_SHOTS || path.join(process.cwd(), 'ui-shots-real');
 fs.mkdirSync(shots, { recursive: true });
 
@@ -91,15 +89,22 @@ async function noToast(page) {
     accord('plan', 'init');
     check(git('log', '-1', '--format=%s').includes('built-in plans'), 'accord plan init committed the built-ins');
     const uiLine = accord('ui').trim();
-    check(uiLine === `${base}#token=${token}`, 'accord ui prints the sign-in URL');
+    const signInPrefix = `${base}#token=`;
+    const editorToken = uiLine.slice(signInPrefix.length);
+    if (!uiLine.startsWith(signInPrefix) || !/^[A-Za-z0-9_-]+$/.test(editorToken) || uiLine.includes(token)) {
+      throw new Error('accord ui must print a link with a distinct editor token in the fragment');
+    }
+    check(true, 'accord ui prints the editor sign-in URL');
 
-    browser = await chromium.launch();
+    browser = await chromium.launch({ executablePath: process.env.E2E_CHROMIUM_PATH });
     const page = await newPage(browser, 'light', problems);
 
     console.log('sign in with the fragment');
     await page.goto(uiLine);
     await page.getByRole('heading', { name: 'Plans', level: 1 }).waitFor();
-    check(!page.url().includes(token), 'token removed from the address bar');
+    check(!page.url().includes(editorToken) && !page.url().includes(token), 'address bar has no token');
+    check(await page.evaluate((session) => sessionStorage.getItem('accord-ui-token') === session, editorToken),
+      'the editor runs with the session token');
     const cards = page.locator('.plan-card');
     await cards.first().waitFor();
     check((await cards.count()) === 3, 'three plans (the built-ins) listed');

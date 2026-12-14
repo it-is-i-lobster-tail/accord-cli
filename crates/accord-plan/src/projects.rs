@@ -108,6 +108,13 @@ impl ProjectsSpec {
         self.projects
             .iter()
             .find(|p| normalize_repo_path(Path::new(&p.repo)).as_ref() == Some(&want))
+            .or_else(|| {
+                // Git resolves e.g. macOS /var to /private/var. Prefer a lexical match.
+                let real = want.canonicalize().ok()?;
+                self.projects
+                    .iter()
+                    .find(|p| Path::new(&p.repo).canonicalize().as_ref().ok() == Some(&real))
+            })
     }
 
     /// The project named `name`.

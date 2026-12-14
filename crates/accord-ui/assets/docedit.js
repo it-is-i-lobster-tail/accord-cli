@@ -296,7 +296,7 @@ export function docEditor(opts) {
     if (!parsedOk) {
       formBanner.append(h('div', { class: 'banner banner-warn', role: 'status' }, icon('alert', 16),
         h('div', {}, h('strong', { text: 'The form is paused. ' }),
-          h('span', { text: 'The YAML has a syntax error, so the form shows the last version that parsed. Fix the YAML to continue.' }))));
+          h('span', { text: validating ? 'Checking the latest YAML…' : 'The YAML has a syntax error, so the form shows the last version that parsed. Fix the YAML to continue.' }))));
     } else if (unplaced.length) {
       formBanner.append(h('div', { class: 'banner banner-error', role: 'status' }, icon('alert', 16),
         h('div', {}, unplaced.map((p) => h('p', { text: p.path && !p.message.startsWith(`${p.path}: `) ? `${p.path}: ${p.message}` : p.message })))));
@@ -333,7 +333,7 @@ export function docEditor(opts) {
           renderForm();
         }
       } else {
-        parsedOk = v.parsed !== null && v.parsed !== undefined;
+        parsedOk = false;
       }
       notify();
     } catch (e) {
@@ -347,12 +347,15 @@ export function docEditor(opts) {
   function onYamlInput(value) {
     yaml = value;
     validating = true;
+    parsedOk = false;
     seq += 1;
-    if (opts.onChange) opts.onChange(state());
+    notify();
     runValidate('yaml');
   }
 
   async function update(mutate, { rerender = false } = {}) {
+    if (!parsedOk) return;
+    const version = seq;
     if (!commentWarned) {
       const n = countComments(yaml);
       if (n > 0) {
@@ -369,6 +372,7 @@ export function docEditor(opts) {
       }
       commentWarned = true;
     }
+    if (!parsedOk || version !== seq) return;
     mutate(model);
     yaml = emit(opts.doc, model);
     code.setValue(yaml);

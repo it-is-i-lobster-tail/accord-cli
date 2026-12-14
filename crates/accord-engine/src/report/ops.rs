@@ -82,6 +82,25 @@ pub(crate) fn apply(w: &mut Wtx<'_, '_>, i: usize, ch: &Change) -> Result<()> {
         assignment: asg.as_ref(),
         verifies: verifies.as_deref(),
     };
+    if matches!(ch.op, Op::EvidenceRecord | Op::VerifyComplete)
+        && let Some(a) = &w.agent
+    {
+        let b = w.board()?;
+        let key = b
+            .candidate_by_id(&a.job.subject_id)
+            .and_then(|c| b.verification_key(c));
+        if key.is_none()
+            || key.as_deref()
+                != a.job
+                    .input
+                    .as_ref()
+                    .and_then(|v| v["verification_key"].as_str())
+        {
+            return Err(Error::gate(
+                "stale verification inputs: request a fresh verification",
+            ));
+        }
+    }
     match ch.op {
         Op::ObjectiveCreate => {
             if w.obj_id.is_empty() {
@@ -127,6 +146,8 @@ pub(crate) fn apply(w: &mut Wtx<'_, '_>, i: usize, ch: &Change) -> Result<()> {
             let _: Reason = ch.decode()?;
             let (r, _) = w.objective()?;
             validation::resume(r.state_as::<Objective>()?)?;
+            w.authorize_repository()?;
+            w.resume_restored_assignments()?;
             w.set_objective(Some(ObjectiveState::Active), &actor, |o| {
                 o.status_reason.clear();
             })
@@ -369,6 +390,19 @@ pub(crate) fn apply(w: &mut Wtx<'_, '_>, i: usize, ch: &Change) -> Result<()> {
             let g = grants(&b, Escalation::ReviewCycles, &tr.id);
             let (appr, effect) =
                 validation::approval_submit(&b, &cfg, caller, p, &w.opened_blocking.clone(), g)?;
+            if let Some(a) = &w.agent {
+                let j = &a.job;
+                if j.subject_id != appr.target.id
+                    || j.subject_rev != appr.target.rev
+                    || (j.kind == accord_core::JobKind::Review
+                        && j.input.as_ref().and_then(|v| v["commit"].as_str())
+                            != Some(&appr.candidate_commit))
+                {
+                    return Err(Error::gate(
+                        "stale verdict: the assigned revision or commit changed",
+                    ));
+                }
+            }
             let id = w.change_id(Kind::Approval, i, 0);
             w.create(
                 &id,
@@ -471,7 +505,7 @@ pub(crate) fn apply(w: &mut Wtx<'_, '_>, i: usize, ch: &Change) -> Result<()> {
                 _ => p.data.clone(),
             };
             let obs = match w.eng.inspector() {
-                Some(insp) => observed(insp.observe_task(&w.obj_id, &r.id))?,
+                Some(_) => observed(w.git.observe(&w.obj_id, Some((&r.id, r.rev)))?)?,
                 None => None,
             };
             let d = validation::task_submit(t, &p, obs.as_ref())?;
@@ -479,6 +513,7 @@ pub(crate) fn apply(w: &mut Wtx<'_, '_>, i: usize, ch: &Change) -> Result<()> {
             let files = match (w.eng.inspector(), d.base_commit.is_empty()) {
                 (Some(insp), false) => {
                     let (_, od) = w.objective()?;
+                    w.authorize_repository()?;
                     insp.changed_files(&od.repo_path, &d.base_commit, &d.candidate_commit)?
                 }
                 _ => None,
@@ -505,9 +540,23 @@ pub(crate) fn apply(w: &mut Wtx<'_, '_>, i: usize, ch: &Change) -> Result<()> {
         Op::CandidateRecord => {
             require_no_id(ch)?;
             let p: CandidateRecord = ch.decode()?;
+            validation::require_build_command(&p)?;
+            if let Some(log) = &p.build_log {
+                crate::reads::require_artifact(
+                    w.tx,
+                    asg.as_ref().map(|a| a.objective_id.as_str()),
+                    &log.sha256,
+                )?;
+            }
             let b = w.board()?;
+            if let Some(a) = &w.agent {
+                let pinned = a.job.input.as_ref().and_then(|v| v.get("tasks"));
+                if pinned != Some(&serde_json::json!(p.tasks)) {
+                    return Err(Error::gate("approved tasks changed during integration"));
+                }
+            }
             let obs = match w.eng.inspector() {
-                Some(insp) => observed(insp.observe_integration(&w.obj_id))?,
+                Some(_) => observed(w.git.observe(&w.obj_id, None)?)?,
                 None => None,
             };
             let (_, od) = w.objective()?;
@@ -542,6 +591,13 @@ pub(crate) fn apply(w: &mut Wtx<'_, '_>, i: usize, ch: &Change) -> Result<()> {
         Op::EvidenceRecord => {
             require_no_id(ch)?;
             let p: EvidenceRecord = ch.decode()?;
+            for item in &p.artifacts {
+                crate::reads::require_artifact(
+                    w.tx,
+                    asg.as_ref().map(|a| a.objective_id.as_str()),
+                    &item.sha256,
+                )?;
+            }
             let b = w.board()?;
             let ev = validation::evidence_record(&b, caller, &p)?;
             let id = w.change_id(Kind::Evidence, i, 0);
@@ -855,8 +911,21 @@ fn objective_create(w: &mut Wtx<'_, '_>, i: usize, ch: &Change, actor: &str) -> 
     require_no_id(ch)?;
     let p: ObjectiveCreate = ch.decode()?;
     validation::objective_create(&w.eng.cfg, &p)?;
-    let (top, branch) = validation::repo_info(&p.repo_path, &p.base_branch)?;
+    let home = &w.eng.data_dir;
+    let auth = accord_core::trust::authorization(home, std::path::Path::new(&p.repo_path))?;
+    let path = auth
+        .root
+        .to_str()
+        .ok_or_else(|| Error::invalid("repository path is not UTF-8"))?;
+    let (top, branch) = validation::repo_info(path, &p.base_branch)?;
+    let resolved = accord_core::trust::authorization(home, std::path::Path::new(&top))?;
+    if resolved.root != auth.root || resolved.id != auth.id {
+        return Err(Error::forbidden(
+            "repository identity changed while resolving its Git root",
+        ));
+    }
     let id = w.change_id(Kind::Objective, i, 0);
+    crate::repository::pin(w.tx, &id, &auth)?;
     w.obj_id.clone_from(&id);
     let od = Objective {
         title: p.title.trim().to_owned(),

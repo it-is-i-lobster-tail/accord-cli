@@ -4,7 +4,7 @@
 use std::cmp::Ordering;
 use std::collections::HashMap;
 
-use accord_core::config::Limits;
+use accord_core::config::{Limits, ProviderKind};
 use accord_core::record::{
     self as model, ApprovalState, BaselineState, BriefState, CandidateState, ConsultationState,
     CriterionState, DecisionState, EvidenceState, ExceptionState, FindingState, Kind,
@@ -131,6 +131,7 @@ pub struct Board {
 
     pub(crate) assignments: Vec<Assignment>,
     pub(crate) assignment_idx: HashMap<String, usize>,
+    assignment_families: HashMap<String, ProviderKind>,
     pub(crate) jobs: Vec<Job>,
     pub(crate) attempts: Vec<Attempt>,
     /// Job ID → indexes into `attempts`, ordered by attempt number.
@@ -237,6 +238,7 @@ impl Board {
             index: HashMap::new(),
             assignments: Vec::new(),
             assignment_idx: HashMap::new(),
+            assignment_families: HashMap::new(),
             jobs,
             attempts,
             attempts_by: HashMap::new(),
@@ -284,7 +286,11 @@ impl Board {
                 Kind::Finding => push!(b.findings, Finding, r),
                 Kind::Evidence => push!(b.evidence, Evidence, r),
                 Kind::Question => push!(b.questions, Question, r),
-                Kind::Candidate => push!(b.candidates, Candidate, r),
+                Kind::Candidate => {
+                    let mut r = r;
+                    r.normalize_legacy_candidate();
+                    push!(b.candidates, Candidate, r)
+                }
                 Kind::Exception => push!(b.exceptions, Exception, r),
                 Kind::Decision => push!(b.decisions, Decision, r),
                 Kind::Output => push!(b.outputs, Output, r),
@@ -338,6 +344,17 @@ impl Board {
     pub fn limits(&self) -> &Limits {
         &self.limits
     }
+    /// Attach historically verified provider families when loading from storage.
+    pub fn with_assignment_families(mut self, families: HashMap<String, ProviderKind>) -> Self {
+        self.assignment_families = families;
+        self
+    }
+
+    /// The adapter recorded for this assignment, if its provenance is available.
+    pub fn assignment_family(&self, id: &str) -> Option<ProviderKind> {
+        self.assignment_families.get(id).copied()
+    }
+
     /// All assignments, as given.
     pub fn assignments(&self) -> &[Assignment] {
         &self.assignments

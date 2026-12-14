@@ -260,12 +260,38 @@ impl ConfigRepo {
     /// the profiles and the skills, when its `name` differs from `name`, or
     /// when it would make a valid selector or projects file invalid.
     pub fn save_plan(&self, name: &str, yaml: &str, by: &ChangeBy) -> Result<Committed> {
+        self.save_plan_checked(name, yaml, by, None)
+    }
+
+    /// Atomically compare the reviewed YAML before writing. Empty means create only.
+    pub fn save_plan_checked(
+        &self,
+        name: &str,
+        yaml: &str,
+        by: &ChangeBy,
+        expected: Option<&str>,
+    ) -> Result<Committed> {
         files::check_name("plan", name)?;
         check_size(yaml, crate::MAX_YAML_BYTES)?;
         let _g = self.guard();
         let outside = self.sync_locked()?;
         let state = self.read_state()?;
         let before = state.evaluate(&self.config());
+        if let Some(hash) = expected {
+            let actual = before
+                .library
+                .entry(name)
+                .map(|e| accord_core::ids::sha256_hex(&e.yaml))
+                .unwrap_or_default();
+            if hash != actual {
+                return Err(Error::conflict(format!(
+                    "plan {name} changed or already exists; reload and review the latest version"
+                )).with_details(serde_json::json!({
+                    "current_sha256":actual,
+                    "diff":accord_plan::unified_diff(before.library.entry(name).map_or("",|e|e.yaml.as_str()),yaml,"current","proposed")
+                })));
+            }
+        }
         let f = ConfigFile::Plan(name.to_owned());
         let verb = if state.plans.contains_key(name) {
             "Update"

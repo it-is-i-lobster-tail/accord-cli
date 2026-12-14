@@ -67,8 +67,18 @@ impl ArtifactStore {
     }
 
     fn checked_path(&self, sha: &str) -> Result<PathBuf> {
-        self.path(sha)
-            .ok_or_else(|| StoreError::Invalid(format!("invalid artifact sha256 {sha:?}")))
+        let p = self
+            .path(sha)
+            .ok_or_else(|| StoreError::Invalid(format!("invalid artifact sha256 {sha:?}")))?;
+        if self.dir.is_symlink() || self.dir.join(&sha[..2]).is_symlink() || p.is_symlink() {
+            return Err(StoreError::Invalid("indirect artifact path".into()));
+        }
+        if let Ok(meta) = p.symlink_metadata()
+            && !meta.is_file()
+        {
+            return Err(StoreError::Invalid("expected regular artifact file".into()));
+        }
+        Ok(p)
     }
 
     /// Stores `content` and returns its ref. Storing identical content again
@@ -172,26 +182,30 @@ impl ArtifactStore {
 
     /// Refreshes the mtime of an existing blob; reports whether it exists.
     fn touch(&self, sha: &str) -> bool {
-        let Some(p) = self.path(sha) else {
+        let Ok(p) = self.checked_path(sha) else {
             return false;
         };
         if !p.is_file() {
             return false;
         }
-        if let Ok(f) = fs::OpenOptions::new().write(true).open(&p) {
-            let _ = f.set_modified(SystemTime::now());
-        }
-        true
+        let Ok(mut f) = File::open(&p) else {
+            return false;
+        };
+        let mut hash = Sha256::new();
+        io::copy(&mut f, &mut hash).is_ok()
+            && hex::encode(hash.finalize()) == sha
+            && f.set_modified(SystemTime::now()).is_ok()
     }
 
     fn commit(&self, mut tmp: TempFile, sha: &str) -> Result<()> {
+        let dest = self.checked_path(sha)?;
         if let Some(f) = tmp.file.as_ref() {
             f.sync_all()
                 .map_err(|e| StoreError::io("fsync artifact", e))?;
         }
         let dir = self.dir.join(&sha[..2]);
         create_dir_private(&dir).map_err(|e| StoreError::io("create artifact dir", e))?;
-        fs::rename(&tmp.path, dir.join(sha)).map_err(|e| StoreError::io("rename artifact", e))?;
+        fs::rename(&tmp.path, dest).map_err(|e| StoreError::io("rename artifact", e))?;
         // Renamed: nothing left to clean up.
         drop(tmp.file.take());
         sync_dir(&dir);
@@ -201,7 +215,11 @@ impl ArtifactStore {
     /// The bytes of `sha`, or [`StoreError::NotFound`].
     pub fn get(&self, sha: &str) -> Result<Vec<u8>> {
         let p = self.checked_path(sha)?;
-        fs::read(&p).map_err(|e| not_found_or_io(e, sha))
+        let data = fs::read(&p).map_err(|e| not_found_or_io(e, sha))?;
+        if hex::encode(Sha256::digest(&data)) != sha {
+            return Err(StoreError::Invalid("artifact checksum mismatch".into()));
+        }
+        Ok(data)
     }
 
     /// Opens the blob `sha` for streaming reads ([`StoreError::NotFound`] if
@@ -364,23 +382,26 @@ impl ReadTx<'_> {
 }
 
 impl ReadTx<'_> {
-    /// Whether `sha256` appears in the data of a record of objective
-    /// `objective_id` (current or any revision) or in the log of one of its
-    /// attempts: the artifacts an agent of that objective may read.
+    /// Only typed references grant access. A digest quoted in a prompt,
+    /// arbitrary record data or prose must never confer permission.
     pub fn artifact_in_objective(&self, objective_id: &str, sha256: &str) -> Result<bool> {
-        if sha256.len() != 64 || !sha256.bytes().all(is_lower_hex) {
+        if !valid_sha(sha256) {
             return Ok(false);
         }
-        let pat = format!("%{sha256}%");
+        // Every record revision, including the current one, is immutable.
         for q in [
-            "SELECT EXISTS(SELECT 1 FROM records WHERE objective_id = ?1 AND data LIKE ?2)",
-            "SELECT EXISTS(SELECT 1 FROM revisions v JOIN records r ON r.id = v.record_id WHERE r.objective_id = ?1 AND v.data LIKE ?2)",
-            "SELECT EXISTS(SELECT 1 FROM attempts a JOIN jobs j ON j.id = a.job_id WHERE j.objective_id = ?1 AND a.log LIKE ?2)",
+            "SELECT EXISTS(SELECT 1 FROM revisions v JOIN records r ON r.id = v.record_id
+              WHERE r.objective_id = ?1 AND r.kind = 'candidate' AND json_extract(v.data, '$.build_log.sha256') = ?2)",
+            "SELECT EXISTS(SELECT 1 FROM revisions v JOIN records r ON r.id = v.record_id,
+              json_each(v.data, '$.artifacts') AS item WHERE r.objective_id = ?1 AND r.kind = 'evidence'
+              AND json_extract(item.value, '$.sha256') = ?2)",
+            "SELECT EXISTS(SELECT 1 FROM attempts a JOIN jobs j ON j.id = a.job_id
+              WHERE j.objective_id = ?1 AND json_extract(a.log, '$.sha256') = ?2)",
         ] {
             let found: bool = self
                 .conn
                 .prepare_cached(q)?
-                .query_row(rusqlite::params![objective_id, pat], |r| r.get(0))?;
+                .query_row(rusqlite::params![objective_id, sha256], |r| r.get(0))?;
             if found {
                 return Ok(true);
             }

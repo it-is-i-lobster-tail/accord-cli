@@ -345,18 +345,9 @@ fn completion_waits_for_the_verify_attempt_in_flight() {
         .expect("pass evidence");
     }
     let b = h.board();
-    assert_ne!(
-        b.readiness().0,
-        accord_core::record::Readiness::NotReady,
-        "the partial evidence covers every criterion"
-    );
-    let (st, od) = h.obj_state();
+    assert_eq!(b.readiness().0, accord_core::record::Readiness::NotReady);
+    let (st, _) = h.obj_state();
     assert_eq!(st, ObjectiveState::Active, "completed mid-verification");
-    assert!(
-        od.status_reason.contains(&c.attempt.id),
-        "reason names the attempt: {}",
-        od.status_reason
-    );
     assert_eq!(h.job(&v.id).state, JobState::Running);
     // The terminal report releases completion.
     rep(&mut h, &c.who, "done", vec![complete()]).expect("verify.complete");
@@ -365,11 +356,10 @@ fn completion_waits_for_the_verify_attempt_in_flight() {
     assert_eq!(h.obj_state().0, ObjectiveState::Completed);
 }
 
-/// An in-flight attempt that ends without its terminal report no longer
-/// holds completion back.
+/// A final report is mandatory even with complete evidence.
 #[test]
-fn completion_proceeds_when_the_verify_attempt_ends_without_reporting() {
-    let mut h = Harness::new("completion_proceeds_when_the_verify_attempt_ends_without_reporting");
+fn missing_verification_report_retries_without_repeating_evidence() {
+    let mut h = Harness::new("missing_verification_report");
     h.create(vec![]);
     let v = h.run_until(JobKind::Verify);
     let crits = h.crit_ids();
@@ -385,8 +375,12 @@ fn completion_proceeds_when_the_verify_attempt_ends_without_reporting() {
     }
     assert_eq!(h.obj_state().0, ObjectiveState::Active);
     h.finish(&c, OutcomeKind::Retry, "you did not submit a result", "");
+    assert_ne!(h.obj_state().0, ObjectiveState::Completed);
+    assert_eq!(h.job(&v.id).state, JobState::Queued);
+    assert_eq!(job_input(&h.job(&v.id))["criteria"], serde_json::json!([]));
+    let retry = h.claim(&v.id);
+    rep(&mut h, &retry.who, "retry-complete", vec![complete()]).unwrap();
     assert_eq!(h.obj_state().0, ObjectiveState::Completed);
-    assert_eq!(h.job(&v.id).state, JobState::Cancelled);
 }
 
 /// Crash recovery converges: an abandoned attempt's partial results are
@@ -414,9 +408,11 @@ fn abandoned_attempt_partial_results_converge() {
     )
     .expect("e2");
     h.finish(&c, OutcomeKind::Abandoned, "service restarted", "");
-    // Every criterion has current evidence: nothing is lacking, the queued
-    // job is no longer wanted and is cancelled, which releases its results.
-    assert_eq!(h.job(&v.id).state, JobState::Cancelled);
+    // Complete the report before routing deferred failures.
+    assert_eq!(h.job(&v.id).state, JobState::Queued);
+    let retry = h.claim(&v.id);
+    rep(&mut h, &retry.who, "retry-complete", vec![complete()]).unwrap();
+    h.finish(&retry, OutcomeKind::Succeeded, "", "");
     let b = h.board();
     assert_eq!(b.findings().len(), 1);
     assert_eq!(b.findings()[0].state, FindingState::Routed);
@@ -583,4 +579,75 @@ fn design_single_report_then_done() {
     h.finish(&c, OutcomeKind::Succeeded, "", "");
     h.run_all();
     assert_eq!(h.obj_state().0, ObjectiveState::Completed);
+}
+
+#[test]
+fn stale_reviewer_cannot_approve_the_replacement_commit() {
+    let mut h = Harness::new("review_replacement");
+    h.create(vec![]);
+    let first = h.run_until(JobKind::Review);
+    let stale = h.claim(&first.id);
+    let old = h.task_data(&first.subject_id).candidate_commit;
+    h.must_user(vec![challenge_change(
+        &h,
+        &first.subject_id,
+        &old,
+        "rework this",
+    )]);
+    let next = h.run_until(JobKind::Review);
+    assert_eq!(next.subject_id, first.subject_id);
+    assert_ne!(next.subject_rev, first.subject_rev);
+    assert_ne!(h.task_data(&first.subject_id).candidate_commit, old);
+    let forged = default_behavior(&mut h, &next);
+    let err = rep(&mut h, &stale.who, "stale-review", forged).unwrap_err();
+    assert!(
+        matches!(err.code, Code::Gate | Code::Unauthorized),
+        "{err:?}"
+    );
+    h.run_job(&next).unwrap();
+}
+
+#[test]
+fn optional_checks_still_require_a_final_report() {
+    let mut h = Harness::new("verify_optional_only");
+    h.create(vec![crit("Optional CSV check", false)]);
+    let job = h.run_until(JobKind::Verify);
+    let worker = h.claim(&job.id);
+    assert_eq!(
+        h.board().readiness().0,
+        accord_core::record::Readiness::NotReady
+    );
+    let receipt = rep(&mut h, &worker.who, "final", vec![complete()]).unwrap();
+    assert!(receipt.accepted);
+    assert!(
+        rep(&mut h, &worker.who, "final", vec![complete()])
+            .unwrap()
+            .replayed
+    );
+    assert_eq!(h.obj_state().0, ObjectiveState::Completed);
+}
+
+#[test]
+fn stale_criterion_rejects_both_evidence_and_final_report() {
+    let mut h = Harness::new("stale_checks");
+    h.create(vec![]);
+    let job = h.run_until(JobKind::Verify);
+    let worker = h.claim(&job.id);
+    let id = h.crit_ids()[0].clone();
+    h.must_user(vec![ch_id(
+        Op::CriterionUpdate,
+        &id,
+        &crit("new acceptance condition", true),
+    )]);
+    for (rid, change) in [
+        ("old-pass", evidence(&id, CheckResult::Pass)),
+        ("old-final", complete()),
+    ] {
+        let err = rep(&mut h, &worker.who, rid, vec![change]).unwrap_err();
+        assert!(
+            matches!(err.code, Code::Unauthorized | Code::Gate),
+            "{err:?}"
+        );
+    }
+    assert_ne!(h.obj_state().0, ObjectiveState::Completed);
 }

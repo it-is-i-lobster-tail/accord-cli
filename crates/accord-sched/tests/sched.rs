@@ -325,6 +325,9 @@ async fn full_objective_end_to_end() {
         fx.obj_state(&obj) == ObjectiveState::Completed
     })
     .await;
+    // Shutdown deliberately leaves active workers for restart recovery.
+    // Wait for the terminal attempt to finish log and worktree cleanup.
+    fx.sched.wait_idle().await;
     stop.cancel();
     h.await.unwrap();
 
@@ -446,7 +449,7 @@ async fn full_objective_end_to_end() {
         );
         assert_eq!(c.inv.access == Access::ReadOnly, ro, "{k} access");
         assert_eq!(c.inv.allow_network, k == JobKind::Research, "{k} network");
-        assert_eq!(c.inv.timeout, Duration::from_secs(60));
+        assert!(!c.inv.timeout.is_zero() && c.inv.timeout <= Duration::from_secs(60));
     }
     let v = fx.calls_of(JobKind::Verify);
     assert!(v[0].inv.system_prompt.contains(tools::RECORD_EVIDENCE.name));
@@ -696,7 +699,11 @@ async fn verify_runs_environment_setup() {
     assert_eq!(ev.data.environment, "staging");
     let vj = &fx.jobs_of(&bad, JobKind::Verify)[0];
     let a = &fx.attempts(&vj.id)[0];
-    assert!(a.error.contains("broken-setup"), "{}", a.error);
+    assert!(
+        a.error.contains("setup step") && !a.error.contains("broken-setup"),
+        "{}",
+        a.error
+    );
 }
 
 // ---------------------------------------------------------------- outcomes
@@ -1355,10 +1362,9 @@ fn tool_names_per_job_kind() {
 }
 
 /// The manager runs in its own reserved slot: it is claimed even when the
-/// global limit is reached, never more than one per objective, and it
-/// never takes a working agent's slot.
+/// global limit is reached. Other managers need ordinary capacity.
 #[tokio::test(flavor = "multi_thread")]
-async fn manager_has_a_reserved_slot_and_runs_once_per_objective() {
+async fn manager_has_one_reserved_slot_across_objectives() {
     let mut cfg = test_config();
     cfg.limits.max_concurrent_jobs = 1;
     let fx = Fx::with_config(cfg);
@@ -1367,13 +1373,13 @@ async fn manager_has_a_reserved_slot_and_runs_once_per_objective() {
     let obj = fx.create(None);
     assert_eq!(fx.sched.tick_once().await.unwrap(), 1, "research claimed");
     assert_eq!(fx.sched.running(), 1);
-    let ask = |q: &str| {
+    let ask = |objective: &str, q: &str| {
         fx.eng
             .report(
                 &Identity::User,
                 accord_core::ReportRequest {
                     request_id: format!("ask-{q}"),
-                    objective_id: obj.clone(),
+                    objective_id: objective.into(),
                     changes: vec![ch(
                         Op::ManagerAsk,
                         &accord_core::ops::ManagerAsk { question: q.into() },
@@ -1383,7 +1389,7 @@ async fn manager_has_a_reserved_slot_and_runs_once_per_objective() {
             )
             .expect("ask")
     };
-    ask("status?");
+    ask(&obj, "status?");
     assert_eq!(
         fx.sched.tick_once().await.unwrap(),
         1,
@@ -1398,12 +1404,90 @@ async fn manager_has_a_reserved_slot_and_runs_once_per_objective() {
         .collect();
     assert!(running.contains(&JobKind::Manage) && running.contains(&JobKind::Research));
     // A second request while the manager runs waits for the next run.
-    ask("and now?");
+    ask(&obj, "and now?");
+    let another = fx.create(None);
+    ask(&another, "what is blocked?");
     assert_eq!(
         fx.sched.tick_once().await.unwrap(),
         0,
-        "one manager at a time"
+        "only one manager can run above the ordinary limits"
     );
     g.open();
     fx.sched.wait_idle().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn live_worker_group_holds_its_slot_across_restart() {
+    use std::os::unix::process::CommandExt;
+    let fx = Fx::new();
+    let obj = fx.create(None);
+    let j = research_job(&fx, &obj);
+    let (attempt, _) = fx.crashed_claim(&j.id, "previous-instance", "session");
+    let logs = fx.dir.path().join("logs");
+    std::fs::create_dir_all(&logs).unwrap();
+    let mut child = std::process::Command::new("sleep")
+        .arg("20")
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    std::fs::write(
+        logs.join(format!("{}.pgid", attempt.id)),
+        child.id().to_string(),
+    )
+    .unwrap();
+    fx.sched.recover().await.unwrap();
+    assert_eq!(fx.attempts(&j.id)[0].state, AttemptState::Uncertain);
+    assert_eq!(fx.sched.tick_once().await.unwrap(), 0);
+    assert!(fx.all_calls().is_empty());
+    child.kill().unwrap();
+    child.wait().unwrap();
+    fx.sched.recover().await.unwrap();
+    assert_eq!(fx.attempts(&j.id)[0].state, AttemptState::Abandoned);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn changed_provider_launch_is_rejected_before_start() {
+    let fx = Fx::new();
+    let obj = fx.create(None);
+    let j = research_job(&fx, &obj);
+    fx.eng
+        .exec(|tx| Ok(tx.set_meta(&format!("engine.launch.{}", j.assignment_id), "different")?))
+        .unwrap();
+    fx.sched.tick_once().await.unwrap();
+    fx.sched.wait_idle().await;
+    assert!(fx.all_calls().is_empty());
+    assert_eq!(fx.job(&j.id).state, JobState::Failed);
+}
+
+#[test]
+fn verify_file_checks_are_scoped_to_the_candidate_checkout() {
+    let fx = Fx::new();
+    let inspector = fx.sched.inspector();
+    let ws = accord_core::WorkspaceRef {
+        objective_id: "obj_test".into(),
+        repo_path: fx.repo.to_string_lossy().into_owned(),
+        kind: JobKind::Verify,
+        subject_id: "cand_test".into(),
+        assignment_id: "asg_test".into(),
+    };
+    std::fs::write(fx.repo.join("original.txt"), "original").unwrap();
+    assert!(inspector.file_exists(&ws, "original.txt").is_err());
+    let dir = fx.dir.path().join("worktrees/obj_test/verify-cand_test");
+    std::fs::create_dir_all(&dir).unwrap();
+    // A directory with the expected name is insufficient. Only the
+    // approved repository's registered checkout can supply evidence.
+    assert!(inspector.file_exists(&ws, "original.txt").is_err());
+    common::git(
+        &fx.repo,
+        &["worktree", "add", "--detach", dir.to_str().unwrap(), "HEAD"],
+    );
+    std::fs::write(dir.join("verified.txt"), "tested").unwrap();
+    assert_eq!(
+        inspector.file_exists(&ws, "original.txt").unwrap(),
+        Some(false)
+    );
+    assert_eq!(
+        inspector.file_exists(&ws, "verified.txt").unwrap(),
+        Some(true)
+    );
 }

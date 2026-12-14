@@ -4,6 +4,7 @@
 //! claude -p --output-format json (--session-id U | --resume U)
 //!   [--model M] [--effort E] --append-system-prompt S
 //!   --permission-mode dontAsk --permission-prompts none
+//!   --setting-sources "" --settings '{"disableAllHooks":true}'
 //!   --mcp-config <private 0600 file> --strict-mcp-config
 //!   --allowedTools T... --disallowedTools T... [cfg.args] [inv.extra_args]
 //! ```
@@ -134,6 +135,10 @@ pub(crate) fn claude_args(cfg: &ProviderSpec, inv: &Invocation, mcp_config: &str
     a.extend(["--append-system-prompt".into(), system_prompt(inv)]);
     a.extend(
         [
+            "--setting-sources",
+            "",
+            "--settings",
+            r#"{"disableAllHooks":true}"#,
             "--permission-mode",
             "dontAsk",
             "--permission-prompts",
@@ -302,7 +307,11 @@ impl Provider for ClaudeProvider {
             .ok_or_else(|| ProviderError::Config("temp path is not UTF-8".into()))?
             .to_string();
         let defaults = BTreeMap::from([("ENABLE_TOOL_SEARCH".to_string(), "false".to_string())]);
-        let env = build_env(service_env(), &[&defaults, &self.cfg.env, &inv.env]);
+        let env = build_env(
+            &self.cfg.kind,
+            service_env(),
+            &[&defaults, &self.cfg.env, &inv.env],
+        );
         let token = inv.mcp.bearer_token.clone();
         let mut spec = ProcSpec::new(
             &self.cfg.binary,
@@ -349,8 +358,13 @@ impl Provider for ClaudeProvider {
         match cj {
             None if pr.exit_code != 0 => Err(ProviderError::Exit {
                 code: pr.exit_code,
+                message: crate::isolation_flag_hint(
+                    &stderr_tail,
+                    "Claude Code",
+                    &["--setting-sources", "--settings", "--strict-mcp-config"],
+                )
+                .unwrap_or_default(),
                 stderr_tail,
-                message: String::new(),
                 partial,
             }),
             Some(cj) if cj.is_error || pr.exit_code != 0 => {

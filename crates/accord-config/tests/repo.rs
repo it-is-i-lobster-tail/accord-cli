@@ -623,6 +623,89 @@ fn concurrent_saves_all_land() {
     );
 }
 
+#[test]
+fn concurrent_project_saves_across_processes() {
+    use std::io::{self, BufRead, BufReader, Read, Write};
+    use std::process::{Command, Stdio};
+
+    const REPO: &str = "ACCORD_CONFIG_TEST_PROCESS_REPO";
+    const PROJECT: &str = "ACCORD_CONFIG_TEST_PROCESS_PROJECT";
+    const READY: &str = "config writer ready";
+    let project = |name: &str| ProjectSpec {
+        name: name.to_owned(),
+        repo: format!("/src/{name}"),
+        plan: None,
+        selector: None,
+        notes: None,
+    };
+
+    if let Some(dir) = std::env::var_os(REPO) {
+        let repo = open(Path::new(&dir));
+        let name = std::env::var(PROJECT).unwrap();
+        println!("{READY}");
+        io::stdout().flush().unwrap();
+        io::stdin().read_exact(&mut [0]).unwrap();
+        let commit = repo
+            .save_project(&project(&name), &by(Actor::User))
+            .unwrap();
+        assert!(commit.changed && commit.outside_edits.is_none());
+        return;
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let repo = open(dir.path());
+    let exe = std::env::current_exe().unwrap();
+    let names = ["process-one", "process-two"];
+    let mut writers = names.map(|name| {
+        Command::new(&exe)
+            .args([
+                "--exact",
+                "concurrent_project_saves_across_processes",
+                "--nocapture",
+            ])
+            .env(REPO, dir.path())
+            .env(PROJECT, name)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap()
+    });
+    // Both processes have opened the repository before either can write.
+    for (name, writer) in names.iter().zip(&mut writers) {
+        assert!(
+            BufReader::new(writer.stdout.as_mut().unwrap())
+                .lines()
+                .any(|line| line.unwrap().ends_with(READY)),
+            "writer {name} did not reach the gate"
+        );
+    }
+    for writer in &mut writers {
+        writer.stdin.take().unwrap().write_all(b"g").unwrap();
+    }
+    for (name, writer) in names.iter().zip(writers) {
+        let result = writer.wait_with_output().unwrap();
+        assert!(
+            result.status.success(),
+            "writer {name}: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+    }
+
+    assert!(repo.sync().unwrap().is_none(), "unclean config checkout");
+    let history = repo.history(Some("projects.yaml"), 10).unwrap();
+    assert_eq!(history.len(), 2);
+    assert_eq!(count(&repo), 3);
+    assert_eq!(repo.list_projects().unwrap().len(), 2);
+    for name in names {
+        assert_eq!(repo.get_project(name).unwrap(), project(name));
+        assert!(history.iter().any(|commit| commit.subject
+            == format!("Add project {name} (by user)")
+            && commit.files == ["projects.yaml"]
+            && !commit.outside_edit));
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn permissions_are_private() {
@@ -718,4 +801,29 @@ fn reads_selector_projects_preview_and_loaded() {
     assert_eq!(r.list_profiles().len(), 2);
     assert!(ConfigRepo::guide().contains("Built-in plan files"));
     assert!(ConfigRepo::schemas().plan.contains("\"$schema\""));
+}
+
+#[test]
+fn plan_edits_compare_the_exact_file_and_renames_are_create_only() {
+    let d = tempfile::tempdir().unwrap();
+    let repo = open(d.path());
+    let edit = by(Actor::User);
+    let v1 = plan("one", None);
+    let v2 = format!("# edit\n{v1}");
+    repo.save_plan_checked("one", &v1, &edit, Some("")).unwrap();
+    let expected = accord_core::ids::sha256_hex(&v1);
+    repo.save_plan_checked("one", &v2, &edit, Some(&expected))
+        .unwrap();
+    let head = repo.head().unwrap();
+    for prior in ["", expected.as_str()] {
+        let err = repo
+            .save_plan_checked("one", &v1, &edit, Some(prior))
+            .unwrap_err();
+        assert_eq!(err.code, Code::Conflict);
+        assert_eq!(repo.head().unwrap(), head);
+    }
+    assert_eq!(
+        std::fs::read_to_string(d.path().join("config/plans/one.yaml")).unwrap(),
+        v2
+    );
 }

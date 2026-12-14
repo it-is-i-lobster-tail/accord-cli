@@ -203,10 +203,19 @@ fn ask_is_answered_while_workers_run_without_touching_any_attempt() {
     let mut e = new_env(sc);
     let crits = kv_criteria();
     let obj = e.start_objective("kv", &crit_args(&crits));
-    e.wait_until("the writer runs", LONG_WAIT, || {
-        e.jobs_of("implement")
+    // A terminal report can release the next job before the reporting
+    // process exits. Take the baseline after its ordinary exit, while the
+    // writer is held at the gate, so only a manager can change the counts.
+    e.wait_until("the writer is the only running job", LONG_WAIT, || {
+        let activity = e.activity();
+        let mut running = activity
+            .jobs
             .iter()
-            .any(|j| j.state.as_str() == "running")
+            .filter(|j| j.state.as_str() == "running");
+        running
+            .next()
+            .is_some_and(|j| j.kind.as_str() == "implement")
+            && running.next().is_none()
     });
     let snap_attempts = |e: &Env| {
         let act = e.activity();

@@ -29,6 +29,7 @@ impl Who {
 
 #[derive(Default)]
 pub struct Fake {
+    pub slow_started: tokio::sync::Notify,
     pub completed: std::sync::Mutex<Vec<String>>,
 }
 
@@ -78,6 +79,7 @@ impl ToolBackend for Fake {
             }
             "scalar" => Ok(json!(42)),
             "slow" => {
+                self.slow_started.notify_one();
                 tokio::time::sleep(Duration::from_millis(400)).await;
                 if let Ok(mut c) = self.completed.lock() {
                     c.push("slow".into());

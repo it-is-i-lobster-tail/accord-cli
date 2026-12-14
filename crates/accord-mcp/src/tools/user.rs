@@ -192,6 +192,12 @@ pub(crate) fn specs() -> Vec<Spec> {
                         integer_range("Max events (default 100, max 500).", 1, 500)
                     ),
                     (
+                        "important_only",
+                        super::schema::boolean(
+                            "Return current questions, approvals, failures, manager replies and objective transitions as identifiers. next_seq and more describe the raw page, even if no notifications matched."
+                        ),
+                    ),
+                    (
                         "wait_seconds",
                         integer_range(
                             "If there are no new events, wait up to this many seconds (max 50) for some before returning an empty page.",
@@ -1033,6 +1039,7 @@ fn events_request(ctx: &Ctx<'_>, a: &Args) -> EventsRequest {
         consumer,
         objective_id,
         after: a.int("after"),
+        important_only: a.bool("important_only").unwrap_or(false),
         limit: a.int("limit").unwrap_or(0),
     }
 }
@@ -1155,6 +1162,7 @@ fn utf8_prefix(b: &[u8], n: usize) -> String {
 }
 
 pub(crate) fn put_artifact(ctx: &Ctx<'_>, a: &Args) -> Result<Value, ToolError> {
+    use accord_core::service::MAX_UPLOAD_BYTES;
     let (content, default_type) = match (a.opt("content"), a.opt("content_base64")) {
         (Some(_), Some(_)) => return Err(bad_args("give content or content_base64, not both")),
         (Some(t), None) => (t.as_bytes().to_vec(), "text/plain; charset=utf-8"),
@@ -1164,6 +1172,11 @@ pub(crate) fn put_artifact(ctx: &Ctx<'_>, a: &Args) -> Result<Value, ToolError> 
         ),
         (None, None) => return Err(bad_args("give content (text) or content_base64")),
     };
+    if content.len() > MAX_UPLOAD_BYTES {
+        return Err(bad_args(format!(
+            "artifact exceeds {MAX_UPLOAD_BYTES} bytes"
+        )));
+    }
     let media_type = match a.trimmed("media_type") {
         m if m.is_empty() => default_type.to_owned(),
         m => m,

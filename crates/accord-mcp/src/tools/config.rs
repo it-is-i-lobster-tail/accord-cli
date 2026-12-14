@@ -441,7 +441,7 @@ fn locate(yaml: &str, problems: &mut Value) {
         if path.is_empty() {
             continue;
         }
-        if let Some((line, column)) = accord_ui::validate::locate(yaml, path) {
+        if let Some((line, column)) = accord_plan::source::locate(yaml, path) {
             obj.insert("line".into(), json!(line));
             obj.insert("column".into(), json!(column));
         }
@@ -490,7 +490,7 @@ fn required(args: &Args, k: &str) -> Result<String, ToolError> {
 
 /// The `name:` of plan YAML, if it parses.
 fn plan_name_of(yaml: &str) -> Option<String> {
-    accord_ui::validate::parse(yaml)
+    accord_plan::source::parse(yaml)
         .ok()?
         .get("name")?
         .as_str()

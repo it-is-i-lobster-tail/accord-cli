@@ -83,6 +83,20 @@ impl Scheduler {
     async fn reconcile(&self, a: Attempt) -> Result<()> {
         let eng = self.engine.clone();
         let layout = self.layout.clone();
+        let owner = layout.logs_dir().join(format!("{}.pgid", a.id));
+        // Uncertain attempts occupy the same workspace slot as a live
+        // claim. Never reuse it while a process from the old daemon lives.
+        let hold = owner.with_extension("interrupted");
+        if accord_provider::worker_group_present(&owner) {
+            if !hold.exists() {
+                std::fs::write(&hold, b"worker survived daemon restart").map_err(|e| {
+                    accord_core::Error::internal(format!("mark interrupted worker: {e}"))
+                })?;
+            }
+            return Ok(());
+        }
+        let survived = hold.exists();
+        let _ = std::fs::remove_file(owner);
         let decision = blocking(move || {
             let (job, task) = eng.query(|tx| {
                 let job = tx.get_job(&a.job_id)?;
@@ -108,22 +122,34 @@ impl Scheduler {
             out.log.clone_from(&a.log);
             let evidence = match &terminal {
                 Some(req) => format!("the attempt's terminal report {req} was accepted"),
+                None if survived && job.kind == JobKind::Implement => {
+                    out.kind = OutcomeKind::Failed;
+                    out.error="The previous worker survived a restart. Inspect the task checkout before authorizing a retry.".to_owned();
+                    out.error.clone()
+                }
                 None => {
                     out.kind = OutcomeKind::Abandoned;
-                    let ev = format!(
-                        "no terminal report was accepted; {}",
-                        observe_effects(
+                    let effects = match eng.authorized_repository(&job.objective_id) {
+                        Ok(repo) => observe_effects(
                             &layout,
+                            &repo,
                             job.kind,
                             &job.objective_id,
                             task.as_ref().map(|(id, b)| (id.as_str(), b.as_str())),
-                        )
-                    );
+                        ),
+                        Err(e) => {
+                            out.kind = OutcomeKind::Failed;
+                            e.message
+                        }
+                    };
+                    let ev = format!("no terminal report was accepted; {effects}");
                     out.error = format!("attempt reconciled as abandoned: {ev}");
                     ev
                 }
             };
-            let decision = if terminal.is_some() {
+            let decision = if out.kind == OutcomeKind::Failed {
+                "failed"
+            } else if terminal.is_some() {
                 "succeeded"
             } else {
                 "abandoned"
@@ -145,6 +171,7 @@ impl Scheduler {
             Ok(())
         });
         decision.await?;
+        let _ = std::fs::remove_file(hold);
         self.wake();
         Ok(())
     }

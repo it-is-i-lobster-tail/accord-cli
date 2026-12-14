@@ -6,19 +6,20 @@ use std::{
     sync::{Mutex, MutexGuard},
 };
 
+use accord_plan::{PlanEntry, PlanOrigin, SelectorSpec};
 use async_trait::async_trait;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use time::{Duration, OffsetDateTime, format_description::well_known::Rfc3339};
 
 use crate::{
+    PreviewLimits,
     backend::{BackendError, BackendResult, ConfigBackend},
     diff, schema,
     server::valid_name,
     types::{
-        ChangeNote, Commit, CommitDiff, Difficulty, Document, PhaseSummary, PlanSource,
-        PlanSummary, Preview, PreviewRequest, Problem, ProfileInfo, Saved, Schemas, Skill,
-        SkillSummary, Validation,
+        ChangeNote, Commit, CommitDiff, Document, PhaseSummary, PlanSource, PlanSummary, Preview,
+        PreviewRequest, Problem, ProfileInfo, Saved, Schemas, Skill, SkillSummary, Validation,
     },
     validate::{self, Context},
 };
@@ -132,7 +133,7 @@ impl Repo {
 
 /// An in-memory configuration repository: built-in plans, user files, a
 /// commit history (with fake earlier commits when seeded) and a profile list.
-/// Validation is a simplified version of Accord's (see [`crate::validate`]).
+/// Documents use the same plan validator and resolver as the daemon.
 #[derive(Debug)]
 pub struct MemoryBackend {
     builtins: BTreeMap<String, String>,
@@ -187,6 +188,7 @@ impl MemoryBackend {
             effort: Some(effort.into()),
         };
         vec![
+            p("claude", "anthropic", "claude-sonnet-4-5", "high"),
             p("claude-fast", "anthropic", "claude-haiku-4-5", "low"),
             p("claude-high", "anthropic", "claude-sonnet-4-5", "high"),
             p("claude-max", "anthropic", "claude-opus-4-5", "max"),
@@ -292,7 +294,11 @@ impl MemoryBackend {
 
     fn base_context(&self, tree: &Tree) -> Context {
         Context {
-            profiles: self.profiles.iter().map(|p| p.name.clone()).collect(),
+            profiles: self
+                .profiles
+                .iter()
+                .map(|p| (p.name.clone(), p.provider.clone()))
+                .collect(),
             skills: tree
                 .keys()
                 .filter_map(|k| {
@@ -301,46 +307,38 @@ impl MemoryBackend {
                         .map(str::to_owned)
                 })
                 .collect(),
-            plans: BTreeMap::new(),
+            ..Context::default()
         }
     }
 
-    /// Context with every valid plan's phase ids (for selector/projects).
+    /// Rebuild the library from the current tree, including invalid user overrides.
     fn full_context(&self, tree: &Tree) -> Context {
         let mut ctx = self.base_context(tree);
-        let mut plans = BTreeMap::new();
         for name in self.plan_names(tree) {
-            if let Some(yaml) = self.plan_yaml(tree, &name) {
-                let v = validate::validate_plan(yaml, &ctx);
-                if v.is_valid() {
-                    plans.insert(name, phase_summaries(v.parsed.as_ref()));
-                }
-            }
+            let path = plan_path(&name);
+            let (yaml, origin) = if let Some(yaml) = tree.get(&path) {
+                (
+                    yaml,
+                    PlanOrigin::User {
+                        path: path.into(),
+                        overrides_builtin: self.builtins.contains_key(&name),
+                    },
+                )
+            } else {
+                (&self.builtins[&name], PlanOrigin::Builtin)
+            };
+            ctx.plans
+                .insert(PlanEntry::from_yaml(&name, origin, yaml.clone(), &ctx));
         }
-        ctx.plans = plans
-            .into_iter()
-            .map(|(k, v)| (k, v.into_iter().map(|p| p.id).collect()))
-            .collect();
+        ctx.selector = tree
+            .get(SELECTOR)
+            .and_then(|text| SelectorSpec::from_yaml(text).ok())
+            .unwrap_or_default();
         ctx
     }
 
     fn validate_plan_named(&self, tree: &Tree, yaml: &str, file_name: Option<&str>) -> Validation {
-        let mut v = validate::validate_plan(yaml, &self.base_context(tree));
-        if let (Some(file_name), Some(parsed)) = (file_name, &v.parsed)
-            && let Some(name) = parsed.get("name").and_then(Value::as_str)
-            && name != file_name
-        {
-            let mut p = Problem::new(
-                "name",
-                format!("the name must equal the file name `{file_name}`"),
-            );
-            if let Some((l, c)) = validate::locate(yaml, "name") {
-                p.line = Some(l);
-                p.column = Some(c);
-            }
-            v.problems.push(p);
-        }
-        v
+        validate::validate_plan_named(yaml, &self.base_context(tree), file_name)
     }
 
     fn write(
@@ -498,53 +496,48 @@ impl ConfigBackend for MemoryBackend {
 
     async fn preview_plan(&self, req: PreviewRequest) -> BackendResult<Preview> {
         let tree = self.lock()?.tree.clone();
-        let yaml = match (&req.yaml, &req.name) {
-            (Some(y), _) => y.clone(),
-            (None, Some(n)) => self
-                .plan_yaml(&tree, n)
-                .ok_or_else(|| BackendError::NotFound(format!("no plan named {n}")))?
-                .to_owned(),
-            (None, None) => {
-                return Err(BackendError::BadRequest("give yaml or name".into()));
-            }
-        };
-        let v = self.validate_plan_named(&tree, &yaml, None);
-        let plan = str_field(v.parsed.as_ref(), "name");
-        let Some(parsed) = v.parsed.filter(|_| v.problems.is_empty()) else {
-            return Ok(Preview {
-                plan,
-                resolved: Vec::new(),
-                problems: v.problems,
+        let mut ctx = self.full_context(&tree);
+        let name = if let Some(yaml) = req.yaml {
+            let v = accord_plan::validate_plan_yaml(&yaml, None, &ctx);
+            let Some(spec) = v.value.filter(|_| v.problems.is_empty()) else {
+                return Ok(Preview {
+                    plan: str_field(validate::parse(&yaml).ok().as_ref(), "name"),
+                    resolved: Vec::new(),
+                    problems: validate::problems(&v.problems, Some(&yaml)),
+                });
+            };
+            let name = spec.name.clone();
+            ctx.plans.insert(PlanEntry {
+                name: name.clone(),
+                origin: PlanOrigin::User {
+                    path: plan_path(&name).into(),
+                    overrides_builtin: self.builtins.contains_key(&name),
+                },
+                yaml,
+                spec: Some(spec),
+                problems: Vec::new(),
             });
+            name
+        } else {
+            req.name
+                .ok_or_else(|| BackendError::BadRequest("give yaml or name".into()))?
         };
-        let phases = phase_summaries(Some(&parsed));
-        let mut problems = Vec::new();
-        for s in &req.skips {
-            if !phases.iter().any(|p| &p.id == s) {
-                problems.push(Problem::new(
-                    "skips",
-                    format!("the plan has no phase `{s}`"),
-                ));
-            }
+        let skips = (!req.skips.is_empty()).then_some(req.skips.as_slice());
+        let entries =
+            accord_plan::preview(&ctx.plans, &ctx.selector, &name, skips).map_err(|e| match e {
+                accord_plan::PlanError::UnknownPlan { .. } => BackendError::NotFound(e.to_string()),
+                accord_plan::PlanError::Invalid { problems, origin } => {
+                    Self::invalid(&origin, validate::problems(&problems, None))
+                }
+                _ => BackendError::Internal(e.to_string()),
+            })?;
+        Ok(PreviewLimits {
+            design: 3,
+            breakdown: 3,
+            review: 3,
+            correction: 3,
         }
-        if !phases.is_empty() && phases.iter().all(|p| req.skips.contains(&p.id)) {
-            problems.push(Problem::new(
-                "skips",
-                "skipping every phase leaves no plan to run",
-            ));
-        }
-        let levels: Vec<Difficulty> = match req.difficulty {
-            Some(d) => vec![d],
-            None => Difficulty::ALL.to_vec(),
-        };
-        Ok(Preview {
-            plan,
-            resolved: levels
-                .into_iter()
-                .map(|d| validate::resolve(&parsed, d, &req.skips))
-                .collect(),
-            problems,
-        })
+        .preview(name, &entries, req.difficulty))
     }
 
     async fn save_plan(&self, name: &str, yaml: &str, note: ChangeNote) -> BackendResult<Saved> {
@@ -560,9 +553,27 @@ impl ConfigBackend for MemoryBackend {
         } else {
             "Add"
         };
-        self.write(&note, format!("{verb} plan {name}"), |t| {
-            t.insert(path, yaml.to_owned());
-        })
+        let mut repo = self.lock()?;
+        if let Some(hash) = &note.expected_sha256 {
+            let actual = self
+                .plan_yaml(&repo.tree, name)
+                .map(|v| hex::encode(Sha256::digest(v)))
+                .unwrap_or_default();
+            if *hash != actual {
+                return Err(BackendError::Conflict(format!(
+                    "plan {name} changed or already exists; reload and review the latest version"
+                )));
+            }
+        }
+        let mut tree = repo.tree.clone();
+        tree.insert(path, yaml.to_owned());
+        let commit = repo.commit(
+            tree,
+            &author_of(&note),
+            &subject(&note, format!("{verb} plan {name}")),
+            now(),
+        );
+        Ok(Saved { commit })
     }
 
     async fn delete_plan(&self, name: &str, note: ChangeNote) -> BackendResult<Saved> {

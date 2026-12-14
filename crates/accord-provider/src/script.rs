@@ -135,7 +135,11 @@ impl Provider for ScriptProvider {
             (MCP_URL_ENV.to_string(), inv.mcp.url.clone()),
             (MCP_TOKEN_ENV.to_string(), token.clone()),
         ]);
-        let env = build_env(service_env(), &[&self.cfg.env, &inv.env, &ours]);
+        let env = build_env(
+            &self.cfg.kind,
+            service_env(),
+            &[&self.cfg.env, &inv.env, &ours],
+        );
         let args = self
             .cfg
             .args

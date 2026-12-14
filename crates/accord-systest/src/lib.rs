@@ -11,7 +11,7 @@
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use accord_mcp::{Client, ToolError};
@@ -19,66 +19,12 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 
-// ---------------------------------------------------------------- binaries
+mod binaries;
+pub use binaries::Bins;
 
-/// Paths of the binaries under test.
-#[derive(Debug, Clone)]
-pub struct Bins {
-    /// `accordd`.
-    pub accordd: PathBuf,
-    /// `accord`.
-    pub accord: PathBuf,
-    /// The fake worker (`accord-fakeworker`).
-    pub fakeworker: PathBuf,
-}
-
-/// The `target/debug` directory this test binary was built into.
-fn debug_dir() -> PathBuf {
-    let exe = std::env::current_exe().expect("current_exe");
-    // <target>/debug/deps/<test> -> <target>/debug
-    exe.parent()
-        .and_then(Path::parent)
-        .expect("target dir")
-        .to_path_buf()
-}
-
-/// Builds (once per test process) and locates `accordd`, `accord` and the
-/// fake worker.
+/// Return this suite's executable paths.
 pub fn bins() -> &'static Bins {
-    static BINS: OnceLock<Bins> = OnceLock::new();
-    BINS.get_or_init(|| {
-        let dir = debug_dir();
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-        let out =
-            std::process::Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()))
-                .args([
-                    "build",
-                    "-p",
-                    "accordd",
-                    "-p",
-                    "accord",
-                    "-p",
-                    "accord-systest",
-                    "--bins",
-                ])
-                .current_dir(&root)
-                .output()
-                .expect("run cargo build");
-        assert!(
-            out.status.success(),
-            "cargo build of accordd/accord failed:\n{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        let b = Bins {
-            accordd: dir.join("accordd"),
-            accord: dir.join("accord"),
-            fakeworker: dir.join("accord-fakeworker"),
-        };
-        for p in [&b.accordd, &b.accord, &b.fakeworker] {
-            assert!(p.exists(), "{} was not built", p.display());
-        }
-        b
-    })
+    binaries::binaries("accord-fakeworker")
 }
 
 // ---------------------------------------------------------------- sandbox
@@ -132,6 +78,15 @@ impl Sandbox {
         git(&dir, &["add", "-A"]);
         git(&dir, &["commit", "-q", "-m", "initial"]);
         dir
+    }
+
+    /// Create an explicitly approved fixture using the local owner CLI.
+    /// Use `repo()` instead to test untrusted paths or configuration alone.
+    pub async fn trusted_repo(&self, home: &Path) -> PathBuf {
+        let repo = self.repo();
+        let out = cli(home, &["trust", "grant", repo.to_str().unwrap()]).await;
+        assert_eq!(out.code, 0, "grant test repository: {}", out.stderr);
+        repo
     }
 
     /// A fresh directory (created).
@@ -211,16 +166,38 @@ pub fn process_alive(pid: u32) -> bool {
     if pid == 0 {
         return false;
     }
-    let Ok(s) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
-        return false;
-    };
-    match s.rfind(')') {
-        Some(i) => s[i + 1..]
-            .trim_start()
-            .chars()
-            .next()
-            .is_some_and(|c| c != 'Z' && c != 'X'),
-        None => true,
+    #[cfg(target_os = "macos")]
+    {
+        let output = std::process::Command::new("/bin/ps")
+            .args(["-p", &pid.to_string(), "-o", "stat="])
+            .output()
+            .expect("inspect worker");
+        assert!(
+            output.status.success()
+                || (output.status.code() == Some(1) && output.stderr.is_empty()),
+            "ps failed: {output:?}"
+        );
+        let status = String::from_utf8_lossy(&output.stdout);
+        !status.trim().is_empty() && !status.trim().starts_with('Z')
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let s = match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+            Ok(v) => v,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                assert!(std::path::Path::new("/proc/self/stat").exists());
+                return false;
+            }
+            Err(e) => panic!("inspect worker: {e}"),
+        };
+        match s.rfind(')') {
+            Some(i) => s[i + 1..]
+                .trim_start()
+                .chars()
+                .next()
+                .is_some_and(|c| c != 'Z' && c != 'X'),
+            None => true,
+        }
     }
 }
 
@@ -231,6 +208,7 @@ pub struct Daemon {
     /// The data directory.
     pub home: PathBuf,
     extra: Vec<String>,
+    env: std::collections::BTreeMap<String, String>,
     bind: String,
     log_path: PathBuf,
     child: Option<Child>,
@@ -240,9 +218,15 @@ impl Daemon {
     /// Starts `accordd --home <home> --bind 127.0.0.1:0 --tick 100ms
     /// <extra...>` and waits until it serves MCP.
     pub async fn start(home: &Path, extra: &[&str]) -> Daemon {
+        Self::start_with_env(home, extra, &[]).await
+    }
+
+    /// Set variables on this daemon alone, including after a restart.
+    pub async fn start_with_env(home: &Path, extra: &[&str], env: &[(&str, &str)]) -> Daemon {
         let mut d = Daemon {
             home: home.to_path_buf(),
             extra: extra.iter().map(|s| (*s).to_owned()).collect(),
+            env: env.iter().map(|&(k, v)| (k.into(), v.into())).collect(),
             bind: "127.0.0.1:0".into(),
             log_path: home.with_extension("log"),
             child: None,
@@ -267,6 +251,7 @@ impl Daemon {
             .args(["--tick", "100ms"])
             .args(&self.extra)
             .envs(git_env())
+            .envs(&self.env)
             .stdin(Stdio::null())
             .kill_on_drop(false);
         cmd
@@ -996,46 +981,97 @@ pub mod http {
         }
         s.write_all(req.as_bytes()).await.expect("write");
         let mut raw = Vec::new();
-        tokio::time::timeout(Duration::from_secs(20), s.read_to_end(&mut raw))
+        let read = tokio::time::timeout(Duration::from_secs(20), s.read_to_end(&mut raw))
             .await
-            .expect("response timed out")
-            .expect("read");
-        let text = String::from_utf8_lossy(&raw).into_owned();
-        let (head, body) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
-        let mut lines = head.lines();
-        let status = lines
-            .next()
-            .and_then(|l| l.split_whitespace().nth(1))
-            .and_then(|c| c.parse().ok())
-            .unwrap_or(0);
-        let headers = lines
-            .filter_map(|l| l.split_once(':'))
-            .map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim().to_owned()))
-            .collect();
+            .expect("response timed out");
+        let reset = match read {
+            Ok(_) => false,
+            Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => true,
+            Err(e) => panic!("read response: {e}"),
+        };
+        parse_response(method, &raw, reset)
+    }
+
+    fn parse_response(method: &str, mut raw: &[u8], reset: bool) -> Resp {
+        let (status, headers) = loop {
+            let end = raw
+                .windows(4)
+                .position(|bytes| bytes == b"\r\n\r\n")
+                .expect("incomplete HTTP response headers");
+            let mut lines = std::str::from_utf8(&raw[..end])
+                .expect("HTTP headers")
+                .lines();
+            let status = lines
+                .next()
+                .and_then(|line| line.strip_prefix("HTTP/1."))
+                .and_then(|line| line.split_whitespace().nth(1))
+                .and_then(|code| code.parse::<u16>().ok())
+                .expect("HTTP status");
+            raw = &raw[end + 4..];
+            if (100..200).contains(&status) && status != 101 {
+                continue;
+            }
+            let headers: Vec<_> = lines
+                .filter_map(|line| line.split_once(':'))
+                .map(|(key, value)| (key.trim().to_ascii_lowercase(), value.trim().to_owned()))
+                .collect();
+            break (status, headers);
+        };
+        let header = |key| {
+            headers
+                .iter()
+                .find(|(name, _)| name == key)
+                .map(|(_, value)| value.as_str())
+        };
+        // A server can send an early rejection and reset while the peer is
+        // still uploading. Only a complete, independently framed reply counts.
+        let body = if method == "HEAD" || matches!(status, 204 | 304) {
+            assert!(raw.is_empty(), "unexpected body for HTTP {status}");
+            Vec::new()
+        } else if header("transfer-encoding").is_some_and(|value| {
+            value
+                .rsplit(',')
+                .next()
+                .unwrap_or_default()
+                .trim()
+                .eq_ignore_ascii_case("chunked")
+        }) {
+            dechunk(raw).expect("incomplete chunked HTTP response")
+        } else if let Some(length) = header("content-length") {
+            assert_eq!(
+                raw.len(),
+                length.parse::<usize>().expect("HTTP Content-Length"),
+                "incomplete HTTP response body"
+            );
+            raw.to_vec()
+        } else {
+            assert!(
+                !reset,
+                "connection reset before a close-delimited response completed"
+            );
+            raw.to_vec()
+        };
         Resp {
             status,
             headers,
-            body: dechunk(body),
+            body: String::from_utf8_lossy(&body).into_owned(),
         }
     }
 
-    /// Decodes a chunked body if it looks chunked (hex size line first).
-    fn dechunk(body: &str) -> String {
-        let mut rest = body;
-        let mut out = String::new();
-        let mut any = false;
-        while let Some((size, tail)) = rest.split_once("\r\n") {
-            let Ok(n) = usize::from_str_radix(size.trim(), 16) else {
-                return if any { out } else { body.to_owned() };
-            };
-            any = true;
-            if n == 0 || tail.len() < n {
-                break;
+    fn dechunk(mut rest: &[u8]) -> Option<Vec<u8>> {
+        let mut body = Vec::new();
+        loop {
+            let end = rest.windows(2).position(|bytes| bytes == b"\r\n")?;
+            let line = std::str::from_utf8(&rest[..end]).ok()?;
+            let size = line.split(';').next()?.trim();
+            let size = usize::from_str_radix(size, 16).ok()?;
+            rest = &rest[end + 2..];
+            if size == 0 {
+                return (rest == b"\r\n" || rest.ends_with(b"\r\n\r\n")).then_some(body);
             }
-            out.push_str(&tail[..n]);
-            rest = tail[n..].trim_start_matches("\r\n");
+            body.extend_from_slice(rest.get(..size)?);
+            rest = rest.get(size..)?.strip_prefix(b"\r\n")?;
         }
-        if any { out } else { body.to_owned() }
     }
 
     /// POST of a JSON-RPC request to `/mcp` with the standard headers.
@@ -1059,6 +1095,34 @@ pub mod http {
         }
         headers.extend_from_slice(extra);
         request(addr, "POST", "/mcp", None, &headers, Some(&body)).await
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::parse_response;
+
+        #[test]
+        fn a_complete_rejection_after_continue_survives_a_reset() {
+            let prefix = b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 413 Payload Too Large\r\n";
+            for body in [
+                b"Content-Length: 7\r\n\r\nrefused".as_slice(),
+                b"Transfer-Encoding: chunked\r\n\r\n7\r\nrefused\r\n0\r\n\r\n".as_slice(),
+            ] {
+                let response = parse_response("POST", &[prefix.as_slice(), body].concat(), true);
+                assert_eq!(response.status, 413);
+                assert_eq!(response.body, "refused");
+            }
+        }
+
+        #[test]
+        #[should_panic(expected = "incomplete HTTP response body")]
+        fn a_reset_with_only_part_of_the_response_is_a_failure() {
+            parse_response(
+                "POST",
+                b"HTTP/1.1 413 Payload Too Large\r\nContent-Length: 7\r\n\r\nref",
+                true,
+            );
+        }
     }
 }
 

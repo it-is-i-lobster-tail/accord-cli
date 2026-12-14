@@ -226,6 +226,8 @@ impl Harness {
         let dir = tempfile::tempdir().expect("tempdir");
         let repo_dir = git_repo();
         let repo = repo_dir.path().join("repo").display().to_string();
+        accord_core::trust::grant(dir.path(), std::path::Path::new(&repo))
+            .expect("trust fixture repository");
         let clock = Arc::new(TickClock::new());
         let inspector = Arc::new(FixedInspector::new());
         let (store, eng) = open(dir.path(), &cfg, &clock, &inspector);

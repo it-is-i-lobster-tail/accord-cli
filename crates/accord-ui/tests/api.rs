@@ -357,7 +357,7 @@ async fn plans_list_get_validate_preview() {
     let r = call(&app, Method::GET, "/ui/api/plans/Bad%20Name", None).await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST);
 
-    let bad = "version: 1\nname: x\nagents:\n  a:\n    profile: claude-high\nphases:\n  - id: v\n    kind: verify\n    agent: b\n";
+    let bad = "version: 1\nname: x\nacceptance: evidence\nagents:\n  a:\n    profile: claude-high\nphases:\n  - id: v\n    kind: verify\n    agent: b\n";
     let r = call(
         &app,
         Method::POST,
@@ -381,7 +381,7 @@ async fn plans_list_get_validate_preview() {
         .iter()
         .find(|p| p["path"] == "phases[0].agent")
         .expect("agent problem");
-    assert_eq!(agent_problem["line"], 9);
+    assert_eq!(agent_problem["line"], 10);
 
     let r = call(
         &app,
@@ -428,12 +428,35 @@ async fn plans_list_get_validate_preview() {
 }
 
 #[tokio::test]
+async fn evidence_plan_preview_refuses_to_skip_verification() {
+    let app = app();
+    let r = call(
+        &app,
+        Method::POST,
+        "/ui/api/plans/preview",
+        Some(json!({"name": "standard", "difficulty": "medium", "skips": ["verify"]})),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK);
+    let preview = r.json();
+    assert_eq!(preview["resolved"], json!([]), "{preview}");
+    let problem = &preview["problems"][0];
+    assert_eq!(problem["path"], "skip_phases");
+    assert!(
+        problem["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("acceptance: evidence requires a verify phase")),
+        "{preview}"
+    );
+}
+
+#[tokio::test]
 async fn save_refuses_invalid_and_commits_valid() {
     let app = app();
     let before = call(&app, Method::GET, "/ui/api/history", None)
         .await
         .json();
-    let invalid = "version: 1\nname: mine\nphases: []\n";
+    let invalid = "version: 1\nname: mine\nacceptance: user\nphases: []\n";
     let r = call(
         &app,
         Method::PUT,
@@ -552,7 +575,7 @@ async fn selector_projects_skills_profiles_schema() {
         &app,
         Method::POST,
         "/ui/api/projects/validate",
-        Some(json!({"yaml": "version: 1\nprojects:\n  - name: a\n    plan: nope\n"})),
+        Some(json!({"yaml": "version: 1\nprojects:\n  - name: a\n    repo: relative/path\n    plan: nope\n"})),
     )
     .await;
     let paths: Vec<String> = r.json()["problems"]
@@ -589,8 +612,48 @@ async fn selector_projects_skills_profiles_schema() {
             .any(|p| p["name"] == "claude-high" && p["provider"] == "anthropic")
     );
     let schema = call(&app, Method::GET, "/ui/api/schema", None).await.json();
-    assert_eq!(schema["plan"]["title"], "Accord plan");
+    for (name, source) in [
+        ("plan", accord_plan::PLAN_SCHEMA),
+        ("selector", accord_plan::SELECTOR_SCHEMA),
+        ("projects", accord_plan::PROJECTS_SCHEMA),
+    ] {
+        assert_eq!(schema[name], serde_json::from_str::<Value>(source).unwrap());
+    }
     assert!(schema["guide"].as_str().expect("guide").contains("plan"));
+}
+
+#[tokio::test]
+async fn projects_validation_rejects_duplicate_normalized_repositories() {
+    let app = app();
+    let yaml = "version: 1\nprojects:\n  - name: first\n    repo: /src/example/\n  - name: second\n    repo: /src/other/../example\n";
+    let r = call(
+        &app,
+        Method::POST,
+        "/ui/api/projects/validate",
+        Some(json!({"yaml": yaml})),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK);
+    let v = r.json();
+    assert_eq!(v["parsed"]["projects"][1]["repo"], "/src/other/../example");
+    let problem = &v["problems"][0];
+    assert_eq!(problem["path"], "projects[1].repo");
+    assert_eq!(problem["line"], 6);
+    assert!(
+        problem["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("repeats projects[0]")),
+        "{v}"
+    );
+    let r = call(
+        &app,
+        Method::PUT,
+        "/ui/api/projects",
+        Some(json!({"yaml": yaml})),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(&r.json()["problems"][0], problem);
 }
 
 #[tokio::test]
@@ -807,7 +870,7 @@ async fn per_project_save_delete_status_and_agent_order() {
 #[tokio::test]
 async fn typed_data_in_preview_and_schema() {
     let app = app();
-    // Every demo plan is valid under the stub validator.
+    // The demo plans validate against the demo profiles and skills.
     let r = call(&app, Method::GET, "/ui/api/plans", None).await;
     for p in r.json().as_array().expect("array") {
         assert_eq!(p["valid"], true, "{p}");

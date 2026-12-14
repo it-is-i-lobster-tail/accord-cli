@@ -96,6 +96,8 @@ impl Env {
         let dir = tempfile::tempdir().expect("tempdir");
         let repo_dir = git_repo();
         let repo = repo_dir.path().join("repo").display().to_string();
+        accord_core::trust::grant(dir.path(), std::path::Path::new(&repo))
+            .expect("trust fixture repository");
         let clock: Arc<dyn Clock> = Arc::new(TickClock {
             inner: TestClock::new(time::macros::datetime!(2026-03-01 09:00:00 UTC)),
         });

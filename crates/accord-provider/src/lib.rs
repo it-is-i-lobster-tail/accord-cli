@@ -27,6 +27,7 @@ mod codex;
 mod process;
 mod script;
 
+pub use process::{run_setup, worker_group_present};
 pub use script::ScriptEnvelope;
 
 /// How to launch a provider CLI. Serde-compatible with Go's
@@ -197,6 +198,23 @@ impl ProviderError {
         let context = context.into();
         move |source| ProviderError::Io { context, source }
     }
+}
+
+/// Clarify parser errors from older CLIs that cannot isolate worker launches.
+fn isolation_flag_hint(stderr: &str, adapter: &str, options: &[&str]) -> Option<String> {
+    let unsupported = [
+        "unexpected argument",
+        "unknown option",
+        "unknown feature",
+        "unrecognized option",
+    ]
+    .iter()
+    .any(|part| stderr.to_ascii_lowercase().contains(part));
+    (unsupported && options.iter().any(|option| stderr.contains(option))).then(|| {
+        format!(
+            "Update {adapter} to a version that supports Accord's isolated worker configuration"
+        )
+    })
 }
 
 fn exit_display(code: i32, message: &str, stderr: &str) -> String {

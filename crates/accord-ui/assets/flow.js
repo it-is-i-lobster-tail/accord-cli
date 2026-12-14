@@ -210,7 +210,9 @@ export function flowTab() {
   function render() {
     if (!visible) return;
     const width = host.clientWidth || el.clientWidth || 480;
+    const focused = Array.from(host.querySelectorAll('.flow-node')).indexOf(document.activeElement);
     clear(host).append(renderFlow(getModel(), width - 2));
+    if (focused >= 0) host.querySelectorAll('.flow-node')[focused]?.focus({ preventScroll: true });
   }
   let ro = null;
   return (apiArg) => {
@@ -221,7 +223,7 @@ export function flowTab() {
         visible = true;
         render();
         if (!ro && typeof ResizeObserver !== 'undefined') {
-          let last = 0;
+          let last = host.clientWidth;
           ro = new ResizeObserver(() => { const w = host.clientWidth; if (visible && Math.abs(w - last) > 8) { last = w; render(); } });
           ro.observe(host);
         }

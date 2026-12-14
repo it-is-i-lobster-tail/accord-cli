@@ -36,6 +36,7 @@
 #[macro_use]
 mod strenum;
 
+pub mod client_token;
 pub mod config;
 pub mod duration;
 pub mod error;
@@ -45,8 +46,11 @@ pub mod json;
 pub mod ops;
 pub mod record;
 pub mod service;
+pub mod storage;
 pub mod timefmt;
 pub mod traits;
+pub mod trust;
+pub mod worker_tools;
 
 pub use config::Config;
 pub use duration::Duration;

@@ -142,7 +142,18 @@ async fn not_running_usage_and_offline_commands() {
         o.stdout
     );
     assert!(o.stdout.contains("com.accord.accordd"));
-    #[cfg(not(target_os = "macos"))]
+    let o = accord(
+        h,
+        &["service", "unit", "--accordd", "/opt/%h profile/accordd"],
+    )
+    .await;
+    assert_eq!(o.code, EXIT_OK, "{}", o.stderr);
+    assert!(
+        o.stdout
+            .contains(r#"ExecStart=:/usr/bin/env "/opt/%%h profile/accordd""#)
+    );
+    assert!(o.stdout.contains("WantedBy=default.target"));
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
         let o = accord(h, &["service", "status"]).await;
         assert_eq!(o.code, EXIT_ERROR);
@@ -157,6 +168,41 @@ async fn not_running_usage_and_offline_commands() {
     );
     assert!(v["claude_code"].as_str().expect("cc").ends_with(" mcp"));
     assert!(v["http"]["url"].is_null());
+    assert!(
+        v["codex"]
+            .as_str()
+            .expect("codex")
+            .starts_with("codex mcp add accord -- ")
+    );
+    assert_eq!(v["hermes"]["mcp_servers"]["accord"]["args"][2], "mcp");
+    assert!(v.get("windows_stdio").is_none());
+    let v = accord(
+        h,
+        &[
+            "connect",
+            "--wsl-distro",
+            "Debian Demo",
+            "--wsl-user",
+            "demo",
+        ],
+    )
+    .await
+    .json();
+    let entry = &v["windows_stdio"];
+    assert_eq!(entry["command"], "wsl.exe");
+    let args = entry["args"].as_array().expect("stdio arguments");
+    assert_eq!(
+        &args[..5],
+        &["--distribution", "Debian Demo", "--user", "demo", "--exec"]
+    );
+    assert_eq!(args[5], v["hermes"]["mcp_servers"]["accord"]["command"]);
+    assert_eq!(args[6], "--home");
+    assert_eq!(args[7], h.display().to_string());
+    assert_eq!(args[8], "mcp");
+    assert_ne!(
+        accord(h, &["connect", "--wsl-distro", "Debian"]).await.code,
+        EXIT_OK
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -166,6 +212,15 @@ async fn main_commands_end_to_end() {
     let (_repo_dir, repo) = git_repo();
     let (svc, ct) = start(h).await;
 
+    let health = accord(h, &["doctor"]).await.json();
+    assert_eq!(health["matching_service"], true);
+    assert_eq!(health["scheduler_on"], false);
+    assert!(!health.to_string().contains(h.to_str().unwrap()));
+    let refused = accord(h, &["doctor", "--repo", repo.to_str().unwrap()]).await;
+    assert_eq!(refused.code, EXIT_ERROR);
+    assert!(refused.stdout.contains("No valid repository grant"));
+    assert!(!refused.stdout.contains(repo.to_str().unwrap()));
+    assert!(accord_core::trust::require(h, &repo).is_err());
     let st = accord(h, &["status"]).await.json();
     assert_eq!(st["scheduler_on"], false);
     let o = accord(h, &["--pretty", "status"]).await;
@@ -186,6 +241,7 @@ async fn main_commands_end_to_end() {
 
     // objective create / list / show.
     let repo_s = repo.display().to_string();
+    accord(h, &["trust", "grant", &repo_s]).await.json();
     let created = accord(
         h,
         &[
@@ -515,6 +571,33 @@ async fn main_commands_end_to_end() {
         .json();
     let show = accord(h, &["objective", "show", &obj]).await.json();
     assert_eq!(show["record"]["state"], "paused");
+    let args = [
+        "events",
+        "--consumer",
+        "important-cli",
+        "--objective",
+        &obj,
+        "--important",
+    ];
+    let filtered = accord(h, &args).await.json();
+    let signals = filtered["events"].as_array().unwrap();
+    assert!(
+        signals
+            .iter()
+            .any(|e| e["payload"]["signal"] == "objective_status"
+                && e["payload"]["state"] == "paused")
+    );
+    assert!(!filtered.to_string().contains("lunch"));
+    assert_eq!(filtered["cursor"], 0);
+    let mut first = args.to_vec();
+    first.extend(["--limit", "1", "--ack"]);
+    let first = accord(h, &first).await;
+    assert_eq!(first.json()["events"], serde_json::json!([]));
+    assert!(first.stderr.contains("acknowledged through seq"));
+    assert_eq!(
+        accord(h, &args).await.json()["cursor"],
+        first.json()["next_seq"]
+    );
     accord(h, &["objective", "resume", &obj]).await.json();
     let page = accord(
         h,
@@ -670,4 +753,58 @@ async fn stale_endpoint_served_by_another_service_is_not_running() {
     assert_eq!(o.code, EXIT_OK, "{}", o.stderr);
     ct.cancel();
     svc.wait().await.expect("stop");
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn service_install_rejects_unusable_daemons_before_contacting_the_manager() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let log = dir.path().join("control-log");
+    for tool in ["launchctl", "systemctl", "id"] {
+        let path = dir.path().join(tool);
+        std::fs::write(
+            &path,
+            "#!/bin/sh\nprintf called >> \"$CONTROL_LOG\"\nexit 1\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let nonexec = dir.path().join("nonexec");
+    std::fs::write(&nonexec, b"not executable").unwrap();
+    std::fs::set_permissions(&nonexec, std::fs::Permissions::from_mode(0o600)).unwrap();
+    for bad in [dir.path().to_owned(), nonexec, dir.path().join("missing")] {
+        let out = Command::new(env!("CARGO_BIN_EXE_accord"))
+            .env_clear()
+            .env("HOME", dir.path())
+            .env("PATH", dir.path())
+            .env("CONTROL_LOG", &log)
+            .arg("--home")
+            .arg(&data)
+            .args(["service", "install", "--label", "test.invalid", "--accordd"])
+            .arg(bad)
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("accordd binary"));
+        assert!(!log.exists() && !data.exists());
+        assert!(!dir.path().join("Library").exists() && !dir.path().join(".config").exists());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn doctor_reports_available_bytes_without_creating_the_home_or_disclosing_paths() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("private-doctor-home");
+    let out = accord(&home, &["doctor"]).await;
+    assert!(out.json()["available_disk_bytes"].as_u64().is_some());
+    assert!(!out.stdout.contains(home.to_str().unwrap()) && !home.exists());
+    std::fs::create_dir(&home).unwrap();
+    std::os::unix::fs::symlink(dir.path(), home.join("artifacts")).unwrap();
+    let out = accord(&home, &["doctor"]).await;
+    assert_ne!(out.code, EXIT_OK);
+    let diagnostic: Value = serde_json::from_str(&out.stdout).unwrap();
+    assert!(diagnostic["available_disk_bytes"].is_null());
+    assert!(!out.stdout.contains(home.to_str().unwrap()));
 }

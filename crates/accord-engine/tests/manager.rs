@@ -4,6 +4,8 @@
 
 mod common;
 
+use std::sync::Barrier;
+
 use accord_core::ops::{
     ConsultAnswer, ManagerAnswer, ManagerApprove, ManagerAsk, ManagerGuide, ManagerNoteOp,
     ManagerReply, QuestionAsk,
@@ -12,9 +14,10 @@ use accord_core::record::{
     Answer, ConsultationState, Escalation, FindingState, ManagerRequestState, ObjectiveState,
     QuestionState, Ruling, TicketBlocks,
 };
-use accord_core::{Change, Code, Job, JobKind, JobState, Op, Persona};
+use accord_core::{Change, Code, Identity, Job, JobKind, JobState, Op, Persona, ReportRequest};
 use accord_engine::OutcomeKind;
 use common::*;
+use serde_json::json;
 
 /// The full plan with a `manager:` block appended.
 fn with_manager(h: &mut Harness, name: &str, block: &str) {
@@ -141,6 +144,200 @@ fn requests_are_batched_into_one_manage_job_at_a_time() {
     assert_eq!(next[0].assignment_id, first.assignment_id, "same session");
     h.run_job(&next[0]).expect("reply 2");
     assert_eq!(request_state(&h, &r2).0, ManagerRequestState::Answered);
+    assert!(live_manage(&h).is_empty());
+}
+
+#[test]
+fn concurrent_user_asks_get_separate_turns_from_each_other_and_background_work() {
+    let mut h = Harness::new("manager_concurrent_asks");
+    with_manager(
+        &mut h,
+        "concurrent-asks",
+        "manager:\n  max_turns: 4\n  can: [add_context, digest]\n",
+    );
+    h.create_with(vec![], Some("concurrent-asks"), None, None)
+        .expect("create");
+
+    let research = h.run_until(JobKind::Research);
+    let researcher = h.claim(&research.id);
+    let question = h
+        .report_as(&researcher.who, vec![agent_question(TicketBlocks::Nothing)])
+        .expect("open inbox item")
+        .records[0]
+        .id
+        .clone();
+    let one_manage_job = |h: &Harness| {
+        let mut jobs = live_manage(h);
+        assert_eq!(jobs.len(), 1, "one live manager job: {jobs:?}");
+        jobs.pop().unwrap()
+    };
+    let inbox_job = one_manage_job(&h);
+    let manager = h.claim(&inbox_job.id);
+    let brief = default_behavior(&mut h, &research);
+    h.report_as(&researcher.who, brief).expect("research brief");
+    h.finish(&researcher, OutcomeKind::Succeeded, "", "");
+
+    let questions = ["What passed?", "What is next?", "What is blocked?"];
+    let barrier = Barrier::new(questions.len());
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = questions
+            .into_iter()
+            .enumerate()
+            .map(|(index, question)| {
+                let (engine, objective, barrier) = (&h.eng, &h.obj, &barrier);
+                scope.spawn(move || {
+                    let request = ReportRequest {
+                        request_id: format!("concurrent-manager-ask-{index}"),
+                        objective_id: objective.clone(),
+                        changes: vec![ch(
+                            Op::ManagerAsk,
+                            &ManagerAsk {
+                                question: question.into(),
+                            },
+                        )],
+                        ..Default::default()
+                    };
+                    barrier.wait();
+                    let first = engine
+                        .report(&Identity::User, request.clone())
+                        .expect("ask");
+                    let replay = engine.report(&Identity::User, request).expect("repeat ask");
+                    assert!(replay.replayed);
+                    assert_eq!(replay.records, first.records);
+                })
+            })
+            .collect();
+        for handle in handles {
+            handle.join().expect("ask thread");
+        }
+    });
+
+    let b = h.board();
+    let requests = b.manager_requests();
+    assert_eq!(requests.len(), 5, "one inbox, one digest and three asks");
+    assert!(
+        requests
+            .iter()
+            .all(|r| r.state == ManagerRequestState::Pending)
+    );
+    let inbox = requests.iter().find(|r| r.data.trigger == "inbox").unwrap();
+    assert_eq!(inbox.data.refs, std::slice::from_ref(&question));
+    assert_eq!(job_input(&inbox_job)["requests"], json!([inbox.rec.id]));
+    let digest = requests
+        .iter()
+        .find(|r| r.data.trigger == "phase_done")
+        .unwrap();
+    assert_eq!(digest.data.refs, ["research"]);
+    let mut asks: Vec<_> = requests
+        .iter()
+        .filter(|r| r.data.trigger == "ask")
+        .collect();
+    asks.sort_by_key(|r| r.rec.created_at);
+    assert_eq!(asks.len(), 3);
+    assert_eq!(one_manage_job(&h).id, inbox_job.id);
+
+    let complete = |h: &Harness, claimed: &Claimed, answer: &str, mut changes: Vec<Change>| {
+        changes.push(ch(
+            Op::ManagerReply,
+            &ManagerReply {
+                answer: answer.into(),
+                based_on: vec![],
+            },
+        ));
+        let request = ReportRequest {
+            request_id: format!("manager-reply-{}", claimed.attempt.job_id),
+            objective_id: h.obj.clone(),
+            changes,
+            ..Default::default()
+        };
+        let first = h.eng.report(&claimed.who, request.clone()).expect("reply");
+        let replay = h.eng.report(&claimed.who, request).expect("repeat reply");
+        assert!(replay.replayed);
+        assert_eq!(replay.records, first.records);
+        h.finish(claimed, OutcomeKind::Succeeded, "", "");
+    };
+    let note = |kind: &str, target: &str, text: &str| {
+        ch(
+            Op::ManagerNote,
+            &ManagerNoteOp {
+                kind: kind.into(),
+                target: target.into(),
+                text: text.into(),
+                ..Default::default()
+            },
+        )
+    };
+    complete(
+        &h,
+        &manager,
+        "Inbox context added",
+        vec![note("context", &question, "Confirm the export separator.")],
+    );
+
+    let digest_job = one_manage_job(&h);
+    assert_eq!(job_input(&digest_job)["requests"], json!([digest.rec.id]));
+    let manager = h.claim(&digest_job.id);
+    complete(
+        &h,
+        &manager,
+        "Digest recorded",
+        vec![note(
+            "digest",
+            "research",
+            "The export requirements are documented.",
+        )],
+    );
+
+    for request in &asks[..2] {
+        let job = one_manage_job(&h);
+        assert_eq!(job_input(&job)["requests"], json!([request.rec.id]));
+        let manager = h.claim(&job.id);
+        let answer = format!("Answer to {}", request.data.question);
+        complete(&h, &manager, &answer, vec![]);
+        let b = h.board();
+        let answered = b.manager_request_by_id(&request.rec.id).unwrap();
+        assert_eq!(answered.state, ManagerRequestState::Answered);
+        assert_eq!(answered.data.answer, answer);
+        assert_eq!(answered.data.job_id, job.id);
+    }
+
+    let b = h.board();
+    let fallback = b.manager_request_by_id(&asks[2].rec.id).unwrap();
+    assert_eq!(fallback.state, ManagerRequestState::Failed);
+    assert!(fallback.data.failure.contains("max_turns"));
+    assert!(fallback.data.answer.is_empty());
+    assert!(fallback.data.job_id.is_empty());
+    assert!(live_manage(&h).is_empty());
+    assert_eq!(manage_jobs(&h).len(), 4);
+    assert_eq!(b.manager_requests().len(), 5);
+    for (kind, count) in [("reply", 4), ("context", 1), ("digest", 1)] {
+        assert_eq!(
+            b.manager_notes()
+                .iter()
+                .filter(|note| note.data.kind == kind)
+                .count(),
+            count
+        );
+    }
+}
+
+#[test]
+fn an_in_flight_legacy_batch_cannot_attribute_its_reply_to_individual_asks() {
+    let mut h = Harness::new("manager_legacy_batch");
+    h.create(vec![]);
+    let first = ask(&mut h, "What passed?");
+    let mut job = live_manage(&h).pop().unwrap();
+    let second = ask(&mut h, "What failed?");
+    job.input = Some(serde_json::json!({"requests": [first, second]}));
+    h.store.write(|tx| tx.update_job(&job)).unwrap();
+
+    h.run_job(&job).expect("legacy run completes");
+    for id in [first, second] {
+        let (state, answer, reason) = request_state(&h, &id);
+        assert_eq!(state, ManagerRequestState::Failed);
+        assert!(answer.is_empty());
+        assert!(reason.contains("individual answer"), "{reason}");
+    }
     assert!(live_manage(&h).is_empty());
 }
 

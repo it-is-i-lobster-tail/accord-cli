@@ -1,7 +1,7 @@
 //! The permission manager: who the caller is and what it may do.
 //!
 //! * [`authenticate`] turns a bearer token into an [`Identity`]: the user
-//!   token (compared in constant time), or an attempt token, which is valid
+//!   token, a current owner-issued MCP client credential, or an attempt token, which is valid
 //!   only while its attempt is `running`, its job `running` and its
 //!   assignment `active`. Anything else is `unauthorized`.
 //! * [`allowed_ops_for`] is the op set the MCP layer filters tools by: for
@@ -42,7 +42,8 @@ pub(crate) fn authenticate(inner: &Inner, bearer: Option<&str>) -> Result<Identi
         return Err(Error::unauthorized("missing bearer token"));
     }
     if !inner.user_token.is_empty()
-        && ids::token_matches(token, &ids::token_hash(&inner.user_token))
+        && (ids::token_matches(token, &ids::token_hash(&inner.user_token))
+            || accord_core::client_token::accepts(&inner.data_dir, token))
     {
         return Ok(Identity::User);
     }
@@ -177,18 +178,7 @@ pub fn allowed_ops_for(persona: Persona, kind: Option<JobKind>) -> Vec<Op> {
     }
 }
 
-/// The manager's ability-gated ops and the abilities that grant each
-/// (any of them).
-pub const MANAGER_ABILITY_OPS: &[(Op, &[&str])] = &[
-    (Op::ManagerAnswer, &["answer_from_record"]),
-    (Op::ManagerGuide, &["guide"]),
-    (Op::ManagerNote, &["add_context", "digest"]),
-    (
-        Op::ManagerApprove,
-        &["approve_interfaces", "approve_phases"],
-    ),
-    (Op::ConsultAnswer, &["rule_disputes"]),
-];
+pub use accord_core::worker_tools::MANAGER_ABILITY_OPS;
 
 /// Whether the plan's manager has an ability that grants `op`.
 pub fn manager_may(plan: Option<&accord_plan::ResolvedPlan>, op: Op) -> bool {
@@ -384,6 +374,9 @@ pub(crate) fn check_approval(
     target_kind: Kind,
     target_id: &str,
 ) -> Result<()> {
+    let separate = |author: &str, id: &str, checker: &Assignment| {
+        crate::persona::historically_independent(b, author, id, checker)
+    };
     let independent_in = |p: Option<&accord_plan::ResolvedPhase>| {
         !cfg.allow_same_provider
             && p.and_then(|p| p.check.as_ref())
@@ -404,7 +397,7 @@ pub(crate) fn check_approval(
                 for a in b.approvals_for(target_id) {
                     if a.data.persona == Persona::Architect
                         && !a.data.provider.is_empty()
-                        && a.data.provider == asg.provider
+                        && !separate(&a.data.provider, &a.data.assignment_id, asg)
                     {
                         return Err(Error::forbidden(format!(
                             "the challenger must use a different provider than the architect ({})",
@@ -420,6 +413,19 @@ pub(crate) fn check_approval(
                     "plan verdicts are the architect's (or yours)",
                 ));
             }
+            if persona == Persona::Architect
+                && independent(accord_plan::PhaseKind::Breakdown)
+                && let (Some(asg), Some(planner)) = (
+                    asg,
+                    active_assignment(b, Persona::Planner, &b.objective().id),
+                )
+                && !separate(&planner.provider, &planner.id, asg)
+            {
+                return Err(Error::forbidden(format!(
+                    "the plan checker must use a different provider than the planner ({})",
+                    planner.provider
+                )));
+            }
         }
         Kind::Task => {
             if persona == Persona::Reviewer {
@@ -432,7 +438,7 @@ pub(crate) fn check_approval(
                 if independent_in(phase)
                     && let (Some(asg), Some(imp)) =
                         (asg, active_assignment(b, Persona::Implementer, target_id))
-                    && imp.provider == asg.provider
+                    && !separate(&imp.provider, &imp.id, asg)
                 {
                     return Err(Error::forbidden(format!(
                         "the reviewer must use a different provider than the implementer ({})",
@@ -461,7 +467,7 @@ pub(crate) fn check_approval(
                 if independent_in(phase)
                     && let (Some(asg), Some(author)) =
                         (asg, active_assignment(b, Persona::Author, &subject))
-                    && author.provider == asg.provider
+                    && !separate(&author.provider, &author.id, asg)
                 {
                     return Err(Error::forbidden(format!(
                         "the checker must use a different provider than the author ({})",
@@ -484,6 +490,23 @@ pub(crate) fn check_approval(
                 "records of kind {other} cannot be approved"
             )));
         }
+    }
+    Ok(())
+}
+
+/// Revalidate a checker queued under an earlier plan or service configuration
+/// before launching it. Approval submission checks the same policy again.
+pub fn check_checker_job(
+    b: &Board,
+    cfg: &Config,
+    job: &accord_core::Job,
+    asg: &Assignment,
+) -> Result<()> {
+    if crate::plan::is_checker(job.kind) {
+        let target = b
+            .record(&job.subject_id)
+            .ok_or_else(|| Error::gate("checker job has no current target"))?;
+        check_approval(b, cfg, asg.persona, Some(asg), target.kind, &target.id)?;
     }
     Ok(())
 }

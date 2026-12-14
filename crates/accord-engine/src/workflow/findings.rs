@@ -67,7 +67,7 @@ fn custom_target<'b>(b: &'b Board, f: &Finding) -> Option<&'b accord_plan::Resol
 }
 
 /// The commit a corrective task builds on: the commit of the candidate the
-/// finding was found on, else the newest built / build_failed candidate's,
+/// finding was found on, else the newest non-superseded candidate's,
 /// else `""` (the executor then starts from the base branch head).
 pub(crate) fn correction_base(b: &Board, candidate_id: &str) -> String {
     if let Some(c) = b.candidate_by_id(candidate_id)
@@ -78,10 +78,7 @@ pub(crate) fn correction_base(b: &Board, candidate_id: &str) -> String {
     b.candidates()
         .iter()
         .rev()
-        .find(|c| {
-            matches!(c.state, CandidateState::Built | CandidateState::BuildFailed)
-                && !c.data.commit.is_empty()
-        })
+        .find(|c| c.state != CandidateState::Superseded && !c.data.commit.is_empty())
         .map(|c| c.data.commit.clone())
         .unwrap_or_default()
 }

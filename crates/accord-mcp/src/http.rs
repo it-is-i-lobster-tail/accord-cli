@@ -37,7 +37,7 @@ pub struct HttpOptions {
     /// loopback `http://` origins. Requests without `Origin` (CLI clients)
     /// are always accepted; any other `Origin` is refused with 403.
     pub allowed_origins: Vec<String>,
-    /// Permit a non-loopback `bind` (not recommended; put a tunnel in front).
+    /// Reserved for embedded servers. The Accord daemon stays on loopback.
     pub allow_non_loopback: bool,
     /// After `shutdown` is cancelled, in-flight requests get this long to
     /// finish before their responses are cut off (default 10s).
@@ -82,7 +82,7 @@ pub struct BoundServer {
 #[derive(Debug, thiserror::Error)]
 pub enum ServeError {
     #[error(
-        "refusing to listen on non-loopback address {0}; bind 127.0.0.1 and put an HTTPS tunnel in front for remote access"
+        "refusing to listen on non-loopback address {0}. Bind 127.0.0.1 and use the local harness for remote sessions"
     )]
     NonLoopback(SocketAddr),
     #[error("invalid endpoint path {0:?}: must start with '/'")]

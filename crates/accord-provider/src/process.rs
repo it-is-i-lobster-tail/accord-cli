@@ -56,34 +56,82 @@ const PASS_ENV: &[&str] = &[
     "NODE_EXTRA_CA_CERTS",
 ];
 
-/// Prefixes of provider auth/config variables copied from the service's
-/// environment.
-const PASS_ENV_PREFIXES: &[&str] = &["LC_", "ANTHROPIC_", "CLAUDE_", "OPENAI_", "CODEX_"];
-
-/// Variables that match a prefix above but describe the parent process
-/// (e.g. accordd itself running under Claude Code) and must not leak.
-const DROP_ENV: &[&str] = &["CLAUDE_CODE_ENTRYPOINT", "CLAUDECODE"];
-
-fn env_allowed(k: &str) -> bool {
-    !DROP_ENV.contains(&k)
-        && (PASS_ENV.contains(&k) || PASS_ENV_PREFIXES.iter().any(|p| k.starts_with(p)))
-}
+// Preserve ordinary login/session lookup for the selected adapter. Other
+// configuration, including custom auth for third-party model endpoints,
+// belongs in the operator's explicit provider environment.
+const CODEX_ENV: &[&str] = &[
+    "CODEX_HOME",
+    "CODEX_API_KEY",
+    "OPENAI_API_KEY",
+    "OPENAI_BASE_URL",
+    "OPENAI_ORGANIZATION",
+    "OPENAI_PROJECT",
+];
+const CLAUDE_ENV: &[&str] = &[
+    "CLAUDE_CONFIG_DIR",
+    "CLAUDE_CODE_OAUTH_TOKEN",
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_AUTH_TOKEN",
+    "ANTHROPIC_BASE_URL",
+];
 
 /// The scrubbed environment: allowlisted `base` variables, then `layers`
 /// (later wins). Values are never logged.
 pub(crate) fn build_env<I>(
+    kind: &str,
     base: I,
     layers: &[&BTreeMap<String, String>],
 ) -> BTreeMap<String, String>
 where
     I: IntoIterator<Item = (String, String)>,
 {
-    let mut m: BTreeMap<String, String> =
-        base.into_iter().filter(|(k, _)| env_allowed(k)).collect();
+    let adapter = match kind {
+        "codex" => CODEX_ENV,
+        "claude" => CLAUDE_ENV,
+        _ => &[],
+    };
+    let mut m: BTreeMap<_, _> = base
+        .into_iter()
+        .filter(|(key, _)| {
+            key.starts_with("LC_")
+                || PASS_ENV.contains(&key.as_str())
+                || adapter.contains(&key.as_str())
+        })
+        .collect();
     for l in layers {
         for (k, v) in l.iter() {
             m.insert(k.clone(), v.clone());
         }
+    }
+    // Model traffic can use a configured proxy. The worker's MCP client
+    // must reach the local daemon directly, including after session resume.
+    if [
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+    ]
+    .iter()
+    .any(|k| m.contains_key(*k))
+    {
+        let mut bypass = Vec::new();
+        for entry in ["NO_PROXY", "no_proxy"]
+            .iter()
+            .filter_map(|k| m.get(*k))
+            .flat_map(|v| v.split(','))
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .chain(["127.0.0.1", "localhost", "::1"])
+        {
+            if !bypass.contains(&entry) {
+                bypass.push(entry);
+            }
+        }
+        let bypass = bypass.join(",");
+        m.insert("NO_PROXY".to_owned(), bypass.clone());
+        m.insert("no_proxy".to_owned(), bypass);
     }
     m
 }
@@ -101,6 +149,8 @@ pub(crate) struct ProcSpec {
     pub dir: PathBuf,
     pub env: BTreeMap<String, String>,
     pub stdin: Vec<u8>,
+    pub owner: Option<PathBuf>,
+    pub discard_output: bool,
     /// Empty: no log.
     pub log_path: PathBuf,
     /// Zero: none.
@@ -121,6 +171,8 @@ impl ProcSpec {
             dir: dir.to_path_buf(),
             env,
             stdin: Vec::new(),
+            owner: None,
+            discard_output: false,
             log_path: PathBuf::new(),
             timeout: Duration::ZERO,
             secrets: Vec::new(),
@@ -213,6 +265,59 @@ fn open_log(path: &Path) -> Result<File, ProviderError> {
     Ok(f)
 }
 
+/// Treat unknown ownership conservatively. Never signal a recycled process ID.
+pub fn worker_group_present(path: &Path) -> bool {
+    let s = match std::fs::read_to_string(path) {
+        Ok(s) => s,
+        Err(e) => return e.kind() != std::io::ErrorKind::NotFound,
+    };
+    let Ok(pid) = s.trim().parse::<i32>() else {
+        return true;
+    };
+    pid <= 1
+        || !matches!(
+            killpg(Pid::from_raw(pid), None),
+            Err(nix::errno::Errno::ESRCH)
+        )
+}
+
+/// Setup uses the worker deadline and process group handling. No command
+/// text or output is relayed to a model or retained in the attempt log.
+pub async fn run_setup(
+    dir: &Path,
+    owner: &Path,
+    commands: &[String],
+    env: &BTreeMap<String, String>,
+    timeout: Duration,
+    cancel: &CancellationToken,
+) -> Result<(), String> {
+    let start = Instant::now();
+    for (index, line) in commands.iter().enumerate() {
+        let mut clean: BTreeMap<_, _> = service_env()
+            .filter(|(k, _)| matches!(k.as_str(), "PATH" | "HOME" | "TMPDIR" | "LANG" | "USER"))
+            .collect();
+        clean.extend(env.clone());
+        let mut spec = ProcSpec::new("/bin/sh", vec!["-c".into(), line.clone()], dir, clean);
+        spec.owner = Some(owner.to_owned());
+        spec.discard_output = true;
+        spec.timeout = timeout.saturating_sub(start.elapsed());
+        if spec.timeout.is_zero() {
+            return Err("setup timed out".into());
+        }
+        let (out, end) = run_process(spec, cancel)
+            .await
+            .map_err(|_| format!("setup step {} failed to run", index + 1))?;
+        if end != ProcEnd::Exited || out.exit_code != 0 {
+            return Err(format!(
+                "setup step {} failed ({end:?}, exit {})",
+                index + 1,
+                out.exit_code
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Kills the whole process group if the run future is dropped early.
 struct GroupGuard(Option<Pid>);
 
@@ -246,7 +351,20 @@ pub(crate) async fn run_process(
         .map(|s| s.as_bytes().to_vec())
         .collect();
 
-    let mut cmd = Command::new(&bin);
+    // Keep the child behind a one-byte handshake until its process group
+    // has been recorded. If the daemon dies before release, read sees EOF.
+    let owner = spec.owner.clone().or_else(|| {
+        (!spec.log_path.as_os_str().is_empty()).then(|| spec.log_path.with_extension("pgid"))
+    });
+    let mut cmd = if owner.is_some() {
+        let mut command = Command::new("/bin/sh");
+        command
+            .args(["-c", r#"read -r ready && exec "$@""#, "accord-worker"])
+            .arg(&bin);
+        command
+    } else {
+        Command::new(&bin)
+    };
     cmd.args(&spec.args)
         .current_dir(&spec.dir)
         .env_clear()
@@ -276,6 +394,27 @@ pub(crate) async fn run_process(
         .map(Pid::from_raw);
     let _guard = GroupGuard(pgid);
 
+    if let Some(path) = owner.as_ref() {
+        let id =
+            pgid.ok_or_else(|| ProviderError::Config("missing worker process group".into()))?;
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .mode(0o600)
+            .open(path)
+            .map_err(ProviderError::io("create worker owner"))?;
+        writeln!(file, "{id}")
+            .and_then(|()| file.sync_all())
+            .map_err(ProviderError::io("persist worker owner"))?;
+        child
+            .stdin
+            .as_mut()
+            .expect("piped stdin")
+            .write_all(b"1\n")
+            .await
+            .map_err(ProviderError::io("start worker"))?;
+    }
     let stdin_task = child.stdin.take().map(|mut w| {
         let data = std::mem::take(&mut spec.stdin);
         tokio::spawn(async move {
@@ -286,7 +425,7 @@ pub(crate) async fn run_process(
     });
     let out_sink = Arc::new(Mutex::new(Sink {
         log: RedactingWriter::new(log.clone(), secrets.clone()),
-        head: Some(BoundedBuffer::new(MAX_STDOUT_CAPTURE)),
+        head: (!spec.discard_output).then(|| BoundedBuffer::new(MAX_STDOUT_CAPTURE)),
         tail: None,
         lines: spec
             .on_line
@@ -296,7 +435,7 @@ pub(crate) async fn run_process(
     let err_sink = Arc::new(Mutex::new(Sink {
         log: RedactingWriter::new(log, secrets),
         head: None,
-        tail: Some(TailBuffer::new(MAX_STDERR_TAIL)),
+        tail: (!spec.discard_output).then(|| TailBuffer::new(MAX_STDERR_TAIL)),
         lines: None,
     }));
     let out_task = child
@@ -354,6 +493,9 @@ pub(crate) async fn run_process(
         t.abort();
     }
     let status = status.map_err(ProviderError::io("wait"))?;
+    if let Some(path) = owner {
+        let _ = std::fs::remove_file(path);
+    }
 
     let mut res = ProcResult {
         exit_code: status.code().unwrap_or(-1),
@@ -633,6 +775,44 @@ impl LineWriter {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn setup_is_bounded_and_reports_no_commands_or_output() {
+        let tmp = tempfile::tempdir().unwrap();
+        let marker = tmp.path().join("owner");
+        for cancel_early in [false, true] {
+            let cancel = CancellationToken::new();
+            let signal = cancel.clone();
+            let trigger = tokio::spawn(async move {
+                if cancel_early {
+                    tokio::time::sleep(Duration::from_millis(70)).await;
+                    signal.cancel();
+                }
+            });
+            let deadline = Duration::from_millis(if cancel_early { 5_000 } else { 130 });
+            let message = run_setup(
+                tmp.path(),
+                &marker,
+                &["echo private-data >&2; sleep 20".to_owned()],
+                &BTreeMap::new(),
+                deadline,
+                &cancel,
+            )
+            .await
+            .unwrap_err();
+            trigger.await.unwrap();
+            assert!(!message.contains("private-data"));
+            assert!(
+                message.contains(if cancel_early {
+                    "Cancelled"
+                } else {
+                    "TimedOut"
+                }),
+                "{message}"
+            );
+            assert!(!marker.exists());
+        }
+    }
+
     #[test]
     fn buffers() {
         let mut b = BoundedBuffer::new(5);
@@ -675,9 +855,13 @@ mod tests {
             "CLAUDE_CONFIG_DIR=/c",
             "LC_ALL=C",
             "CODEX_HOME=/h",
+            "CODEX_REMOTE_ENDPOINT=unused",
+            "CLAUDE_CODE_PLUGIN_SEED_DIR=unused",
             "ANTHROPIC_API_KEY=k",
             "OPENAI_API_KEY=o",
             "HTTPS_PROXY=http://p",
+            "NO_PROXY=local.lan, localhost",
+            "no_proxy=local.lan,other.lan",
             "NODE_EXTRA_CA_CERTS=/ca",
             "ACCORD_MCP_TOKEN=leak",
         ]
@@ -690,22 +874,27 @@ mod tests {
             ("A".to_string(), "2".to_string()),
             ("PATH".to_string(), "/usr/bin".to_string()),
         ]);
-        let env = build_env(base, &[&l1, &l2]);
-        let got: Vec<String> = env.iter().map(|(k, v)| format!("{k}={v}")).collect();
-        assert_eq!(
-            got,
-            [
-                "A=2",
-                "ANTHROPIC_API_KEY=k",
-                "CLAUDE_CONFIG_DIR=/c",
-                "CODEX_HOME=/h",
-                "HTTPS_PROXY=http://p",
-                "LC_ALL=C",
-                "NODE_EXTRA_CA_CERTS=/ca",
-                "OPENAI_API_KEY=o",
-                "PATH=/usr/bin",
-            ]
-        );
+        for (kind, allowed) in [
+            ("codex", &["CODEX_HOME", "OPENAI_API_KEY"][..]),
+            ("claude", &["CLAUDE_CONFIG_DIR", "ANTHROPIC_API_KEY"][..]),
+            ("script", &[][..]),
+        ] {
+            let env = build_env(kind, base.clone(), &[&l1, &l2]);
+            assert_eq!(env["A"], "2");
+            assert_eq!(env["PATH"], "/usr/bin");
+            assert_eq!(env["LC_ALL"], "C");
+            assert_eq!(env["HTTPS_PROXY"], "http://p");
+            assert_eq!(env["NODE_EXTRA_CA_CERTS"], "/ca");
+            assert_eq!(
+                env["NO_PROXY"],
+                "local.lan,localhost,other.lan,127.0.0.1,::1"
+            );
+            assert_eq!(env["NO_PROXY"], env["no_proxy"]);
+            assert_eq!(env.len(), 7 + allowed.len());
+            for key in allowed {
+                assert!(env.contains_key(*key));
+            }
+        }
     }
 
     #[test]

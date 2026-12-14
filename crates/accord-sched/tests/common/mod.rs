@@ -654,6 +654,7 @@ impl Fx {
         git(&repo, &["add", "-A"]);
         git(&repo, &["commit", "-q", "-m", "init"]);
         let base = git(&repo, &["rev-parse", "HEAD"]);
+        accord_core::trust::grant(dir.path(), &repo).expect("trust fixture repository");
         let clock = Arc::new(TickClock::new());
         let clk: Arc<dyn Clock> = clock.clone();
         let store = Store::open(dir.path(), clk.clone()).unwrap();

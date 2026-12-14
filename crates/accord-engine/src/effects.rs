@@ -1,0 +1,277 @@
+//! Git work cannot participate in a SQLite transaction. Run the command up
+//! to the point where it needs Git, roll back the preview, journal the
+//! operation, release the writer and execute it. Re-evaluate the *same*
+//! command (including authentication and expected revisions) with the result.
+//! Only the accepting transaction removes the journal entry.
+use crate::{AttemptOutcome, Committed, Engine, Inner, SavePlan};
+use accord_core::{
+    Error, Identity, IntegrationOutcome, IntegrationRequest, ObservedCommit, ReportRequest, Result,
+};
+use accord_store::WriteTx;
+use serde::{Deserialize, Serialize};
+use std::{
+    cell::RefCell,
+    collections::HashMap,
+    rc::Rc,
+    sync::{Arc, Mutex, PoisonError, Weak},
+};
+
+pub(crate) type Locks = Mutex<HashMap<String, Weak<Mutex<()>>>>;
+
+#[derive(Clone, Serialize, Deserialize, PartialEq)]
+pub(crate) enum Action {
+    Report(Identity, ReportRequest),
+    Finish(AttemptOutcome),
+}
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+enum Work {
+    Observe(String, Option<(String, i64)>),
+    Merge(IntegrationRequest, Vec<i64>),
+    Save(SavePlan),
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+enum Output {
+    Observed(Result<ObservedCommit>),
+    Integrated(Result<IntegrationOutcome>),
+    Saved(String),
+}
+
+impl Work {
+    fn execute(&self, inner: &Inner) -> Result<Output> {
+        let authorized = |obj: &str| {
+            inner
+                .store
+                .read::<_, Error, _>(|tx| inner.repository(tx, obj))
+        };
+        let inspector = || {
+            inner
+                .inspector()
+                .ok_or_else(|| Error::internal("workspace inspector unavailable"))
+        };
+        match self {
+            Self::Observe(obj, Some((task, _))) => Ok(Output::Observed(inspector()?.observe_task(
+                &authorized(obj)?.root,
+                obj,
+                task,
+            ))),
+            Self::Observe(obj, None) => Ok(Output::Observed(
+                inspector()?.observe_integration(&authorized(obj)?.root, obj),
+            )),
+            Self::Merge(req, _) => {
+                let auth = authorized(&req.objective_id)?;
+                if auth.root != std::path::Path::new(&req.repo_path) {
+                    return Err(Error::forbidden(
+                        "integration request targets a different repository",
+                    ));
+                }
+                Ok(Output::Integrated(inspector()?.integrate(req)))
+            }
+            Self::Save(req) => inner.plan_source().save_plan(req).map(Output::Saved),
+        }
+    }
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct Journal {
+    done: Vec<(Work, Output)>,
+    pending: Option<Work>,
+    #[serde(skip)]
+    cursor: usize,
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct Git(Rc<RefCell<Journal>>);
+
+fn changed() -> Error {
+    Error::conflict("Git operation inputs changed; review current state before retrying")
+}
+
+impl Git {
+    fn lookup(&self, work: Work) -> Result<Option<Output>> {
+        let mut journal = self.0.borrow_mut();
+        let n = journal.cursor;
+        if let Some((prior, result)) = journal.done.get(n) {
+            if *prior != work {
+                return Err(changed());
+            }
+            let value = result.clone();
+            journal.cursor += 1;
+            return Ok(Some(value));
+        }
+        if journal.pending.is_some() {
+            return Err(Error::invalid("submit each plan file change separately"));
+        }
+        journal.pending = Some(work);
+        Ok(None)
+    }
+    pub fn observe(&self, obj: &str, task: Option<(&str, i64)>) -> Result<Result<ObservedCommit>> {
+        match self.lookup(Work::Observe(
+            obj.into(),
+            task.map(|(id, rev)| (id.into(), rev)),
+        ))? {
+            Some(Output::Observed(r)) => Ok(r),
+            _ => Err(changed()),
+        }
+    }
+    pub fn integrate(
+        &self,
+        req: IntegrationRequest,
+        revs: Vec<i64>,
+    ) -> Result<Result<IntegrationOutcome>> {
+        match self.lookup(Work::Merge(req, revs))? {
+            Some(Output::Integrated(r)) => Ok(r),
+            _ => Err(changed()),
+        }
+    }
+    pub fn save(&self, req: SavePlan) -> Result<String> {
+        match self.lookup(Work::Save(req))? {
+            Some(Output::Saved(commit)) => Ok(commit),
+            // Preflight the entire report before changing a tracked plan.
+            None => Ok("pending".into()),
+            _ => Err(changed()),
+        }
+    }
+}
+
+fn key(obj: &str) -> String {
+    format!("engine.git.{obj}")
+}
+fn encode(action: &Action, git: &Git) -> Result<String> {
+    serde_json::to_string(&(action, &*git.0.borrow()))
+        .map_err(|e| Error::internal(format!("encode Git journal: {e}")))
+}
+fn decode(s: &str) -> Result<(Action, Journal)> {
+    serde_json::from_str(s).map_err(|e| Error::internal(format!("decode Git journal: {e}")))
+}
+
+impl Inner {
+    pub(crate) fn write_with_git<T>(
+        &self,
+        obj: &str,
+        action: &Action,
+        mut f: impl FnMut(&mut WriteTx<'_>, Git) -> Result<(T, Option<Committed>)>,
+    ) -> Result<T> {
+        // Serialize only this objective. Heartbeats and other objectives can
+        // continue to use the single writer while the checkout is busy.
+        let lock = {
+            let mut locks = self.effects.lock().unwrap_or_else(PoisonError::into_inner);
+            locks.retain(|_, v| v.strong_count() > 0);
+            let weak = locks.entry(obj.to_owned()).or_default();
+            weak.upgrade().unwrap_or_else(|| {
+                let lock = Arc::new(Mutex::new(()));
+                *weak = Arc::downgrade(&lock);
+                lock
+            })
+        };
+        let _hold = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        let key = key(obj);
+        let prior = self
+            .store
+            .read::<_, Error, _>(|tx| Ok(tx.get_meta(&key)?))?;
+        let git = Git::default();
+        let mut recorded = prior.is_some();
+        let mut resume = None;
+        if let Some(text) = prior {
+            let (original, mut journal) = decode(&text)?;
+            if &original != action {
+                return Err(Error::conflict(
+                    "an interrupted Git operation needs reconciliation",
+                ));
+            }
+            resume = journal.pending.take();
+            *git.0.borrow_mut() = journal;
+        }
+        loop {
+            git.0.borrow_mut().cursor = 0;
+            let mut preview_ok = false;
+            let result = self.write(|tx| {
+                let pair = f(tx, git.clone())?;
+                let journal = git.0.borrow();
+                if journal.pending.is_some() {
+                    preview_ok = true;
+                    return Err(Error::internal("preview only"));
+                }
+                if journal.cursor != journal.done.len() || resume.is_some() {
+                    return Err(changed());
+                }
+                if recorded {
+                    tx.remove_meta(&key)?;
+                }
+                Ok(pair)
+            });
+            let Some(work) = git.0.borrow().pending.clone() else {
+                if recorded
+                    && result.is_err()
+                    && !git
+                        .0
+                        .borrow()
+                        .done
+                        .iter()
+                        .any(|(_, o)| matches!(o, Output::Saved(_)))
+                {
+                    self.store
+                        .write::<_, Error, _>(|tx| Ok(tx.remove_meta(&key)?))?;
+                }
+                return result;
+            };
+            if resume.take().is_some_and(|old| old != work) {
+                return Err(changed());
+            }
+            // Plan writes require a successful dry run, including settlement.
+            if matches!(work, Work::Save(_)) && !preview_ok {
+                if recorded {
+                    self.store
+                        .write::<_, Error, _>(|tx| Ok(tx.remove_meta(&key)?))?;
+                }
+                return result;
+            }
+            self.store
+                .write::<_, Error, _>(|tx| Ok(tx.set_meta(&key, &encode(action, &git)?)?))?;
+            recorded = true;
+            let output = match work.execute(self) {
+                Ok(o) => o,
+                Err(e) => {
+                    self.store
+                        .write::<_, Error, _>(|tx| Ok(tx.remove_meta(&key)?))?;
+                    return Err(e);
+                }
+            };
+            {
+                let mut journal = git.0.borrow_mut();
+                journal.pending = None;
+                journal.done.push((work, output));
+            }
+            self.store
+                .write::<_, Error, _>(|tx| Ok(tx.set_meta(&key, &encode(action, &git)?)?))?;
+        }
+    }
+}
+
+impl Engine {
+    /// Reconcile interrupted operations after attaching the inspector, before
+    /// revoking old attempts or claiming any new work.
+    pub fn recover_git(&self) -> Result<()> {
+        for obj in self.list_objectives(&Identity::User)? {
+            if let Some(text) = self.query(|tx| Ok(tx.get_meta(&key(&obj.id))?))? {
+                let (action, journal) = decode(&text)?;
+                if matches!(journal.pending, Some(Work::Observe(..))) {
+                    // No observed commit was durably recorded. The former
+                    // worker may still be writing. Leave its unaccepted report
+                    // to normal attempt recovery, which checks group ownership.
+                    self.exec(|tx| Ok(tx.remove_meta(&key(&obj.id))?))?;
+                    continue;
+                }
+                let result = match action {
+                    Action::Report(who, req) => self.report(&who, req).map(|_| ()),
+                    Action::Finish(out) => self.finish_attempt(out),
+                };
+                if let Err(e) = result {
+                    tracing::error!(objective=%obj.id,error=%e,"interrupted Git operation was not accepted");
+                }
+            }
+        }
+        Ok(())
+    }
+}

@@ -542,15 +542,8 @@ impl App {
 
     pub(crate) async fn ui(&mut self, open: bool) -> Result<()> {
         let (url, token, key) = self.endpoint()?;
-        if let Some(key) = &key {
-            accord_mcp::verify_instance(&url, key).await?;
-        }
         let token = token.ok_or_else(|| CliError::Other("no user token".into()))?;
-        let base = url
-            .trim_end_matches('/')
-            .trim_end_matches("/mcp")
-            .trim_end_matches('/');
-        let link = format!("{base}/ui/#token={token}");
+        let link = accord_mcp::editor_session_url(&url, &token, key.as_deref()).await?;
         self.text(&format!("{link}\n"))?;
         if open {
             let opener = if cfg!(target_os = "macos") {
