@@ -281,6 +281,11 @@ async fn no_token_is_401_and_static_pages_hold_no_secret() {
             "{what}"
         );
         assert_eq!(r.header("referrer-policy"), Some("no-referrer"), "{what}");
+        assert_eq!(
+            r.header("permissions-policy"),
+            Some("camera=(), microphone=(), geolocation=()"),
+            "{what}"
+        );
         let csp = r
             .header("content-security-policy")
             .unwrap_or_else(|| panic!("{what}: no CSP"));

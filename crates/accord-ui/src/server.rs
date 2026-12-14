@@ -225,7 +225,7 @@ fn set_security_headers(headers: &mut HeaderMap) {
     );
     headers.insert(
         "permissions-policy",
-        HeaderValue::from_static("camera=(), microphone=(), geolocation=(), interest-cohort=()"),
+        HeaderValue::from_static("camera=(), microphone=(), geolocation=()"),
     );
 }
 
