@@ -203,20 +203,27 @@ async fn artifact_retention_prunes_old_unreferenced_artifacts_at_start() {
         .expect("start");
     let arts = svc.engine().store().artifacts().clone();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
-    while arts.has(&dropped) {
+    // The file is unlinked before the transaction deleting its metadata commits.
+    loop {
+        if !arts.has(&dropped) {
+            match svc
+                .engine()
+                .store()
+                .read(|tx| tx.get_artifact_meta(&dropped))
+            {
+                Err(err) if err.is_not_found() => break,
+                Err(err) => panic!("read artifact index: {err}"),
+                Ok(_) => {}
+            }
+        }
         assert!(
             tokio::time::Instant::now() < deadline,
-            "old unreferenced artifact not pruned at start"
+            "old unreferenced artifact still present on disk or in the index"
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     assert!(arts.has(&kept), "a referenced artifact was pruned");
     assert!(arts.has(&fresh), "a recent artifact was pruned");
-    let indexed = svc
-        .engine()
-        .store()
-        .read(|tx| tx.get_artifact_meta(&dropped).map(|_| ()));
-    assert!(indexed.is_err(), "pruned artifact still indexed");
     ct.cancel();
     tokio::time::timeout(Duration::from_secs(20), svc.wait())
         .await
