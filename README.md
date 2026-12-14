@@ -306,6 +306,11 @@ Plans without verification keep their configured acceptance rules.
 
 ## Test
 
+Install Git, a C compiler and `unzip` for the workspace tests. The browser
+suites require Node.js 20 or newer. CI uses Node.js 22.16.0 and the Chromium
+build pinned by the Playwright lockfile. On a clean Linux runner, use
+`npx playwright install --with-deps chromium` to install system libraries too.
+
 ```sh
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
