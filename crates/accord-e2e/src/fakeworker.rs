@@ -85,6 +85,7 @@ struct Worker {
     trace: TraceLine,
     exit_after: bool,
     silent: bool,
+    raw_done: bool,
 }
 
 fn main() {
@@ -235,6 +236,7 @@ impl Worker {
             task_key: task_key.clone(),
             inputs: checkin["inputs"].to_string(),
             tickets: checkin["tickets"].to_string(),
+            guidance: checkin["guidance"].to_string(),
             ..TraceLine::default()
         };
         let mut w = Worker {
@@ -252,6 +254,7 @@ impl Worker {
             trace,
             exit_after: false,
             silent: false,
+            raw_done: false,
         };
         w.init_trace().await;
         Ok(w)
@@ -446,6 +449,167 @@ impl Worker {
         Ok(())
     }
 
+    // ------------------------------------------------------------ raw calls
+
+    /// The placeholders `{...}` of raw calls and what they stand for.
+    async fn placeholders(&self, with_questions: bool) -> BTreeMap<String, String> {
+        let mut m = BTreeMap::new();
+        m.insert(
+            "objective_id".into(),
+            self.checkin["objective"]["id"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned(),
+        );
+        m.insert(
+            "job_id".into(),
+            self.checkin["job"]["id"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned(),
+        );
+        m.insert("task_id".into(), self.task_id.clone());
+        m.insert("head".into(), self.head());
+        for (i, c) in self.crits.iter().enumerate() {
+            m.insert(format!("crit:{i}"), c.id.clone());
+        }
+        for r in self.checkin["records"].as_array().into_iter().flatten() {
+            let (Some(kind), Some(id)) = (r["kind"].as_str(), r["id"].as_str()) else {
+                continue;
+            };
+            m.entry(format!("rec:{kind}"))
+                .or_insert_with(|| id.to_owned());
+            if let Some(k) = r["key"].as_str() {
+                m.entry(format!("rec:{kind}:{k}"))
+                    .or_insert_with(|| id.to_owned());
+            }
+        }
+        for (i, t) in self.checkin["tickets"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .enumerate()
+        {
+            if let Some(id) = t["id"].as_str() {
+                m.insert(format!("ticket:{i}"), id.to_owned());
+            }
+        }
+        if with_questions
+            && let Ok(qs) = self
+                .client
+                .call("accord_questions", json!({"include_closed": true}))
+                .await
+        {
+            for q in qs["questions"].as_array().into_iter().flatten() {
+                if let (Some(t), Some(id)) = (q["title"].as_str(), q["id"].as_str()) {
+                    m.insert(format!("q:{t}"), id.to_owned());
+                }
+            }
+        }
+        m
+    }
+
+    fn substitute(v: &Value, m: &BTreeMap<String, String>) -> Value {
+        match v {
+            Value::String(s) => {
+                let mut out = s.clone();
+                let mut from = 0;
+                while let Some(off) = out[from..].find('{') {
+                    let a = from + off;
+                    let Some(len) = out[a..].find('}') else { break };
+                    let key = out[a + 1..a + len].to_owned();
+                    let val = m.get(&key).cloned().or_else(|| {
+                        key.strip_prefix("q:").and_then(|t| {
+                            m.iter()
+                                .find(|(k, _)| k.starts_with("q:") && k.contains(t))
+                                .map(|(_, v)| v.clone())
+                        })
+                    });
+                    match val {
+                        Some(val) => {
+                            out.replace_range(a..=a + len, &val);
+                            from = a + val.len();
+                        }
+                        // An unknown placeholder stays as it is.
+                        None => from = a + len + 1,
+                    }
+                }
+                Value::String(out)
+            }
+            Value::Array(a) => Value::Array(a.iter().map(|x| Self::substitute(x, m)).collect()),
+            Value::Object(o) => Value::Object(
+                o.iter()
+                    .map(|(k, x)| (k.clone(), Self::substitute(x, m)))
+                    .collect(),
+            ),
+            other => other.clone(),
+        }
+    }
+
+    /// Makes the scenario's raw calls that match this run (once per run).
+    async fn run_raw_calls(&mut self) {
+        if self.raw_done {
+            return;
+        }
+        self.raw_done = true;
+        let calls: Vec<scenario::RawCall> = self.sc.raw_calls.clone();
+        let phase = self.phase();
+        let mut mine = Vec::new();
+        for (i, c) in calls.iter().enumerate() {
+            if c.job != self.job {
+                continue;
+            }
+            if !c.phase.is_empty() && c.phase != phase && c.phase != self.task_key {
+                continue;
+            }
+            let n = self.counter(&format!("raw-{i}"));
+            if c.run < 0 || c.run == n {
+                mine.push(c.clone());
+            }
+        }
+        if mine.is_empty() {
+            return;
+        }
+        let with_q = mine.iter().any(|c| c.args.to_string().contains("{q:"));
+        let ph = self.placeholders(with_q).await;
+        if let Ok(c) = self.client.call("accord_checkin", json!({})).await {
+            self.trace.raw_cursor.push(c["cursor"].clone());
+        }
+        for c in mine {
+            let args = Self::substitute(&c.args, &ph);
+            let out = match self.client.call(&c.tool, args).await {
+                Ok(v) => scenario::RawOutcome {
+                    name: c.name.clone(),
+                    tool: c.tool.clone(),
+                    ok: true,
+                    result: v,
+                    ..Default::default()
+                },
+                Err(e) => scenario::RawOutcome {
+                    name: c.name.clone(),
+                    tool: c.tool.clone(),
+                    ok: false,
+                    code: e.code.clone(),
+                    message: e.message.clone(),
+                    paths: e
+                        .details
+                        .as_ref()
+                        .and_then(|d| d["problems"].as_array().cloned())
+                        .unwrap_or_default()
+                        .iter()
+                        .filter_map(|p| p["path"].as_str().map(str::to_owned))
+                        .collect(),
+                    details: e.details.clone().unwrap_or(Value::Null),
+                    ..Default::default()
+                },
+            };
+            self.trace.raw.push(out);
+        }
+        if let Ok(c) = self.client.call("accord_checkin", json!({})).await {
+            self.trace.raw_cursor.push(c["cursor"].clone());
+        }
+    }
+
     // ------------------------------------------------------------ modes
 
     /// Collects the misbehaviours that apply to this run.
@@ -609,6 +773,7 @@ impl Worker {
         if self.silent {
             return Ok(Value::Null);
         }
+        self.run_raw_calls().await;
         if self.has(mode::BOGUS_COMMIT)
             && matches!(tool, "accord_submit_task" | "accord_record_candidate")
         {
@@ -726,6 +891,7 @@ impl Worker {
         if n == 0 {
             self.interface_requests(&phase).await;
         }
+        self.consult_requests(&phase).await;
         let tries = self
             .sc
             .custom_data
@@ -1374,6 +1540,88 @@ impl Worker {
                 {
                     Ok(_) => format!("approved:{id}"),
                     Err(e) => format!("error:{}:{id}", e.code),
+                };
+                self.trace.manager.push(out);
+            }
+        }
+        if r.approve_interfaces {
+            for q in &open {
+                let id = q["id"].as_str().unwrap_or_default();
+                if q["escalation"] != "interface_request" {
+                    continue;
+                }
+                let out = match self
+                    .client
+                    .call(
+                        "accord_manager_approve",
+                        json!({"question": id, "text": "agreed for this objective"}),
+                    )
+                    .await
+                {
+                    Ok(_) => format!("approved:{id}"),
+                    Err(e) => format!("error:{}:{id}", e.code),
+                };
+                self.trace.manager.push(out);
+            }
+        }
+        if r.digest {
+            let mine: Vec<String> = self.checkin["job"]["input"]["requests"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|x| x.as_str().map(str::to_owned))
+                .collect();
+            let phases: Vec<String> = self.checkin["records"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|x| {
+                    x["kind"] == "manager_request"
+                        && x["data"]["trigger"] == "phase_done"
+                        && x["id"]
+                            .as_str()
+                            .is_some_and(|i| mine.iter().any(|m| m == i))
+                })
+                .filter_map(|x| x["data"]["refs"][0].as_str().map(str::to_owned))
+                .collect();
+            for ph in phases {
+                let out = match self
+                    .client
+                    .call(
+                        "accord_manager_note",
+                        json!({"kind": "digest", "target": ph, "text": format!("DIGEST of {ph}")}),
+                    )
+                    .await
+                {
+                    Ok(_) => format!("digest:{ph}"),
+                    Err(e) => format!("error:{}:digest:{ph}", e.code),
+                };
+                self.trace.manager.push(out);
+            }
+        }
+        if !r.rule.is_empty() {
+            let open_disputes: Vec<String> = self.checkin["records"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|x| {
+                    x["kind"] == "consultation"
+                        && x["state"] == "open"
+                        && x["data"]["target"] == "manager"
+                })
+                .filter_map(|x| x["id"].as_str().map(str::to_owned))
+                .collect();
+            for cid in open_disputes {
+                let out = match self
+                    .client
+                    .call(
+                        "accord_answer_consult",
+                        json!({"consultation": cid, "answer": "The manager rules on the dispute.", "ruling": r.rule}),
+                    )
+                    .await
+                {
+                    Ok(_) => format!("ruled:{cid}:{}", r.rule),
+                    Err(e) => format!("error:{}:{cid}", e.code),
                 };
                 self.trace.manager.push(out);
             }

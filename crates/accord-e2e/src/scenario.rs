@@ -109,6 +109,32 @@ pub struct ConsultReply {
     pub onward: Option<ConsultAsk>,
 }
 
+/// A tool call a fake worker makes on its own, once, just before the
+/// terminal call of a matching run (a probe of the contract: its outcome is
+/// recorded in the trace's `raw`, the run goes on whatever it was).
+///
+/// String values of `args` may carry placeholders: `{objective_id}`,
+/// `{job_id}`, `{task_id}`, `{head}` (the work directory's HEAD),
+/// `{crit:N}` (the Nth criterion), `{rec:<kind>}` / `{rec:<kind>:<key>}`
+/// (the first matching record of the check-in) and `{q:<text>}` (the open
+/// question whose title contains `text`, manager only).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct RawCall {
+    /// A label for the trace.
+    pub name: String,
+    /// Job kind it applies to.
+    pub job: String,
+    /// The phase id (custom jobs, consult, supply) or task key; empty = any.
+    #[serde(default)]
+    pub phase: String,
+    /// The Nth matching run makes the call (0 = the first); -1 = every run.
+    #[serde(default)]
+    pub run: i64,
+    pub tool: String,
+    #[serde(default)]
+    pub args: serde_json::Value,
+}
+
 /// What the manager does in its Nth run (the last repeats).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ManagerRun {
@@ -122,6 +148,18 @@ pub struct ManagerRun {
     /// The reply text (default: a status line).
     #[serde(default)]
     pub reply: String,
+    /// Approve the open interface requests (ability `approve_interfaces`).
+    #[serde(default)]
+    pub approve_interfaces: bool,
+    /// Write a digest for every finished phase it was asked about (ability
+    /// `digest`).
+    #[serde(default)]
+    pub digest: bool,
+    /// Rule every open dispute put to the manager (ability `rule_disputes`)
+    /// with this ruling (`side_with_author`, `side_with_checker`,
+    /// `guidance`); empty: rule none.
+    #[serde(default)]
+    pub rule: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -298,6 +336,9 @@ pub struct Scenario {
     /// What the manager does in its Nth run.
     #[serde(default)]
     pub manager: Vec<ManagerRun>,
+    /// Probes: tool calls made just before the terminal call.
+    #[serde(default)]
+    pub raw_calls: Vec<RawCall>,
 }
 
 impl Scenario {
@@ -315,6 +356,26 @@ impl Scenario {
         let b = std::fs::read(path)?;
         serde_json::from_slice(&b).map_err(std::io::Error::other)
     }
+}
+
+/// The outcome of one [`RawCall`].
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct RawOutcome {
+    pub name: String,
+    pub tool: String,
+    pub ok: bool,
+    /// The tool error code (empty when `ok`).
+    #[serde(default)]
+    pub code: String,
+    #[serde(default)]
+    pub message: String,
+    /// `details.problems[].path` of a validation refusal.
+    #[serde(default)]
+    pub paths: Vec<String>,
+    #[serde(default)]
+    pub details: serde_json::Value,
+    #[serde(default)]
+    pub result: serde_json::Value,
 }
 
 /// One line of the fake worker's trace file (JSON lines), written when a
@@ -418,6 +479,9 @@ pub struct TraceLine {
     /// it was open).
     #[serde(default)]
     pub parked: bool,
+    /// The check-in's `guidance` (JSON).
+    #[serde(default)]
+    pub guidance: String,
     /// The tickets in the job's checkin (JSON).
     #[serde(default)]
     pub tickets: String,
@@ -435,6 +499,12 @@ pub struct TraceLine {
     /// `approved:<question>`, `reply`).
     #[serde(default)]
     pub manager: Vec<String>,
+    /// The outcomes of the run's [`RawCall`]s, in order.
+    #[serde(default)]
+    pub raw: Vec<RawOutcome>,
+    /// The check-in's `cursor` before and after the raw calls.
+    #[serde(default)]
+    pub raw_cursor: Vec<serde_json::Value>,
 }
 
 /// The trace location for a scenario file path.
