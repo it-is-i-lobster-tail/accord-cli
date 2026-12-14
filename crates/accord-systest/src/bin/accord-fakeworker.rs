@@ -26,9 +26,16 @@
 //!   "consults":           {"implement": [{"phase": "design", "question": "...", "blocks": "result"}]},
 //!                                        // per phase id (or job kind): consultations
 //!                                        // asked once per control dir, before the terminal call
-//!   "rulings":            {"design": "side_with_author"}
+//!   "rulings":            {"design": "side_with_author"},
 //!                                        // per consulted phase: the ruling on a dispute
 //!                                        // (default guidance)
+//!   "questions":          {"implement": [{"title": "...", "context": "...", "recommendation": "...", "blocks": "nothing"}]},
+//!                                        // per phase id (or job kind): `accord_ask_question`
+//!                                        // calls, once per objective, before the terminal call
+//!   "verdicts":           {"review": "challenge"},
+//!                                        // per phase id (or job kind): the verdict of a checker
+//!                                        // (default approve); re-read on every run
+//!   "manager_answer":     "text"         // the reply text of a manage job
 //! }
 //!
 //! A terminal call refused because a request that blocks the result is
@@ -36,7 +43,9 @@
 //! `accord_answer_consult`, manage jobs reply with `accord_manager_reply`.
 //! ```
 //!
-//! Every run appends a JSON line to `<control dir>/runs.jsonl`; a hung run
+//! Every run appends a JSON line to `<control dir>/runs.jsonl` (with the
+//! check-in's `tickets`, `interface_requests`, `inputs`, `guidance`,
+//! `rulings` and the job input); a hung run
 //! writes `<control dir>/hung-<kind>.pid`.
 
 use std::io::{Read, Write};
@@ -61,6 +70,9 @@ struct Control {
     supply: serde_json::Map<String, Value>,
     consults: serde_json::Map<String, Value>,
     rulings: serde_json::Map<String, Value>,
+    questions: serde_json::Map<String, Value>,
+    verdicts: serde_json::Map<String, Value>,
+    manager_answer: String,
 }
 
 /// The session id to print when a run parks.
@@ -77,6 +89,10 @@ struct Invocation {
 fn fatal(msg: impl std::fmt::Display) -> ! {
     eprintln!("fakeworker: {msg}");
     std::process::exit(1);
+}
+
+fn s_of(v: &Value, path: &[&str]) -> String {
+    s(v, path).to_owned()
 }
 
 fn s<'a>(v: &'a Value, path: &[&str]) -> &'a str {
@@ -155,6 +171,9 @@ async fn main() {
             "session": inv.session_id, "resume": inv.resume,
             "work_dir": inv.work_dir, "persona": s(&checkin, &["persona"]),
             "job": s(&checkin, &["job", "id"]),
+            "tickets": checkin["tickets"], "interface_requests": checkin["interface_requests"],
+            "inputs": checkin["inputs"], "guidance": checkin["guidance"],
+            "rulings": checkin["rulings"], "job_input": checkin["job"]["input"],
         });
         if let Ok(mut f) = std::fs::OpenOptions::new()
             .create(true)
@@ -213,11 +232,39 @@ async fn main() {
         .as_str()
         .unwrap_or_default()
         .to_owned();
-    let key = if phase.is_empty() {
+    // The key of scripted behaviour: the phase id of a custom job, `consult:<phase>`
+    // for a consult job (the consulted phase), else the job kind.
+    let key = if kind == "consult" && !phase.is_empty() {
+        format!("consult:{phase}")
+    } else if phase.is_empty() {
         kind.clone()
     } else {
         phase.clone()
     };
+    if let Some(reqs) = ctl.questions.get(&key).and_then(Value::as_array) {
+        let objective = s_of(&checkin, &["objective", "id"]);
+        let marker = ctl_dir.join(format!("questions-{objective}-{key}"));
+        if std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(marker)
+            .is_ok()
+        {
+            for r in reqs {
+                let out = match client.call("accord_ask_question", r.clone()).await {
+                    Ok(v) => v,
+                    Err(e) => json!({"error": e.code, "message": e.message}),
+                };
+                if let Ok(mut f) = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(ctl_dir.join("questions.jsonl"))
+                {
+                    let _ = writeln!(f, "{}", json!({"phase": key, "result": out}));
+                }
+            }
+        }
+    }
     if let Some(reqs) = ctl.interface_requests.get(&key).and_then(Value::as_array) {
         let marker = ctl_dir.join(format!("interface-{key}"));
         if std::fs::OpenOptions::new()
@@ -302,10 +349,16 @@ async fn main() {
             .await;
         }
         "challenge" | "plan_check" | "review" | "custom_check" => {
+            let verdict = ctl
+                .verdicts
+                .get(&key)
+                .and_then(Value::as_str)
+                .unwrap_or("approve")
+                .to_owned();
             call(
                 &client,
                 "accord_submit_verdict",
-                json!({"verdict": "approve", "rationale": "Looks right."}),
+                json!({"verdict": verdict, "rationale": "Looks right."}),
             )
             .await;
         }
@@ -423,10 +476,28 @@ async fn main() {
             .await;
         }
         "manage" => {
+            // Answers every request the job was created for, quoting the
+            // questions (`manager_answer` overrides the text).
+            let questions: Vec<String> = checkin["records"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|r| r["kind"] == "manager_request")
+                .filter(|r| r["state"] == "pending")
+                .filter_map(|r| r["data"]["question"].as_str().map(str::to_owned))
+                .collect();
+            let answer = if ctl.manager_answer.is_empty() {
+                format!(
+                    "The fake manager: work is on track. (re: {})",
+                    questions.join(" | ")
+                )
+            } else {
+                ctl.manager_answer.clone()
+            };
             call(
                 &client,
                 "accord_manager_reply",
-                json!({"answer": "The fake manager: work is on track.", "based_on": []}),
+                json!({"answer": answer, "based_on": []}),
             )
             .await;
         }
