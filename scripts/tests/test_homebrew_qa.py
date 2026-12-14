@@ -159,6 +159,13 @@ class HomebrewQaTests(unittest.TestCase):
         directory = tempfile.TemporaryDirectory(prefix="accord brew QA 'fixture' ")
         self.addCleanup(directory.cleanup)
         self.root = Path(directory.name).resolve()
+        # PATH shims cannot isolate absolute probes. Redirect only the fixture's
+        # copy, leaving the installed-package guards unconditional in real use.
+        self.script = self.root / SCRIPT.name
+        source = SCRIPT.read_text()
+        for path in ("/opt/homebrew", "/usr/local", "/etc/homebrew"):
+            source = source.replace(" " + path, " ./system" + path)
+        self.script.write_text(source)
         self.stubs = self.root / "command fixtures"
         self.home = self.root / "home"
         self.prefix = self.root / "brew prefix"
@@ -214,7 +221,7 @@ class HomebrewQaTests(unittest.TestCase):
         if args is None:
             args = ["--disposable-account", self.tools]
         result = subprocess.run(
-            ["/bin/bash", SCRIPT, *args],
+            ["/bin/bash", self.script, *args],
             env=env, cwd=self.root, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20,
         )
         commands = [json.loads(line) for line in self.command_log.read_text().splitlines()]
@@ -253,6 +260,16 @@ class HomebrewQaTests(unittest.TestCase):
                     self.assertIn("existing Accord", result.stderr)
                     self.assertTrue(all(tuple(args) in read_queries for args in brew), brew)
                     self.assert_unrelated_data_unchanged()
+
+    def test_existing_system_binary_prevents_install(self):
+        binary = self.root / "system/opt/homebrew/bin/accord"
+        binary.parent.mkdir(parents=True)
+        binary.write_text("other installation")
+        result, brew = self.run_qa()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("existing ./system/opt/homebrew/bin/accord", result.stderr)
+        self.assertFalse(any(call[0] == "install" for call in brew))
+        self.assertEqual(binary.read_text(), "other installation")
 
     def test_colliding_tap_path_is_left_alone(self):
         tap = self.prefix / "temporary tap"
