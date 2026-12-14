@@ -91,6 +91,19 @@ fn fatal(msg: impl std::fmt::Display) -> ! {
     std::process::exit(1);
 }
 
+fn append_record(path: &Path, record: &Value) {
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .expect("open worker log");
+    // Formatting JSON directly into the file can interleave writes from different workers.
+    let mut line = serde_json::to_vec(record).expect("serialize worker record");
+    line.push(b'\n');
+    file.lock().expect("lock worker log");
+    file.write_all(&line).expect("append worker record");
+}
+
 fn s_of(v: &Value, path: &[&str]) -> String {
     s(v, path).to_owned()
 }
@@ -175,13 +188,7 @@ async fn main() {
             "inputs": checkin["inputs"], "guidance": checkin["guidance"],
             "rulings": checkin["rulings"], "job_input": checkin["job"]["input"],
         });
-        if let Ok(mut f) = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(ctl_dir.join("runs.jsonl"))
-        {
-            let _ = writeln!(f, "{line}");
-        }
+        append_record(&ctl_dir.join("runs.jsonl"), &line);
     }
     let hanging = ctl.hang_kinds.contains(&kind);
     if hanging || ctl.dump_token {
@@ -263,13 +270,10 @@ async fn main() {
                     Ok(v) => v,
                     Err(e) => json!({"error": e.code, "message": e.message}),
                 };
-                if let Ok(mut f) = std::fs::OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(ctl_dir.join("questions.jsonl"))
-                {
-                    let _ = writeln!(f, "{}", json!({"phase": key, "result": out}));
-                }
+                append_record(
+                    &ctl_dir.join("questions.jsonl"),
+                    &json!({"phase": key, "result": out}),
+                );
             }
         }
     }
@@ -286,13 +290,10 @@ async fn main() {
                     Ok(v) => v,
                     Err(e) => json!({"error": e.code, "message": e.message}),
                 };
-                if let Ok(mut f) = std::fs::OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(ctl_dir.join("interface.jsonl"))
-                {
-                    let _ = writeln!(f, "{}", json!({"phase": key, "result": out}));
-                }
+                append_record(
+                    &ctl_dir.join("interface.jsonl"),
+                    &json!({"phase": key, "result": out}),
+                );
             }
         }
     }
@@ -309,13 +310,10 @@ async fn main() {
                     Ok(v) => v,
                     Err(e) => json!({"error": e.code, "message": e.message}),
                 };
-                if let Ok(mut f) = std::fs::OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(ctl_dir.join("consult.jsonl"))
-                {
-                    let _ = writeln!(f, "{}", json!({"phase": key, "result": out}));
-                }
+                append_record(
+                    &ctl_dir.join("consult.jsonl"),
+                    &json!({"phase": key, "result": out}),
+                );
             }
         }
     }
@@ -519,4 +517,32 @@ async fn main() {
         "{}",
         json!({"session_id": inv.session_id, "final": format!("fakeworker {kind} done")})
     );
+}
+
+#[test]
+fn concurrent_workers_append_whole_records() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("runs.jsonl");
+    let start = std::sync::Barrier::new(4);
+    std::thread::scope(|scope| {
+        for worker in 0..4 {
+            let (path, start) = (&path, &start);
+            scope.spawn(move || {
+                start.wait();
+                for seq in 0..32 {
+                    append_record(path, &json!([worker, seq]));
+                }
+            });
+        }
+    });
+    let log = std::fs::read_to_string(path).unwrap();
+    let mut records: Vec<(u32, u32)> = log
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    records.sort_unstable();
+    let expected: Vec<_> = (0..4)
+        .flat_map(|worker| (0..32).map(move |seq| (worker, seq)))
+        .collect();
+    assert_eq!(records, expected);
 }
