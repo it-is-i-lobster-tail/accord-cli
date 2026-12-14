@@ -317,9 +317,13 @@ impl Env {
             return;
         };
         if c.try_wait().ok().flatten().is_none() {
-            let _ = Command::new("kill")
-                .args(["-TERM", &c.id().to_string()])
+            // Slim Debian provides kill as a shell builtin without a standalone executable.
+            let signal = Command::new("sh")
+                .args(["-c", r#"kill -TERM "$1""#, "sh", &c.id().to_string()])
                 .status();
+            if !matches!(signal, Ok(status) if status.success()) {
+                eprintln!("could not signal accordd (pid {}): {signal:?}", c.id());
+            }
             let deadline = Instant::now() + Duration::from_secs(20);
             while Instant::now() < deadline {
                 if c.try_wait().ok().flatten().is_some() {
