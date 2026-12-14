@@ -565,3 +565,103 @@ async fn custom_kinds_validate_preview_and_save() {
         "{got}"
     );
 }
+
+const TYPED_PLAN: &str = "\
+version: 1
+name: typed
+description: Typed data between phases.
+acceptance: evidence
+agents:
+  architect:
+    profile: claude
+  implementer:
+    profile: claude
+  reviewer:
+    profile: codex
+  tester:
+    profile: codex
+phases:
+  - id: research
+    kind: research
+    agent: architect
+    optional: true
+  - id: design
+    kind: design
+    agent: architect
+    outputs:
+      risk: {type: enum, values: [low, high]}
+    human:
+      approve: when
+      when:
+        - output: {risk: high}
+  - id: implement
+    kind: implement
+    agent: implementer
+    inputs: [objective, design.risk]
+    talk_to:
+      - {phase: design, when: anytime, max: 3}
+    check:
+      agent: reviewer
+      on_no_accord: [{consult: research}, {consult: design}, {consult: manager}, fail]
+  - id: verify
+    kind: verify
+    agent: tester
+    on_no_accord: [{consult: design}, ask_human]
+manager:
+  can: [rule_disputes, {approve_phases: [design]}]
+";
+
+#[tokio::test(flavor = "multi_thread")]
+async fn preview_shows_typed_data_talk_to_chains_and_manager() {
+    let env = Env::with_config().await;
+    let u = env.user().await;
+    let v = ok(&u, "accord_validate_plan", json!({"yaml": TYPED_PLAN})).await;
+    assert_eq!(v["valid"], true, "{v}");
+
+    let pv = ok(
+        &u,
+        "accord_preview_plan",
+        json!({"yaml": TYPED_PLAN, "skip_phases": ["research"], "difficulty": "medium"}),
+    )
+    .await;
+    let entry = &pv["entries"][0];
+    let resolved = &entry["resolved"];
+    // The chain as the objective would run it: research was skipped.
+    assert_eq!(
+        entry["effective_no_accord"]["implement"]["check"],
+        json!([{"consult": "design"}, {"consult": "manager"}, "fail"]),
+        "{entry}"
+    );
+    assert_eq!(
+        entry["effective_no_accord"]["verify"]["corrections"],
+        json!([{"consult": "design"}, "ask_human"]),
+        "{entry}"
+    );
+    let phases = resolved["phases"].as_array().expect("phases");
+    let design = phases.iter().find(|p| p["id"] == "design").expect("design");
+    let implement = phases
+        .iter()
+        .find(|p| p["id"] == "implement")
+        .expect("implement");
+    assert_eq!(
+        design["outputs"]["declared"]["risk"]["type"], "enum",
+        "{design}"
+    );
+    // The resolved plan stores the inputs as `handoff`.
+    assert_eq!(
+        implement["handoff"],
+        json!(["objective", "design.risk"]),
+        "{implement}"
+    );
+    assert_eq!(
+        implement["talk_to"][0]["target"]["phase"], "design",
+        "{implement}"
+    );
+    assert_eq!(design["human"]["approve"], "when", "{design}");
+    assert!(
+        resolved["manager"]["can"]
+            .to_string()
+            .contains("rule_disputes"),
+        "{resolved}"
+    );
+}

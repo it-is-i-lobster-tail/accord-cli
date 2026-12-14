@@ -29,15 +29,32 @@ phases:
     kind: implement
     agent: writer
     handoff: [objective, criteria, decisions]
+    outputs:
+      audience: {type: enum, values: [users, contributors, operators], description: Who the change is written for.}
+      breaking: {type: bool, description: The docs describe a change in behaviour.}
+      pages: {type: list, of: file-path, max_items: 40, required: false}
     check:
       agent: fact-checker
       independent_provider: true
       max_rounds: 2
       on_no_accord: ask_human
     human:
-      approve: true
+      approve: when
+      when:
+        - difficulty: [large]
+        - output: {breaking: true}
   - id: notes
     kind: release-notes
     agent: writer
+    inputs: [objective, write.audience, write.pages]
+    outputs:
+      headline: {type: str, max_len: 120, description: One line for the top of the changelog entry.}
+    talk_to:
+      - {phase: write, when: anytime, max: 2}
     check:
       agent: fact-checker
+      on_no_accord: [{consult: write}, {consult: manager}, ask_human]
+
+manager:
+  can: [add_context, digest, rule_disputes, {approve_phases: [notes]}]
+  max_turns: 120

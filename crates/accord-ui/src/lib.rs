@@ -12,6 +12,7 @@
 pub mod assets;
 mod backend;
 pub mod diff;
+pub mod fields;
 mod memory;
 pub mod schema;
 mod server;

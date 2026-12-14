@@ -803,3 +803,79 @@ async fn per_project_save_delete_status_and_agent_order() {
     .json();
     assert_eq!(v["agent_order"], json!(["zed", "alpha"]), "{v}");
 }
+
+#[tokio::test]
+async fn typed_data_in_preview_and_schema() {
+    let app = app();
+    // Every demo plan is valid under the stub validator.
+    let r = call(&app, Method::GET, "/ui/api/plans", None).await;
+    for p in r.json().as_array().expect("array") {
+        assert_eq!(p["valid"], true, "{p}");
+    }
+
+    let r = call(&app, Method::GET, "/ui/api/schema", None).await;
+    let schema = r.json();
+    let builtin = &schema["builtin_outputs"];
+    assert_eq!(builtin["kinds"]["implement"]["scope"], "task");
+    assert_eq!(
+        builtin["kinds"]["implement"]["fields"]["head"]["type"],
+        "commit"
+    );
+    assert_eq!(
+        builtin["produces"]["document"]["fields"]["title"]["type"],
+        "str"
+    );
+
+    let r = call(
+        &app,
+        Method::POST,
+        "/ui/api/plans/preview",
+        Some(json!({"name": "docs"})),
+    )
+    .await;
+    let pv = r.json();
+    assert_eq!(pv["problems"], json!([]), "{pv}");
+    let medium = &pv["resolved"][2];
+    let write = &medium["phases"][0];
+    let notes = &medium["phases"][1];
+    assert_eq!(write["id"], "write");
+    assert_eq!(write["outputs"]["scope"], "task");
+    assert_eq!(write["outputs"]["declared"]["audience"]["type"], "enum");
+    assert_eq!(write["outputs"]["builtin"]["head"]["type"], "commit");
+    assert_eq!(write["human"]["approve"], "when");
+    assert_eq!(
+        notes["inputs"],
+        json!(["objective", "write.audience", "write.pages"])
+    );
+    assert_eq!(notes["talk_to"][0]["phase"], "write");
+    assert_eq!(notes["talk_to"][0]["max"], 2);
+    let steps: Vec<String> = notes["check"]["no_accord"]["steps"]
+        .as_array()
+        .expect("steps")
+        .iter()
+        .map(|s| {
+            format!(
+                "{}{}",
+                s["step"].as_str().unwrap_or(""),
+                s["target"]
+                    .as_str()
+                    .map(|t| format!(" {t}"))
+                    .unwrap_or_default()
+            )
+        })
+        .collect();
+    assert_eq!(steps, ["consult write", "consult manager", "ask_human"]);
+    // approve_phases names notes, but notes needs no approval: nothing to give.
+    assert_eq!(notes["human"]["approve"], "never");
+    assert_eq!(notes["human"]["manager_approves"], false);
+    assert_eq!(medium["manager"]["enabled"], true);
+    assert_eq!(medium["manager"]["max_turns"], 120);
+    assert_eq!(medium["manager"]["default_agent"], true);
+
+    // The editor's new modules are served.
+    for f in ["fields.js", "comms.js", "manager.js", "flow.js"] {
+        let r = call(&app, Method::GET, &format!("/ui/assets/{f}"), None).await;
+        assert_eq!(r.status, StatusCode::OK, "{f}");
+        assert!(r.header("content-type").starts_with("text/javascript"));
+    }
+}

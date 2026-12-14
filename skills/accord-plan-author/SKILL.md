@@ -25,7 +25,7 @@ Schemas. Call `accord_list_plans` to see what exists (and what is invalid),
 `accord_list_projects` for the repositories that already have defaults.
 
 To change an existing plan, read it with `accord_get_plan` (YAML and
-problems), edit that YAML and continue at step 5.
+problems), edit that YAML and continue at step 6.
 
 ## 2. Interview the user (short, concrete)
 
@@ -57,7 +57,7 @@ Custom phases (below) can go between them.
 | code changes | `implement`; add a `check` (reviewer) unless the user reviews anyway |
 | several tasks to merge | `integrate` (without it the service merges itself) |
 | proof per criterion | `verify` and `acceptance: evidence` |
-| user must sign off | `human: {approve: true}` on that phase, or `acceptance: user` |
+| user must sign off | `human: {approve: always}` on that phase (or `when` with conditions, step 5), or `acceptance: user` |
 | a step none of these covers | a custom kind under `kinds` (below) |
 
 Hard rules (the validator enforces them): `breakdown`, `integrate` and
@@ -67,8 +67,9 @@ are >= 1; every phase and check names an agent under `agents`; `name` matches
 `[a-z0-9][a-z0-9_-]*`; unknown fields are errors.
 
 `check.on_no_accord` when the rounds run out: `ask_human` (default choice for
-anything that matters), `fail`, or `accept` (latest result, objections kept
-as findings). Agents can never remove a criterion or accept an exception.
+anything that matters), `fail`, `accept` (latest result, objections kept
+as findings), or an ordered list that first consults other phases (step 5).
+Agents can never remove a criterion or accept an exception.
 
 ### Custom phase kinds
 
@@ -96,7 +97,7 @@ kinds:
 phases:
   - {id: design, kind: design, agent: architect}
   - {id: threats, kind: threat-model, agent: security, check: {agent: architect}}
-  - {id: implement, kind: implement, agent: implementer, handoff: [task, threats]}
+  - {id: implement, kind: implement, agent: implementer, inputs: [task, threats]}
 ```
 
 Changes, reviewed like a task, after implementation:
@@ -113,7 +114,7 @@ phases:
   - {id: verify, kind: verify, agent: tester}
 ```
 
-Custom phases take `check`, `human.approve`, `optional`, `handoff`, `tools`
+Custom phases take `check`, `human`, `optional`, `inputs`, `outputs`, `talk_to`, `tools`
 and `skills` like built-in ones. Their agents can never record evidence,
 approve, change criteria or accept exceptions. Ask the user what the step
 must produce and who judges it before inventing a kind.
@@ -134,7 +135,96 @@ where mistakes are expensive (architect, reviewer at `large`), cheaper ones
 for `trivial`/`small`. Lists of two providers (`[claude, codex]`) make
 independent checks possible.
 
-## 5. Write, validate, preview
+## 5. Data, who talks to whom, the human and the manager
+
+Keep this thin: add each piece only when the interview asked for it.
+
+**Typed outputs and inputs.** A phase can require typed fields from its
+author with `outputs` (`{name: {type, required?, description?, ...}}`; types
+`bool int float str text enum url file-path repo-name branch-name
+worktree-name commit pr list object`, with `values` for `enum`, `min`/`max`,
+`max_len`, `pattern`, `exists`, `of` and `min_items`/`max_items` for `list`,
+`fields` for `object`). Every kind also publishes built-in fields (the
+guide's schema lists them); do not redeclare those names. A later phase
+picks what it receives with `inputs`: built-in items (`objective`,
+`criteria`, `task`, ...), a whole earlier phase (`design`) or one field
+(`design.risk`). Only earlier phases can be named. Without `inputs` the
+phase gets the default set for its kind plus every earlier typed field, so
+list inputs only to narrow. `handoff` is the older name of `inputs`; write
+`inputs` in new plans.
+
+```yaml
+  - id: design
+    kind: design
+    agent: architect
+    outputs:
+      risk: {type: enum, values: [low, high]}
+      breaking: {type: bool}
+  - id: implement
+    kind: implement
+    agent: implementer
+    inputs: [objective, task, design.risk]
+```
+
+**Who may talk to whom.** Agents talk to no one by default. `talk_to` on a
+phase lists earlier phases its agents may consult (`{phase: design, when:
+anytime, max: 3}`; `when: no_accord` allows it only as an escalation step)
+and optionally the user (`{human: true, when: anytime}`). `questions:
+forbidden` stops questions to the user. A consulted agent answers in its own
+session from its own result; consultations never approve anything.
+
+**When there is no accord.** `on_no_accord` (on a `check`, and on `verify`
+for its correction loop) is an ordered list: `{consult: <earlier phase>}`
+steps, optionally `{consult: manager}`, then one final step `ask_human`,
+`accept` or `fail`. Nothing may follow the final step; a list without one
+ends in `ask_human`; steps naming a skipped phase are passed over. The
+typical case is an implementer and its reviewer, or the implementer and the
+tester, who disagree: the architect who wrote the design rules first, and
+only then is the user asked.
+
+```yaml
+  - id: implement
+    kind: implement
+    agent: implementer
+    talk_to: [{phase: design, when: anytime, max: 3}]
+    check: {agent: reviewer, max_rounds: 3, on_no_accord: [{consult: design}, ask_human]}
+  - id: verify
+    kind: verify
+    agent: tester
+    max_correction_rounds: 2
+    on_no_accord: [{consult: design}, ask_human]   # implementer and tester disagree
+```
+
+**When the user is needed.** `human: {approve: never | always | when}`.
+With `when`, list conditions, any of which pulls the user in:
+`{difficulty: [large]}`, `{output: {risk: high}}` (declared scalar outputs
+of the same phase, values checked against the type), `{rounds_over: 2}`
+(needs a check or correction loop), `{consulted: true}`. Prefer `when` over
+`always` when the user only wants to see the risky cases.
+
+**Interface requests.** Agents may ask the user to extend the plan with a
+missing typed field or contact while they work; the user agrees per
+objective or saves it into the plan. `max_interface_requests` (per phase,
+or in `defaults`; default 3, `0` turns it off) bounds how often.
+
+**The manager.** Every objective has one; by default it is thin: it passes
+questions, approvals and requests to the user and routes answers back.
+Leave `manager:` out unless the user wants more. Widen it with `can`:
+`add_context` (rewrite items with context), `answer_from_record` (answer
+from recorded decisions), `digest` (a report after each phase), `guide`
+(non-binding guidance to agents), `rule_disputes` (allows `{consult:
+manager}` steps), `approve_interfaces` (agree interface requests for the
+current objective), `approve_phases: [ids]` (give the approval `human`
+asks for on those phases). `agent` picks a plan agent instead of the
+built-in one; `max_turns` bounds its model runs (default 200);
+`manager: {enabled: false}` sends everything straight to the user. Whatever
+the plan says, the manager can never override a failing check, accept an
+exception, change criteria, accept the objective, change or save a plan,
+re-plan, record evidence, stand in for the checker or write to a
+repository; a plan asking for that is invalid. Tell the user this when
+they widen it.
+
+## 6. Write, validate, preview
 
 1. Start from the closest built-in (copy its YAML from the guide), rename it,
    and edit. Keep `description` to one line and write a `use_when` that tells
@@ -148,11 +238,13 @@ independent checks possible.
    `valid` is true.
 3. `accord_preview_plan` with `yaml` (unsaved) or `plan` (saved) to see the
    resolved plan at every difficulty: which phases run, each agent's
-   concrete profile, checks, approvals. Show the user a short table and ask
+   concrete profile, checks, approvals, typed outputs, `talk_to` and the
+   manager. `effective_no_accord` gives each phase's chain as it would run
+   (skipped phases passed over). Show the user a short table and ask
    whether each difficulty looks right. Try the `skip_phases` the selector
    might use.
 
-## 6. Save
+## 7. Save
 
 `accord_save_plan` with the YAML and a `message` saying why ("Docs plan: one
 writer, user accepts"). It refuses invalid YAML and returns the problems;
@@ -166,7 +258,7 @@ question (`accord_questions`) and answers it with `accord_answer_question`,
 option_key `accept` (or `reject` with text to reopen the last authoring
 phase), only with the user's decision.
 
-## 7. Make it used
+## 8. Make it used
 
 Pick one, and confirm with the user:
 
@@ -184,7 +276,7 @@ Pick one, and confirm with the user:
 Precedence: explicit choice at start > project entry > selector > built-in
 default (`full`, `medium`).
 
-## 8. Undo
+## 9. Undo
 
 `accord_config_history` (optionally `file: "plans/<name>.yaml"`, and
 `diff_commit` to see one commit's diff) lists commits. `accord_config_rollback`

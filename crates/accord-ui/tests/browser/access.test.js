@@ -34,10 +34,17 @@ async function markTabbable(page) {
     };
     let n = 0;
     const groups = new Set();
+    for (const e of document.querySelectorAll('[data-kb]')) e.removeAttribute('data-kb');
     for (const e of document.querySelectorAll(sel)) {
-      e.removeAttribute('data-kb');
       if (!visible(e)) continue;
-      if (e.type === 'radio') { const g = `${e.name}`; if (groups.has(g)) continue; groups.add(g); }
+      // A radio group is one Tab stop: its checked radio, else its first.
+      if (e.type === 'radio') {
+        const g = `${e.name}`;
+        if (groups.has(g)) continue;
+        const checked = [...document.getElementsByName(e.name)].find((r) => r.checked && visible(r));
+        groups.add(g);
+        if (checked && checked !== e) { checked.setAttribute('data-kb', String(n++)); continue; }
+      }
       e.setAttribute('data-kb', String(n++));
     }
     return n;
@@ -151,20 +158,45 @@ async function lowContrast(page) {
     const dir = H.fs.mkdtempSync(H.path.join(H.os.tmpdir(), 'accord-bt-files-'));
     const writePlan = (p) => { const f = H.path.join(dir, `${p.name}.yaml`); H.fs.writeFileSync(f, JSON.stringify(p)); return f; };
     const small = plan('layout-small', { author: { profile: 'claude', instructions: 'Keep edits small.' }, tester: { profile: 'claude' } },
-      [{ id: 'implement', kind: 'implement', agent: 'author' }, { id: 'verify', kind: 'verify', agent: 'tester' }]);
+      [{
+        id: 'implement', kind: 'implement', agent: 'author',
+        outputs: { summary_line: { type: 'str', max_len: 120 }, risk: { type: 'enum', values: ['low', 'high'] }, touched: { type: 'list', of: 'file-path', required: false } },
+        check: { agent: 'tester', max_rounds: 2, on_no_accord: ['ask_human'] },
+        human: { approve: 'when', when: [{ difficulty: ['large'] }, { output: { risk: 'high' } }] },
+      }, {
+        id: 'verify', kind: 'verify', agent: 'tester', inputs: ['criteria', 'implement.risk'],
+        talk_to: [{ phase: 'implement', when: 'anytime', max: 2 }], on_no_accord: [{ consult: 'implement' }, 'ask_human'],
+      }]);
+    small.manager = { can: ['digest', 'rule_disputes'] };
     const long = (() => {
       const agents = {};
       const words = 'Keep every change minimal, explain each decision in the commit message, never reformat unrelated files, and report anything surprising to the user before continuing. ';
       for (let i = 1; i <= 15; i += 1) agents[`agent_number_${String(i).padStart(2, '0')}_with_a_long_name`] = { description: `Agent ${i} does a very specific piece of work.`, instructions: words.repeat(6), profile: i % 2 ? 'claude' : { default: 'claude', large: 'codex' }, tools: ['WebSearch', 'Read'] };
       const n = (i) => `agent_number_${String(i).padStart(2, '0')}_with_a_long_name`;
-      return plan('layout-long', agents, [
-        { id: 'research', kind: 'research', agent: n(1), optional: true },
-        { id: 'design', kind: 'design', agent: n(2), check: { agent: n(3), max_rounds: 2, on_no_accord: 'ask_human' } },
-        { id: 'breakdown', kind: 'breakdown', agent: n(4) },
-        { id: 'implement', kind: 'implement', agent: n(5), check: { agent: n(6), max_rounds: 3, independent_provider: true } },
+      const outs = (i) => ({
+        [`summary_${i}`]: { type: 'str', max_len: 200, description: 'A one-line summary of what this phase decided, for the phases after it.' },
+        [`level_${i}`]: { type: 'enum', values: ['low', 'medium', 'high', 'critical'] },
+        [`count_${i}`]: { type: 'int', min: 0, max: 1000 },
+        [`files_${i}`]: { type: 'list', of: 'file-path', max_items: 50, required: false },
+      });
+      const notes = [];
+      const kinds = {};
+      for (let k = 1; k <= 6; k += 1) {
+        kinds[`note_kind_${k}`] = { description: `Custom document kind ${k}.`, produces: 'document', instructions: 'Write the note for the phases after this one.' };
+        notes.push({ id: `note_${k}`, kind: `note_kind_${k}`, agent: n(8 + k), outputs: outs(k + 2), talk_to: [{ phase: k === 1 ? 'design' : `note_${k - 1}`, when: 'anytime', max: 2 }] });
+      }
+      const p = plan('layout-long', agents, [
+        { id: 'research', kind: 'research', agent: n(1), optional: true, outputs: outs(1) },
+        { id: 'design', kind: 'design', agent: n(2), outputs: outs(2), check: { agent: n(3), max_rounds: 2, on_no_accord: [{ consult: 'research' }, 'ask_human'] } },
+        ...notes,
+        { id: 'breakdown', kind: 'breakdown', agent: n(4), inputs: ['objective', 'design.level_2', 'note_6'] },
+        { id: 'implement', kind: 'implement', agent: n(5), outputs: outs(9), check: { agent: n(6), max_rounds: 3, independent_provider: true }, talk_to: [{ phase: 'design', when: 'anytime', max: 3 }] },
         { id: 'integrate', kind: 'integrate', agent: n(7) },
-        { id: 'verify', kind: 'verify', agent: n(8) },
+        { id: 'verify', kind: 'verify', agent: n(8), on_no_accord: [{ consult: 'design' }, 'ask_human'], human: { approve: 'when', when: [{ difficulty: ['large'] }, { rounds_over: 1 }] } },
       ]);
+      p.kinds = kinds;
+      p.manager = { can: ['add_context', 'digest', { approve_phases: ['design'] }] };
+      return p;
     })();
     for (const p of [small, long]) {
       const r = d.accordRaw('plan', 'save', writePlan(p));
@@ -182,9 +214,10 @@ async function lowContrast(page) {
     await page.goto(`${d.base}#/plans/layout-small`);
     await page.getByRole('heading', { name: 'layout-small', level: 1 }).waitFor();
     // Open every agent card so their controls are part of the pass.
-    for (const s of await page.locator('.agent-card > summary').all()) {
+    for (const s of await page.locator('.agent-card > summary, .pgroup > summary').all()) {
       if (!(await s.evaluate((e) => e.parentElement.open))) await s.click();
     }
+    await page.waitForTimeout(300);
     await page.evaluate(() => { window.scrollTo(0, 0); document.querySelector('.skip-link').focus(); });
     const total = await markTabbable(page);
     check(total > 40, `the editor has ${total} tabbable controls`);
@@ -285,6 +318,7 @@ async function lowContrast(page) {
       ['projects', '#/projects'], ['project-edit', '#/projects/edit?name=site'], ['projects-file', '#/projects/file'], ['skills', '#/skills'], ['history', '#/history'],
     ];
     const reportedContrast = {};
+    const perf = [];
     for (const scheme of ['light', 'dark']) {
       for (const width of [1440, 900]) {
         section(`${width}px, ${scheme}`);
@@ -303,7 +337,8 @@ async function lowContrast(page) {
           prev = name;
           await p.waitForFunction(() => !document.querySelector('.loading, .spinner') && document.querySelector('h1'), null, { timeout: 15000 });
           if (name.startsWith('plan')) {
-            for (const s of await p.locator('.agent-card > summary').all()) { if (!(await s.evaluate((e) => e.parentElement.open))) await s.click(); }
+            for (const s of await p.locator('.agent-card > summary, .pgroup > summary').all()) { if (!(await s.evaluate((e) => e.parentElement.open))) await s.click(); }
+            await p.waitForTimeout(200);
           }
           const ov = await overflow(p);
           check(ov.length === 0, `${name}: no horizontal overflow or clipped text${ov.length ? `: ${ov.join(' ;; ')}` : ''}`);
@@ -322,7 +357,7 @@ async function lowContrast(page) {
     }
 
     // ------------------------------------------------------ long plan
-    section('a plan with 15 agents and long instructions');
+    section('a plan with 15 agents, long instructions and 12 phases with typed outputs');
     for (const width of [1440, 900]) {
       const p = await H.newPage(browser, { problems, width, height: 900, scale: 2 });
       await p.goto(`${d.base}#token=${d.token}`);
@@ -333,8 +368,24 @@ async function lowContrast(page) {
       await p.locator('.agent-card').nth(14).waitFor();
       const ms = Date.now() - t0;
       check(ms < 3000, `${width}px: 15 agents render in ${ms} ms`);
-      check((await p.locator('.agent-card').count()) === 15, `${width}px: all 15 agents are listed`);
+      check((await p.locator('.agent-card:not(.kind-card)').count()) === 15, `${width}px: all 15 agents are listed`);
+      check((await p.locator('.phase-card').count()) === 12, `${width}px: all 12 phases are listed`);
       for (const s of await p.locator('.agent-card > summary').all()) { if (!(await s.evaluate((e) => e.parentElement.open))) await s.click(); }
+      // Open all 36 phase groups at once; time until they are all built.
+      const t2 = Date.now();
+      await p.evaluate(() => { for (const d of document.querySelectorAll('.pgroup')) d.open = true; });
+      await H.until('every group to be built', () => p.evaluate(() => [...document.querySelectorAll('.pgroup')].every((d) => d.querySelector('.group-body'))), 5000, 20);
+      const openMs = Date.now() - t2;
+      check(openMs < 1500, `${width}px: all 36 phase groups open in ${openMs} ms`);
+      perf.push(`${width}px: render ${ms} ms, open all groups ${openMs} ms`);
+      // A form edit that rebuilds the whole form (add an output) with everything open.
+      const t3 = Date.now();
+      await p.locator('.phase-card').nth(11).getByRole('button', { name: 'Add output' }).click();
+      await H.until('the new output', () => p.evaluate(() => document.querySelectorAll('.phase-card')[11].querySelectorAll('.out-row').length === 1), 5000, 20);
+      const rebuildMs = Date.now() - t3;
+      check(rebuildMs < 1500, `${width}px: a full form rebuild with every group open takes ${rebuildMs} ms`);
+      perf.push(`${width}px: full rebuild ${rebuildMs} ms`);
+      await p.locator('.phase-card').nth(11).getByRole('button', { name: 'Remove output field_1' }).click();
       const ov = await overflow(p);
       check(ov.length === 0, `${width}px, all agents open: no overflow or clipped text${ov.length ? `: ${ov.join(' ;; ')}` : ''}`);
       // The form scrolls to its end and Save stays reachable.
@@ -349,6 +400,21 @@ async function lowContrast(page) {
       await desc.fill('edited at the end of a long plan');
       await H.until('YAML to follow the form', async () => (await p.getByRole('textbox', { name: 'YAML', exact: true }).inputValue()).includes('edited at the end'), 5000, 50);
       check(Date.now() - t1 < 2000, `${width}px: the YAML follows an edit in ${Date.now() - t1} ms`);
+      perf.push(`${width}px: YAML follows an edit in ${Date.now() - t1} ms`);
+      // The preview and the flow of the long plan.
+      const t4 = Date.now();
+      await p.getByRole('tab', { name: 'Preview' }).click();
+      await p.locator('.pv-details').waitFor();
+      perf.push(`${width}px: preview ${Date.now() - t4} ms`);
+      const t5 = Date.now();
+      await p.getByRole('tab', { name: 'Flow' }).click();
+      await p.locator('.flow-svg').waitFor();
+      check((await p.locator('.flow-node').count()) === 12, `${width}px: the flow draws all 12 phases`);
+      perf.push(`${width}px: flow ${Date.now() - t5} ms`);
+      const ovf = await overflow(p);
+      check(ovf.length === 0, `${width}px, flow open: no overflow or clipped text${ovf.length ? `: ${ovf.join(' ;; ')}` : ''}`);
+      await H.shot(p, `c-long-plan-flow-${width}`);
+      await p.getByRole('tab', { name: 'YAML' }).click();
       await H.until('valid again', () => p.evaluate(() => { const b = [...document.querySelectorAll('.page-actions button')].find((x) => x.textContent.trim() === 'Save'); return b && !b.disabled; }), 15000);
       await p.evaluate(() => { for (const e of document.querySelectorAll('*')) if (e.scrollTop) e.scrollTop = 0; window.scrollTo(0, 0); });
       await H.shot(p, `c-long-plan-top-${width}`);
@@ -356,6 +422,7 @@ async function lowContrast(page) {
     }
 
     // -------------------------------------------------------- hygiene
+    console.log(`  perf: ${perf.join('; ')}`);
     section('hygiene');
     check(problems.length === 0, `no console errors, page errors, failed or external requests${problems.length ? `: ${problems.slice(0, 5).join(' | ')}` : ''}`);
     check(!d.log().includes(d.token), 'the daemon log never holds the token');

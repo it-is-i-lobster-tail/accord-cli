@@ -130,11 +130,13 @@ async function saveDialog(page, message) {
     const research = phases.nth(0);
     await research.locator('label.switch', { hasText: 'Optional' }).click();
     const design = phases.nth(1);
-    await design.locator('label.switch', { hasText: 'I approve the result' }).click();
+    await design.locator('.pgroup-summary', { hasText: 'When I am needed' }).click();
+    await design.getByRole('radiogroup', { name: 'When I approve the result' }).getByText('Always', { exact: true }).click();
     await design.locator('label.switch', { hasText: 'Checked by a second agent' }).click();
     await design.getByLabel('Checker', { exact: true }).selectOption('reviewer');
     await design.getByLabel('Max rounds', { exact: true }).fill('2');
-    await design.getByLabel('When no accord', { exact: true }).selectOption('fail');
+    await design.locator('.pgroup-summary', { hasText: 'Communication' }).click();
+    await design.getByLabel('Final step: If author and checker reach no accord', { exact: true }).selectOption('fail');
     await design.locator('label.switch', { hasText: 'Independent provider' }).click();
     const impl = phases.nth(2);
     await impl.locator('label.switch', { hasText: 'Checked by a second agent' }).click();
@@ -148,7 +150,7 @@ async function saveDialog(page, message) {
 
     await waitValid(page);
     const yaml = await yamlText(page);
-    for (const needle of [`name: ${PLAN}`, 'acceptance: evidence', 'large: codex', 'max_rounds: 2', 'on_no_accord: fail', 'approve: true',
+    for (const needle of [`name: ${PLAN}`, 'acceptance: evidence', 'large: codex', 'max_rounds: 2', 'on_no_accord: fail', 'approve: always',
       'independent_provider: true', 'optional: true', 'max_correction_rounds: 2', 'WebSearch', 'Keep every edit minimal']) {
       check(yaml.includes(needle), `the YAML shows "${needle}"`);
     }
@@ -340,6 +342,107 @@ async function saveDialog(page, message) {
     await page.goto(`${d.base}#/plans/${PLAN}`);
     await page.locator('.code-text').waitFor();
     check((await page.getByLabel('Description', { exact: true }).first().inputValue()) !== 'A change that is not saved.', 'Discard really discards');
+
+    // ------------------------------- typed data, talk_to, chains, manager
+    section('typed outputs, inputs, talk_to, the no-accord chain, human.when and the manager through the form');
+    await page.goto(`${d.base}#/plans/new?from=${PLAN}`);
+    await page.locator('.code-text').waitFor();
+    await page.getByLabel('Name', { exact: true }).first().fill('typed-flow');
+    const tcards = page.locator('.phase-card');
+    const tDesign = tcards.nth(1);
+    const tImpl = tcards.nth(2);
+    await tDesign.locator('.pgroup-summary', { hasText: 'Data' }).click();
+    for (const [name, type] of [['risk', 'enum'], ['breaking', 'bool']]) {
+      await tDesign.getByRole('button', { name: 'Add output' }).click();
+      const nameIn = tDesign.getByLabel('Output name').last();
+      await nameIn.fill(name);
+      await nameIn.press('Tab');
+      await tDesign.getByLabel(`Type of ${name}`, { exact: true }).selectOption(type);
+    }
+    const vals = tDesign.getByLabel('Add to Values of risk');
+    for (const v of ['low', 'high']) { await vals.fill(v); await vals.press('Enter'); }
+    await page.waitForFunction(() => document.querySelector('.code-text').value.includes('risk: {type: enum, values: [low, high]}'));
+    check((await yamlText(page)).includes('breaking: {type: bool}'), 'typed outputs built in the form are written as declarations');
+    check(await tDesign.locator('.builtin-list').isVisible() && (await tDesign.locator('.builtin-list').textContent()).includes('baseline'), 'the built-in fields of the kind are listed read-only');
+
+    await tImpl.locator('.pgroup-summary', { hasText: 'Data' }).click();
+    const addField = tImpl.getByLabel('Add a field of an earlier phase');
+    await addField.waitFor();
+    const offered = await addField.locator('option').evaluateAll((os) => os.map((o) => o.value).filter(Boolean));
+    check(offered.includes('design.risk') && offered.every((v) => /^(research|design)\./.test(v)), `the inputs picker offers only earlier phases' fields (${offered.length})`);
+    check((await tcards.nth(0).locator('.pgroup-summary', { hasText: 'Data' }).count()) === 1, 'every phase has a Data group');
+    await tImpl.getByRole('group', { name: 'Built-in items' }).getByRole('button', { name: 'objective', exact: true }).click();
+    await page.waitForFunction(() => document.querySelector('.code-text').value.includes('inputs: [objective]'));
+    await tImpl.getByLabel('Add a field of an earlier phase').selectOption('design.risk');
+    await page.waitForFunction(() => document.querySelector('.code-text').value.includes('inputs: [objective, design.risk]'));
+    check(true, 'choosing items and a field writes `inputs`');
+
+    await tImpl.locator('.pgroup-summary', { hasText: 'Communication' }).click();
+    await tImpl.getByRole('button', { name: 'Add contact' }).click();
+    await tImpl.getByLabel('Contact 1', { exact: true }).selectOption('design');
+    await page.waitForFunction(() => document.querySelector('.code-text').value.includes('talk_to:\n      - {phase: design, when: anytime}'));
+    check(true, 'a talk_to row is written as one flow entry');
+    const chainTitle = 'If author and checker reach no accord';
+    let adder = tImpl.getByLabel(`Add a step to: ${chainTitle}`);
+    check(await adder.locator('option[value="manager"]').isDisabled(), 'consult manager is disabled while the manager cannot rule disputes');
+    check((await adder.locator('option[value="manager"]').textContent()).includes('rule disputes'), 'the disabled option says why');
+    await tImpl.getByLabel(`Final step: ${chainTitle}`, { exact: true }).selectOption('fail');
+    await page.waitForFunction(() => /\n {6}on_no_accord: fail\n/.test(document.querySelector('.code-text').value));
+    await tImpl.getByLabel(`Add a step to: ${chainTitle}`).selectOption('research');
+    await tImpl.getByLabel(`Add a step to: ${chainTitle}`).selectOption('design');
+    await page.waitForFunction(() => document.querySelector('.code-text').value.includes('on_no_accord: [{consult: research}, {consult: design}, fail]'));
+    check(true, 'steps added after a final step go before it: the final step stays last');
+    await tImpl.getByRole('button', { name: 'Move consult design up' }).click();
+    await page.waitForFunction(() => document.querySelector('.code-text').value.includes('on_no_accord: [{consult: design}, {consult: research}, fail]'));
+    check(true, 'steps reorder with the buttons');
+
+    const mgr = page.locator('.form-section', { has: page.getByRole('heading', { name: 'Manager', exact: true }) });
+    check((await mgr.locator('.never-line').textContent()).includes('override a failing check'), 'the manager section always states what it can never do');
+    await mgr.getByLabel('Rule disputes').check();
+    await page.waitForFunction(() => document.querySelector('.code-text').value.includes('manager:\n  can: [rule_disputes]'));
+    adder = tImpl.getByLabel(`Add a step to: ${chainTitle}`);
+    check(!(await adder.locator('option[value="manager"]').isDisabled()), 'with rule disputes, consult manager is offered');
+    await adder.selectOption('manager');
+    await page.waitForFunction(() => document.querySelector('.code-text').value.includes('[{consult: design}, {consult: research}, {consult: manager}, fail]'));
+    await mgr.getByLabel('Approve phases').check();
+    await mgr.getByRole('group', { name: 'Phases the manager may approve' }).getByRole('button', { name: 'design', exact: true }).click();
+    await page.waitForFunction(() => document.querySelector('.code-text').value.includes('can: [rule_disputes, {approve_phases: [design]}]'));
+    check(true, 'manager abilities are written, approve_phases with its phases');
+
+    await tDesign.locator('.pgroup-summary', { hasText: 'When I am needed' }).click();
+    await tDesign.getByRole('radiogroup', { name: 'When I approve the result' }).getByText('When…', { exact: true }).click();
+    await page.waitForFunction(() => document.querySelector('.code-text').value.includes('approve: when'));
+    await tDesign.getByLabel('Add a condition').selectOption('output');
+    await page.waitForFunction(() => document.querySelector('.code-text').value.includes('- output: {risk: high}'));
+    await tDesign.getByRole('group', { name: 'Value of risk' }).getByRole('button', { name: 'low', exact: true }).click();
+    await page.waitForFunction(() => document.querySelector('.code-text').value.includes('- output: {risk: [low, high]}'));
+    check((await yamlText(page)).includes('- difficulty: [large]'), 'the condition builder writes difficulty and typed output conditions');
+    check(await tDesign.locator('.hint-accent', { hasText: 'manager may give this approval' }).isVisible(), 'the builder says the manager may approve for you');
+    await waitValid(page);
+    const typedYaml = await yamlText(page);
+    const typedTmp = H.path.join(d.home, 'typed.yaml');
+    H.fs.writeFileSync(typedTmp, typedYaml);
+    const tv = d.accordRaw('plan', 'validate', typedTmp);
+    check(tv.code === 0, `accord plan validate accepts the typed plan written by the form ${tv.code === 0 ? '' : tv.stderr}`);
+    await H.shot(page, 'a06b-typed-plan');
+
+    await page.getByRole('tab', { name: 'Preview' }).click();
+    await page.locator('.pv-details').waitFor();
+    await page.getByRole('group', { name: 'Phases to skip in the preview' }).getByRole('button', { name: 'research', exact: true }).click();
+    await page.waitForFunction(() => document.querySelector('.preview-summary')?.textContent.includes('Skipped: research'));
+    const implDetail = page.locator('.pv-detail', { has: page.locator('.pv-detail-id', { hasText: /^implement$/ }) });
+    await implDetail.locator('summary').click();
+    const chainShown = await implDetail.locator('.pv-chain').first().textContent();
+    check(chainShown.startsWith('consult design → consult the manager → fail') && chainShown.includes('passed over: consult research'), `the preview shows the effective chain after the skip (${chainShown})`);
+    check((await implDetail.textContent()).includes('design → risk'), 'the preview lists the inputs');
+    await H.shot(page, 'a06c-typed-preview');
+    await page.getByRole('tab', { name: 'Flow' }).click();
+    await page.locator('.flow-svg').waitFor();
+    check((await page.locator('.flow-node').count()) === 4, 'the flow view draws the four phases');
+    check((await page.locator('.flow-text-list li').nth(2).textContent()).includes('May consult design'), 'the flow view has a text version');
+    await page.getByRole('tab', { name: 'YAML' }).click();
+    await saveDialog(page, 'Typed plan from the form');
+    check(d.json('plan', 'list').some((p) => p.name === 'typed-flow' && p.valid), 'the daemon lists the typed plan as valid');
 
     // ---------------------------------------------------- sign out
     section('sign out, wrong token, expired token');

@@ -125,6 +125,12 @@ export function applyProblems(root, problems) {
   for (const el of root.querySelectorAll('.field-error')) el.remove();
   for (const el of root.querySelectorAll('[aria-invalid="true"]')) el.removeAttribute('aria-invalid');
   for (const el of root.querySelectorAll('.has-error')) el.classList.remove('has-error');
+  // Lazily built groups (the plan form's phase groups) that hold a problem are built first.
+  for (const d of root.querySelectorAll('details[data-lazy]')) {
+    const prefixes = d.dataset.lazy.split(' ').filter(Boolean);
+    const hit = problems.some((p) => prefixes.some((px) => p.path === px || p.path.startsWith(`${px}.`) || p.path.startsWith(`${px}[`)));
+    if (hit && d.buildNow) d.buildNow();
+  }
   const index = new Map();
   for (const el of root.querySelectorAll('[data-path]')) {
     if (!index.has(el.dataset.path)) index.set(el.dataset.path, el);

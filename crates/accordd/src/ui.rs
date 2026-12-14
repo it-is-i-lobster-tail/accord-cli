@@ -12,12 +12,16 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use accord_config::{Actor, ChangeBy, ConfigRepo, SyncReport};
 use accord_core::{Code, Config, Error};
-use accord_plan::{PhaseKind, ProjectSpec, ResolvedProfile};
+use accord_plan::{
+    Approve, BuiltinOutputs, NoAccordChain, PhaseKind, Produces, ProjectSpec, ResolvedProfile,
+    TalkTarget,
+};
 use accord_ui::{
     BackendError, BackendResult, ChangeNote, Commit, CommitDiff, ConfigBackend, ConfigStatus,
-    Difficulty, Document, FileProblems, OutsideEdit, PhaseSummary, PlanSource, PlanSummary,
-    Preview, PreviewRequest, Problem, ProfileInfo, ResolvedAgent, ResolvedCheck, ResolvedPhase,
-    ResolvedPlan, Saved, Schemas, Skill, SkillSummary, UiAuth, Validation,
+    Corrections, Difficulty, Document, FileProblems, HumanRule, NoAccord, NoAccordStep,
+    OutsideEdit, PhaseOutputs, PhaseSummary, PlanSource, PlanSummary, Preview, PreviewRequest,
+    Problem, ProfileInfo, ResolvedAgent, ResolvedCheck, ResolvedManager, ResolvedPhase,
+    ResolvedPlan, Saved, Schemas, Skill, SkillSummary, TalkTo, UiAuth, Validation,
 };
 use async_trait::async_trait;
 use serde_json::Value;
@@ -52,8 +56,9 @@ pub fn router(
 /// [`ConfigBackend`] over a [`ConfigRepo`].
 pub struct RepoBackend {
     repo: ConfigRepo,
-    /// Service round limits, shown where a check has no `max_rounds`.
-    limits: (u32, u32, u32),
+    /// Service round limits, shown where a check has no `max_rounds`:
+    /// design, plan, review cycles, corrections.
+    limits: (u32, u32, u32, u32),
     recent: Arc<Mutex<Vec<OutsideEdit>>>,
 }
 
@@ -167,6 +172,77 @@ fn difficulty(d: accord_plan::Difficulty) -> Difficulty {
     }
 }
 
+/// A value in its JSON form (`Null` if it cannot be written, which plain
+/// plan types never are).
+macro_rules! json {
+    ($v:expr) => {
+        serde_json::to_value($v).unwrap_or(Value::Null)
+    };
+}
+
+/// A map of field declarations as a JSON object.
+macro_rules! object {
+    ($v:expr) => {
+        match serde_json::to_value($v) {
+            Ok(Value::Object(m)) => m,
+            _ => serde_json::Map::new(),
+        }
+    };
+}
+
+fn step(s: &accord_plan::NoAccordStep) -> NoAccordStep {
+    match s {
+        accord_plan::NoAccordStep::Consult(t) => {
+            NoAccordStep::consult(t.phase().unwrap_or(accord_plan::MANAGER))
+        }
+        other => NoAccordStep::terminal(&other.to_string()),
+    }
+}
+
+/// The effective chain, and the written steps it passes over.
+fn no_accord(written: Option<&NoAccordChain>, effective: Option<NoAccordChain>) -> NoAccord {
+    let effective = effective.unwrap_or_default();
+    NoAccord {
+        steps: effective.steps().iter().map(step).collect(),
+        passed_over: written
+            .map(|w| {
+                w.steps()
+                    .iter()
+                    .filter(|s| !effective.steps().contains(s))
+                    .map(step)
+                    .collect()
+            })
+            .unwrap_or_default(),
+    }
+}
+
+fn builtin_json(b: &BuiltinOutputs) -> Value {
+    serde_json::json!({ "scope": b.scope.to_string(), "fields": object!(&b.fields) })
+}
+
+/// What each kind publishes itself (see [`Schemas::builtin_outputs`]).
+fn builtin_outputs() -> Value {
+    let kinds: serde_json::Map<String, Value> = PhaseKind::ALL
+        .iter()
+        .map(|k| {
+            (
+                k.to_string(),
+                builtin_json(&accord_plan::builtin_outputs(*k)),
+            )
+        })
+        .collect();
+    let produces: serde_json::Map<String, Value> = Produces::ALL
+        .iter()
+        .map(|p| {
+            (
+                p.to_string(),
+                builtin_json(&accord_plan::custom_builtin_outputs(*p)),
+            )
+        })
+        .collect();
+    serde_json::json!({ "kinds": kinds, "produces": produces })
+}
+
 fn agent(a: &accord_plan::ResolvedAgent) -> ResolvedAgent {
     let (selection, profiles) = match &a.profile {
         ResolvedProfile::Fixed(p) => ("fixed", vec![p.clone()]),
@@ -193,6 +269,7 @@ impl RepoBackend {
                 limit(l.max_design_rounds),
                 limit(l.max_plan_rounds),
                 limit(l.max_review_cycles),
+                limit(l.max_correction_rounds),
             ),
             recent: Arc::new(Mutex::new(start_sync.iter().map(outside).collect())),
         }
@@ -242,29 +319,91 @@ impl RepoBackend {
             difficulty: difficulty(r.difficulty),
             acceptance: r.acceptance.to_string(),
             skipped: r.skipped.clone(),
-            phases: r
-                .phases
-                .iter()
-                .map(|p| ResolvedPhase {
-                    id: p.id.clone(),
-                    kind: p.kind.to_string(),
-                    produces: p.custom.as_ref().map(|k| k.produces.to_string()),
-                    agent: agent(&p.author),
-                    check: p.check.as_ref().map(|c| ResolvedCheck {
-                        agent: agent(&c.agent),
-                        independent_provider: c.independent_provider,
-                        max_rounds: self.max_rounds(p, c.max_rounds),
-                        on_no_accord: c.on_no_accord.to_string(),
-                    }),
-                    human_approve: p.human_approve,
-                    handoff: p
-                        .handoff
+            phases: r.phases.iter().map(|p| self.phase(r, p)).collect(),
+            manager: ResolvedManager {
+                enabled: r.manager.enabled,
+                agent: r.manager.agent.as_ref().map(agent),
+                default_agent: r.manager.default_agent,
+                can: r.manager.can.iter().map(|v| json!(v)).collect(),
+                max_turns: r.manager.max_turns,
+            },
+        }
+    }
+
+    fn phase(
+        &self,
+        r: &accord_plan::ResolvedPlan,
+        p: &accord_plan::ResolvedPhase,
+    ) -> ResolvedPhase {
+        let approve = if p.human_approve && p.human.approve == Approve::Never {
+            Approve::Always
+        } else {
+            p.human.approve
+        };
+        let builtin = p.builtin_outputs();
+        let inputs: Option<Vec<String>> = p
+            .handoff
+            .as_ref()
+            .map(|h| h.iter().map(ToString::to_string).collect());
+        let corrections = (p.on_no_accord.is_some()
+            || p.max_correction_rounds.is_some()
+            || p.kind == PhaseKind::Verify)
+            .then(|| Corrections {
+                max_rounds: p.max_correction_rounds.unwrap_or(self.limits.3),
+                no_accord: no_accord(p.on_no_accord.as_ref(), r.effective_no_accord(&p.id, true)),
+            });
+        ResolvedPhase {
+            id: p.id.clone(),
+            kind: p.kind.to_string(),
+            produces: p.custom.as_ref().map(|k| k.produces.to_string()),
+            agent: agent(&p.author),
+            check: p.check.as_ref().map(|c| {
+                let na = no_accord(Some(&c.on_no_accord), r.effective_no_accord(&p.id, false));
+                ResolvedCheck {
+                    agent: agent(&c.agent),
+                    independent_provider: c.independent_provider,
+                    max_rounds: self.max_rounds(p, c.max_rounds),
+                    on_no_accord: na
+                        .steps
                         .iter()
-                        .flatten()
-                        .map(ToString::to_string)
-                        .collect(),
+                        .map(NoAccordStep::label)
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                    no_accord: na,
+                }
+            }),
+            human_approve: approve == Approve::Always,
+            human: HumanRule {
+                approve: approve.to_string(),
+                when: p.human.when.iter().map(|v| json!(v)).collect(),
+                manager_approves: approve != Approve::Never && r.manager.may_approve_phase(&p.id),
+            },
+            handoff: inputs
+                .clone()
+                .unwrap_or_else(|| vec!["(default for the kind)".to_owned()]),
+            inputs,
+            outputs: PhaseOutputs {
+                scope: p.outputs.scope.to_string(),
+                declared: object!(&p.outputs.declared),
+                builtin_scope: builtin.scope.to_string(),
+                builtin: object!(&builtin.fields),
+            },
+            talk_to: p
+                .talk_to
+                .iter()
+                .map(|t| TalkTo {
+                    phase: match &t.target {
+                        TalkTarget::Phase(id) => Some(id.clone()),
+                        TalkTarget::Human => None,
+                    },
+                    human: t.target == TalkTarget::Human,
+                    when: t.when.to_string(),
+                    max: t.max,
                 })
                 .collect(),
+            questions: p.questions.to_string(),
+            corrections,
+            max_interface_requests: p.max_interface_requests,
         }
     }
 
@@ -571,6 +710,7 @@ impl ConfigBackend for RepoBackend {
             selector: json(s.selector)?,
             projects: json(s.projects)?,
             guide: ConfigRepo::guide(),
+            builtin_outputs: builtin_outputs(),
         })
     }
 

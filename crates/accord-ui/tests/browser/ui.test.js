@@ -279,12 +279,14 @@ async function shot(page, name) {
     await page.waitForFunction(() => /phases:\n  - id: threat-model\n    kind: threat-model\n/.test(document.querySelector('.code-text').value));
     check(true, 'the custom phase moved before implement');
     const impl = page.locator('[data-path="phases[1]"]');
-    const chip = impl.getByRole('button', { name: 'threat-model', exact: true });
-    check(await chip.isVisible(), 'later phases offer the earlier document as a handoff chip');
-    check((await page.locator('[data-path="phases[0]"]').getByRole('button', { name: 'threat-model', exact: true }).count()) === 0, 'a phase does not offer its own document');
+    await impl.locator('.pgroup-summary', { hasText: 'Data' }).click();
+    await page.locator('[data-path="phases[0]"] .pgroup-summary', { hasText: 'Data' }).click();
+    const chip = impl.getByRole('group', { name: 'Earlier phases' }).getByRole('button', { name: 'threat-model', exact: true });
+    check(await chip.isVisible(), 'later phases offer the earlier phase as an input chip');
+    check((await page.locator('[data-path="phases[0]"]').getByRole('group', { name: 'Earlier phases' }).count()) === 0, 'the first phase offers no earlier phase');
     await chip.click();
-    await page.waitForFunction(() => document.querySelector('.code-text').value.includes('handoff: [threat-model]'));
-    check(true, 'the handoff chip writes the phase id');
+    await page.waitForFunction(() => document.querySelector('.code-text').value.includes('inputs: [threat-model]'));
+    check(true, 'the input chip writes the phase id');
     await page.waitForFunction(() => !document.querySelector('.page-actions .btn-primary').disabled);
     await shot(page, 'plan-custom-phases-light');
     await kindsSection.scrollIntoViewIfNeeded();
@@ -326,6 +328,58 @@ async function shot(page, name) {
     await dk.close();
 
     check((await cspViolations(page)).length === 0, 'no CSP violations (light)');
+
+    console.log('typed data, chains and the flow view');
+    await page.goto(`${base}#/plans/docs`);
+    await page.locator('.code-text').waitFor();
+    const docsYaml = await yaml.inputValue();
+    const deep = '      deep: {type: object, fields: {inner: {type: object, fields: {x: {type: int}}}}}\n';
+    await yaml.fill(docsYaml.replace('      headline: {type: str', `${deep}      headline: {type: str`));
+    await page.waitForFunction(() => document.querySelector('.problems-ok')?.textContent.includes('Valid'));
+    const notes = page.locator('.phase-card', { has: page.locator('.phase-id', { hasText: /^notes$/ }) });
+    const write = page.locator('.phase-card', { has: page.locator('.phase-id', { hasText: /^write$/ }) });
+    await notes.locator('.pgroup-summary', { hasText: 'Data' }).click();
+    await notes.locator('.nested-yaml', { hasText: 'inner' }).waitFor();
+    check(await notes.locator('.nested-yaml .yaml-note').isVisible(), 'an object nested deeper than the form shows says “edit in YAML”');
+    await notes.getByLabel('Description of headline').fill('The headline.');
+    await page.waitForFunction(() => document.querySelector('.code-text').value.includes('description: The headline.'));
+    const afterEdit = await yaml.inputValue();
+    check(/deep:\n\s+type: object\n\s+fields:\n\s+inner:\n\s+type: object\n\s+fields:\n\s+x: \{type: int\}/.test(afterEdit), 'a construct the form cannot express survives a form edit elsewhere');
+    // handoff is shown as inputs, rewritten as inputs only on edit
+    await write.locator('.pgroup-summary', { hasText: 'Data' }).click();
+    await write.getByRole('group', { name: 'Built-in items' }).waitFor();
+    check(await write.locator('.yaml-note', { hasText: 'handoff' }).isVisible(), 'an old `handoff` is shown as inputs with a note');
+    check((await yaml.inputValue()).includes('handoff: [objective, criteria, decisions]'), 'handoff is kept until the inputs are edited');
+    await write.getByRole('group', { name: 'Built-in items' }).getByRole('button', { name: 'brief', exact: true }).click();
+    await page.waitForFunction(() => document.querySelector('.code-text').value.includes('inputs: [objective, criteria, decisions, brief]'));
+    check(!(await yaml.inputValue()).includes('handoff:'), 'editing writes `inputs` instead of `handoff`');
+    await page.locator('.toast.show', { hasText: 'inputs' }).waitFor();
+    check(true, 'the rewrite is announced once');
+    check((await write.getByRole('group', { name: 'Earlier phases' }).count()) === 0, 'the first phase offers no earlier phase as input');
+    // keyboard reorder of chain steps keeps focus on the moved step
+    await notes.locator('.pgroup-summary', { hasText: 'Communication' }).click();
+    const down = notes.getByRole('button', { name: 'Move consult write down' });
+    await down.focus();
+    await page.keyboard.press('Enter');
+    await page.waitForFunction(() => document.querySelector('.code-text').value.includes('on_no_accord: [{consult: manager}, {consult: write}, ask_human]'));
+    check(await page.evaluate(() => document.activeElement?.getAttribute('aria-label')?.startsWith('Move consult write')), 'reordering by keyboard keeps focus on the moved step');
+    // an inexpressible chain is read-only with a note
+    const y2 = await yaml.inputValue();
+    await yaml.fill(y2.replace('on_no_accord: [{consult: manager}, {consult: write}, ask_human]', 'on_no_accord: [{consult: write}, ask_human, fail]'));
+    await notes.locator('.chain .yaml-note').first().waitFor();
+    check((await page.locator('.problems-list').textContent()).includes('on_no_accord'), 'a step after a final step is a problem');
+    await yaml.fill(y2);
+    await page.waitForFunction(() => document.querySelector('.problems-ok')?.textContent.includes('Valid'));
+    await page.getByRole('tab', { name: 'Flow' }).click();
+    await page.locator('.flow-svg').waitFor();
+    check((await page.locator('.flow-node').count()) === 2, 'the flow view draws a node per phase');
+    check((await page.locator('.flow-svg .flow-data').count()) >= 1 && (await page.locator('.flow-svg .flow-talk').count()) >= 1, 'data and consult arrows are drawn');
+    await page.locator('.flow-node').first().focus();
+    check(await page.evaluate(() => document.activeElement?.classList.contains('flow-node')), 'flow nodes are keyboard reachable');
+    check((await page.locator('.flow-node').nth(1).getAttribute('aria-label')).includes('May consult write'), 'each node describes its connections');
+    await page.locator('.flow-text summary').click();
+    check((await page.locator('.flow-text-list li').count()) === 2, 'the flow has a text version');
+    await page.getByRole('tab', { name: 'YAML' }).click();
 
     console.log('dark screenshots');
     const dark = await newPage(browser, 'dark', problems);

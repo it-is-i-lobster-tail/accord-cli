@@ -183,12 +183,13 @@ async function noToast(page) {
     await tm.locator('.phase-id', { hasText: 'threat-model' }).waitFor();
     check(await tm.getByText('A document.').isVisible(), 'the custom phase says it produces a document');
     await tm.getByRole('button', { name: 'Move threat-model up' }).click();
-    const implChip = page.locator('[data-path="phases[1]"]').getByRole('button', { name: 'threat-model', exact: true });
+    await page.locator('[data-path="phases[1]"] .pgroup-summary', { hasText: 'Data' }).click();
+    const implChip = page.locator('[data-path="phases[1]"]').getByRole('group', { name: 'Earlier phases' }).getByRole('button', { name: 'threat-model', exact: true });
     await implChip.waitFor();
     await implChip.click();
-    await page.waitForFunction(() => document.querySelector('.code-text').value.includes('handoff: [threat-model]'));
+    await page.waitForFunction(() => document.querySelector('.code-text').value.includes('inputs: [threat-model]'));
     await page.waitForFunction(() => !document.querySelector('.page-actions .btn-primary').disabled);
-    check(true, 'the daemon validates the handoff of the earlier document');
+    check(true, 'the daemon validates the input of the earlier document');
     await page.getByRole('tab', { name: 'Preview' }).click();
     await page.locator('.pv-table').waitFor();
     const pv = await page.locator('.pv-table tbody').textContent();
@@ -246,6 +247,29 @@ async function noToast(page) {
     check((await page.locator('[data-banner="problems"]').textContent()).includes('plans/broken.yaml'), 'problems-elsewhere banner names the file');
     check(git('log', '-1', '--format=%s').length > 0 && git('status', '--porcelain').trim() === '', 'the hand edit was committed');
     await shot(page, 'real-outside-edit');
+
+    console.log('typed data and chains from the daemon');
+    await page.goto(`${base}#/plans/full`);
+    await page.locator('.code-text').waitFor();
+    const fullImpl = page.locator('.phase-card', { has: page.locator('.phase-id', { hasText: /^implement$/ }) });
+    await fullImpl.locator('.pgroup-summary', { hasText: 'Communication' }).click();
+    await fullImpl.locator('.chain-step', { hasText: 'design' }).first().waitFor();
+    check(true, 'the built-in full plan shows its consult-design chain in the form');
+    check((await fullImpl.getByLabel('Contact 1').inputValue()) === 'design', 'and its talk_to entry');
+    await fullImpl.locator('.pgroup-summary', { hasText: 'Data' }).click();
+    await fullImpl.locator('.builtin-list').waitFor();
+    check((await fullImpl.locator('.builtin-list').textContent()).includes('worktree'), 'the daemon sends the built-in fields of each kind');
+    await page.getByRole('tab', { name: 'Preview' }).click();
+    await page.locator('.pv-details').waitFor();
+    const pvImpl = page.locator('.pv-detail', { has: page.locator('.pv-detail-id', { hasText: /^implement$/ }) });
+    await pvImpl.locator('summary').click();
+    check((await pvImpl.locator('.pv-chain').first().textContent()).startsWith('consult design'), 'the daemon\'s preview resolves the no-accord chain');
+    check((await page.locator('.pv-manager').textContent()).includes('Built-in manager'), 'the daemon\'s preview shows the manager');
+    await shot(page, 'real-full-preview-details');
+    await page.getByRole('tab', { name: 'Flow' }).click();
+    await page.locator('.flow-svg').waitFor();
+    check((await page.locator('.flow-node').count()) >= 5, 'the flow view draws the daemon\'s plan');
+    await page.getByRole('tab', { name: 'YAML' }).click();
 
     console.log('dark');
     const dark = await newPage(browser, 'dark', problems);
