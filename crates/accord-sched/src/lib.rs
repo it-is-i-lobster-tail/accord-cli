@@ -25,6 +25,7 @@
 #![warn(missing_docs)]
 
 mod claim;
+mod comms;
 mod context;
 mod executor;
 mod planned;

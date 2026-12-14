@@ -21,6 +21,8 @@ fn matrix_equals_go_table() {
     ];
     let mut all = vec![User];
     all.extend(agents);
+    let mut consulted = agents.to_vec();
+    consulted.push(Manager);
     // Copied from internal/api/api.go `Permitted`, in Go's order.
     let go: Vec<(&str, Vec<Persona>)> = vec![
         ("objective.create", vec![User]),
@@ -62,6 +64,16 @@ fn matrix_equals_go_table() {
         // Typed data and interface requests (docs/PLANS.md).
         ("interface.request", agents.to_vec()),
         ("field.supply", agents.to_vec()),
+        // Communication (docs/PLANS.md "Who a phase may talk to", "Manager").
+        ("job.park", agents.to_vec()),
+        ("consult.request", agents.to_vec()),
+        ("consult.answer", consulted.clone()),
+        ("manager.ask", vec![User]),
+        ("manager.reply", vec![Manager]),
+        ("manager.answer", vec![Manager]),
+        ("manager.guide", vec![Manager]),
+        ("manager.note", vec![Manager]),
+        ("manager.approve", vec![Manager]),
     ];
     assert_eq!(go.len(), Op::ALL.len());
     for (name, want) in go {

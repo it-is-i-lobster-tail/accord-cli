@@ -291,8 +291,10 @@ pub struct EngineBackend {
     engine: Engine,
     entries: Vec<Entry>,
     user_ops: Vec<Op>,
-    /// job ID → the attempt's allowed ops (fixed by job kind and the
-    /// objective's plan), so `tools/list` needs no database read.
+    /// attempt ID → the attempt's allowed ops (fixed by job kind and the
+    /// objective's plan when the attempt starts; a plan amended later
+    /// takes effect from the next attempt), so `tools/list` needs no
+    /// database read.
     kinds: Mutex<HashMap<String, Vec<Op>>>,
     meta: ServerMeta,
     config: Option<accord_config::ConfigRepo>,
@@ -360,12 +362,12 @@ impl EngineBackend {
     fn allowed(&self, who: &Identity) -> Vec<Op> {
         match who {
             Identity::User => self.user_ops.clone(),
-            Identity::Attempt { job_id, .. } => {
+            Identity::Attempt { attempt_id, .. } => {
                 let cached = self
                     .kinds
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
-                    .get(job_id)
+                    .get(attempt_id)
                     .cloned();
                 match cached {
                     Some(ops) => ops,
@@ -387,19 +389,19 @@ impl EngineBackend {
         })
     }
 
-    fn remember_kind(&self, job_id: &str, ops: Vec<Op>) {
+    fn remember_kind(&self, attempt_id: &str, ops: Vec<Op>) {
         let mut m = self.kinds.lock().unwrap_or_else(PoisonError::into_inner);
         if m.len() >= KIND_CACHE_MAX {
             m.clear();
         }
-        m.insert(job_id.to_owned(), ops);
+        m.insert(attempt_id.to_owned(), ops);
     }
 
-    fn known_kind(&self, job_id: &str) -> bool {
+    fn known_kind(&self, attempt_id: &str) -> bool {
         self.kinds
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .contains_key(job_id)
+            .contains_key(attempt_id)
     }
 }
 
@@ -413,8 +415,8 @@ impl ToolBackend for EngineBackend {
             .authenticate_async(bearer.map(str::to_owned))
             .await
             .map_err(|e| AuthError::new(e.message))?;
-        if let Identity::Attempt { job_id, .. } = &who
-            && !self.known_kind(job_id)
+        if let Identity::Attempt { attempt_id, .. } = &who
+            && !self.known_kind(attempt_id)
         {
             let eng = self.engine.clone();
             let w = who.clone();
@@ -422,7 +424,7 @@ impl ToolBackend for EngineBackend {
             if let Ok(ops) = ops
                 && !ops.is_empty()
             {
-                self.remember_kind(job_id, ops);
+                self.remember_kind(attempt_id, ops);
             }
         }
         Ok(who)

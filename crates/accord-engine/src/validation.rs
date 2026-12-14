@@ -713,7 +713,8 @@ pub fn approval_submit(
             } else {
                 let mut d = t.data.clone();
                 d.review_cycles += 1;
-                let bound = b.task_round_limit(t) * (1 + review_grants);
+                let bound = b.task_round_limit(t) * (1 + review_grants)
+                    + crate::consult::ruled(b, Escalation::ReviewCycles.as_str(), &t.rec.id);
                 let st = if d.review_cycles >= bound {
                     TaskState::Escalated
                 } else {
@@ -1206,7 +1207,30 @@ pub fn question_ask(b: &Board, p: &QuestionAsk, source: &str) -> Result<Question
         subject_id: String::new(),
         answer: None,
         interface: None,
+        ticket: None,
+        manager: None,
     })
+}
+
+/// `question.ask` with `insist`: the insisted ticket is an agent question
+/// of the same job that the manager answered from the record.
+pub fn insist_on(b: &Board, ticket: &str, job_id: &str) -> Result<()> {
+    let Some(q) = b.question_by_id(ticket) else {
+        return Err(Error::invalid(format!(
+            "insist: {ticket} is not a question of this objective"
+        )));
+    };
+    if q.data.ticket.as_ref().is_none_or(|t| t.job_id != job_id) {
+        return Err(Error::invalid(format!(
+            "insist: {ticket} is not one of your requests"
+        )));
+    }
+    if q.data.manager.is_none() {
+        return Err(Error::invalid(format!(
+            "insist: {ticket} was not answered by the manager; the user answers it"
+        )));
+    }
+    Ok(())
 }
 
 /// `question.answer`: an open question; an option key that exists, or text

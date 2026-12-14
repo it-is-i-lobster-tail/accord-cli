@@ -312,14 +312,6 @@ impl Board {
         u32::try_from(n.max(0)).unwrap_or(u32::MAX)
     }
 
-    /// Whether `phase` needed a consultation or a ruling. Always `false`
-    /// until consultations exist: this is the one place the communication
-    /// stage feeds `human.when`'s `consulted` condition.
-    pub fn phase_consulted(&self, phase: &ResolvedPhase) -> bool {
-        let _ = phase;
-        false
-    }
-
     /// Whether the user must approve `phase`'s accepted result
     /// ([`accord_plan::human_required`] over the objective's difficulty, the
     /// phase's declared outputs, its rounds and whether it was consulted).

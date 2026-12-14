@@ -30,6 +30,7 @@ fn separator_question(blocks_task: bool) -> Question {
         ],
         recommendation: "equals: it is the simplest to parse in sh.".into(),
         blocks_task,
+        ..Question::default()
     }
 }
 
@@ -71,9 +72,11 @@ fn question_scenario() -> accord_e2e::scenario::Scenario {
     sc
 }
 
-/// A design-time question with options stops the objective (waiting_input),
-/// nothing further is scheduled until the user answers, the answer is kept on
-/// the record and reaches later workers.
+/// A design-time question with options (blocking the architect's result,
+/// the default) parks the design job: its baseline is refused, the
+/// objective waits (waiting_input), nothing further is scheduled until the
+/// user answers; the answer resumes the same design job, is kept on the
+/// record and reaches later workers.
 #[test]
 fn architect_question_blocks_objective() {
     let mut e = new_env(question_scenario());
@@ -176,15 +179,23 @@ fn architect_question_blocks_objective() {
     }
     let ch = e.trace_for("challenge");
     chk!(s, ch.len() == 1, "challenge ran {} times", ch.len());
-    // The baseline proposed with the question was not challenged as is: the
-    // architect revisited the design with the answer in its prompt.
+    // The baseline proposed with the question was refused (the question
+    // blocks the result): the design job parked and resumed in the same
+    // session with the answer in its prompt.
     let des = e.trace_for("design");
     chk!(
         s,
-        des.len() == 2 && !des[0].marker && des[1].marker,
-        "design runs should be (question, revision with the answer): {:?}",
-        des.iter().map(|d| d.marker).collect::<Vec<_>>()
+        des.len() == 2 && !des[0].marker && des[0].parked && des[1].marker && !des[1].parked,
+        "design runs should be (question + park, resumed with the answer): {:?}",
+        des.iter().map(|d| (d.marker, d.parked)).collect::<Vec<_>>()
     );
+    if des.len() == 2 {
+        chk!(
+            s,
+            des[1].resume && des[1].session == des[0].session,
+            "the parked design job resumes its session"
+        );
+    }
     if ch.len() == 1 {
         chk!(
             s,
@@ -200,8 +211,8 @@ fn architect_question_blocks_objective() {
                 approved += 1;
                 chk!(
                     s,
-                    r.data.n("round") == 2,
-                    "approved baseline round {}, want 2",
+                    r.data.n("round") == 1,
+                    "approved baseline round {}, want 1 (the parked round resumed)",
                     r.data.n("round")
                 );
             }
@@ -211,8 +222,8 @@ fn architect_question_blocks_objective() {
     }
     chk!(
         s,
-        approved == 1 && superseded == 1,
-        "baselines: approved={approved} superseded={superseded}, want 1/1"
+        approved == 1 && superseded == 0,
+        "baselines: approved={approved} superseded={superseded}, want 1/0"
     );
     let dec = e.view("decisions");
     let aq = dec.a("answered_questions");

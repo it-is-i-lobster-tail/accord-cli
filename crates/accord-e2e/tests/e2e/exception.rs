@@ -22,7 +22,13 @@ fn persistent_failure_scenario() -> Scenario {
     sc.implement.insert(
         "fix-*".into(),
         vec![ImplRound {
-            files: [("NOTES.md".to_owned(), "tried; still failing\n".to_owned())].into(),
+            // Each corrective task (one more after the architect's ruling)
+            // leaves its own note.
+            files: [(
+                "NOTES.md".to_owned(),
+                "tried {task_key}; still failing\n".to_owned(),
+            )]
+            .into(),
             summary: "Investigated; no code change fixes the round trip yet".into(),
             ..ImplRound::default()
         }],
@@ -30,7 +36,9 @@ fn persistent_failure_scenario() -> Scenario {
     sc
 }
 
-/// Runs until the correction bound is exhausted: all work approved, candidate 2
+/// Runs until the correction bound is exhausted (and the one more round the
+/// architect's ruling grants, the full plan's `{consult: design}` step): all
+/// work approved, candidate 3
 /// built and failing, the user asked what to do.
 fn drive_to_failed_escalation() -> (Env, Value, Value) {
     let mut e = Env::new(persistent_failure_scenario(), |c: &mut Config| {
@@ -66,8 +74,8 @@ fn failed_check_blocks_readiness_despite_approvals() {
         ev.s("result") == "fail"
             && ev.b("current")
             && !ev.s("procedure").is_empty()
-            && rt.n("evidence_count") == 2,
-        "failed criterion must rest on current failing evidence (2 runs): {ev} count={}",
+            && rt.n("evidence_count") == 3,
+        "failed criterion must rest on current failing evidence (3 runs): {ev} count={}",
         rt.n("evidence_count")
     );
     for p in ["writer:", "reader:"] {
@@ -81,8 +89,8 @@ fn failed_check_blocks_readiness_despite_approvals() {
     let w = e.work();
     chk!(
         s,
-        w.a("tasks").len() == 3,
-        "want original 2 tasks + 1 corrective, got {}",
+        w.a("tasks").len() == 4,
+        "want original 2 tasks + 1 corrective + 1 after the ruling, got {}",
         w.a("tasks").len()
     );
     for tk in w.a("tasks") {
@@ -160,8 +168,8 @@ fn failed_check_blocks_readiness_despite_approvals() {
         .collect();
     chk!(
         s,
-        ver.len() == 2 && ver.iter().all(|t| t.mode == "ok"),
-        "want 2 completed verifications (candidates 1 and 2), got {:?}",
+        ver.len() == 3 && ver.iter().all(|t| t.mode == "ok"),
+        "want 3 completed verifications (candidates 1 to 3), got {:?}",
         ver.iter().map(|t| &t.mode).collect::<Vec<_>>()
     );
     for j in e.jobs_of("verify") {
@@ -177,8 +185,8 @@ fn failed_check_blocks_readiness_despite_approvals() {
     let fv = e.view("findings");
     chk!(
         s,
-        fv.n("blocking_open") == 2,
-        "want 2 blocking findings (one per failed candidate), got {}: {}",
+        fv.n("blocking_open") == 3,
+        "want 3 blocking findings (one per failed candidate), got {}: {}",
         fv.n("blocking_open"),
         fv["groups"]
     );
@@ -309,7 +317,7 @@ fn accepted_exception_path() {
     let n = e.trace_for("implement").len();
     chk!(
         s,
-        n == 3,
+        n == 4,
         "continuing must not start more corrective work for excepted findings: {n} implement runs"
     );
     let acc = e.acceptance();

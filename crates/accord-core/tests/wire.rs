@@ -140,6 +140,9 @@ fn kinds_prefixes_and_states() {
         (Kind::Decision, "decision", "dec"),
         (Kind::Output, "output", "out"),
         (Kind::Published, "published", "pub"),
+        (Kind::Consultation, "consultation", "cons"),
+        (Kind::ManagerRequest, "manager_request", "mreq"),
+        (Kind::ManagerNote, "manager_note", "mnote"),
     ];
     assert_eq!(Kind::ALL.len(), want.len());
     for (k, s, p) in want {
@@ -612,6 +615,8 @@ fn question_payload() {
         escalation: Some(Escalation::ReviewCycles),
         subject_id: "task_1".into(),
         interface: None,
+        ticket: None,
+        manager: None,
         answer: Some(Answer {
             option_key: "a".into(),
             text: "go".into(),
@@ -711,7 +716,8 @@ fn personas_actor_identity() {
             "tester",
             "selector",
             "author",
-            "checker"
+            "checker",
+            "manager"
         ]
     );
     assert_eq!(
@@ -774,6 +780,8 @@ fn job_kinds() {
         (JobKind::Custom, "custom", Persona::Author),
         (JobKind::CustomCheck, "custom_check", Persona::Checker),
         (JobKind::Supply, "supply", Persona::Author),
+        (JobKind::Consult, "consult", Persona::Author),
+        (JobKind::Manage, "manage", Persona::Manager),
     ];
     assert_eq!(JobKind::ALL.len(), want.len());
     for (k, s, p) in want {
@@ -782,11 +790,25 @@ fn job_kinds() {
     }
     assert_eq!(
         JobState::STRS,
-        ["queued", "running", "succeeded", "failed", "cancelled"]
+        [
+            "queued",
+            "running",
+            "succeeded",
+            "failed",
+            "cancelled",
+            "waiting"
+        ]
     );
     assert_eq!(
         AttemptState::STRS,
-        ["running", "succeeded", "failed", "uncertain", "abandoned"]
+        [
+            "running",
+            "succeeded",
+            "failed",
+            "uncertain",
+            "abandoned",
+            "parked"
+        ]
     );
     assert_eq!(AssignmentState::STRS, ["active", "released"]);
 }
@@ -989,6 +1011,7 @@ fn event_row() {
             "job.succeeded",
             "job.failed",
             "job.cancelled",
+            "job.waiting",
             "attempt.uncertain",
             "attempt.reconciled",
             "escalated",
@@ -1240,6 +1263,7 @@ fn op_cases() -> Vec<(Op, Value, ChangeData)> {
                 }],
                 recommendation: "a".into(),
                 blocks: vec!["task_1".into()],
+                ..Default::default()
             }),
         ),
         (
@@ -1326,6 +1350,7 @@ fn op_cases() -> Vec<(Op, Value, ChangeData)> {
                 max: 0,
                 why: "w".into(),
                 without_it: "guess".into(),
+                ..Default::default()
             }),
         ),
         (
@@ -1334,6 +1359,85 @@ fn op_cases() -> Vec<(Op, Value, ChangeData)> {
             ChangeData::FieldSupply(accord_core::ops::FieldSupply {
                 name: "api_url".into(),
                 value: json!("https://x.example"),
+            }),
+        ),
+        (
+            Op::JobPark,
+            json!({"done_so_far": "half", "waiting_on": ["q_1"]}),
+            ChangeData::JobPark(accord_core::ops::JobPark {
+                done_so_far: "half".into(),
+                waiting_on: vec!["q_1".into()],
+            }),
+        ),
+        (
+            Op::ConsultRequest,
+            json!({"phase": "design", "question": "why?", "ticket_blocks": "part", "part": "api"}),
+            ChangeData::ConsultRequest(accord_core::ops::ConsultRequest {
+                phase: "design".into(),
+                question: "why?".into(),
+                ticket_blocks: Some(accord_core::record::TicketBlocks::Part),
+                part: "api".into(),
+                ..Default::default()
+            }),
+        ),
+        (
+            Op::ConsultAnswer,
+            json!({"answer": "because", "ruling": "guidance"}),
+            ChangeData::ConsultAnswer(accord_core::ops::ConsultAnswer {
+                answer: "because".into(),
+                ruling: Some(accord_core::record::Ruling::Guidance),
+                ..Default::default()
+            }),
+        ),
+        (
+            Op::ManagerAsk,
+            json!({"question": "status?"}),
+            ChangeData::ManagerAsk(accord_core::ops::ManagerAsk {
+                question: "status?".into(),
+            }),
+        ),
+        (
+            Op::ManagerReply,
+            json!({"answer": "fine", "based_on": ["dec_1"]}),
+            ChangeData::ManagerReply(accord_core::ops::ManagerReply {
+                answer: "fine".into(),
+                based_on: vec!["dec_1".into()],
+            }),
+        ),
+        (
+            Op::ManagerAnswer,
+            json!({"ticket": "q_1", "answer": "a", "based_on": ["dec_1"]}),
+            ChangeData::ManagerAnswer(accord_core::ops::ManagerAnswer {
+                ticket: "q_1".into(),
+                answer: "a".into(),
+                based_on: vec!["dec_1".into()],
+            }),
+        ),
+        (
+            Op::ManagerGuide,
+            json!({"phase": "design", "text": "t"}),
+            ChangeData::ManagerGuide(accord_core::ops::ManagerGuide {
+                phase: "design".into(),
+                text: "t".into(),
+                ..Default::default()
+            }),
+        ),
+        (
+            Op::ManagerNote,
+            json!({"kind": "digest", "target": "design", "text": "t"}),
+            ChangeData::ManagerNote(accord_core::ops::ManagerNoteOp {
+                kind: "digest".into(),
+                target: "design".into(),
+                text: "t".into(),
+                ..Default::default()
+            }),
+        ),
+        (
+            Op::ManagerApprove,
+            json!({"question": "q_1", "text": "ok"}),
+            ChangeData::ManagerApprove(accord_core::ops::ManagerApprove {
+                question: "q_1".into(),
+                text: "ok".into(),
             }),
         ),
     ]
@@ -1374,6 +1478,15 @@ fn op_names() {
         "output.submit",
         "interface.request",
         "field.supply",
+        "job.park",
+        "consult.request",
+        "consult.answer",
+        "manager.ask",
+        "manager.reply",
+        "manager.answer",
+        "manager.guide",
+        "manager.note",
+        "manager.approve",
     ];
     assert_eq!(Op::STRS, want);
     for (op, s) in Op::ALL.iter().zip(want) {

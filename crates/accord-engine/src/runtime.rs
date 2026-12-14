@@ -114,6 +114,15 @@ pub(crate) fn finish_attempt(inner: &Inner, out: AttemptOutcome) -> Result<()> {
         let mut j = tx.get_job(&at.job_id)?;
         let obj = j.objective_id.clone();
         let now = inner.clock.now();
+        let mut w = Wtx::new(inner, tx, format!("finish:{}", at.id), Actor::coordinator());
+        w.obj_id.clone_from(&obj);
+        // An attempt that parked, or ended while a request that blocks its
+        // result is open, ends waiting (no failure, no budget used).
+        let parked = if j.state == JobState::Running && out.kind != OutcomeKind::Failed {
+            w.parks(&j, &at)?
+        } else {
+            None
+        };
         at.state = match out.kind {
             OutcomeKind::Succeeded => AttemptState::Succeeded,
             OutcomeKind::Abandoned => AttemptState::Abandoned,
@@ -131,17 +140,34 @@ pub(crate) fn finish_attempt(inner: &Inner, out: AttemptOutcome) -> Result<()> {
             at.log.clone_from(&out.log);
         }
         revoke_attempt_token(&mut at);
-        tx.update_attempt(&at)?;
-        if let Ok(mut a) = tx.get_assignment(&j.assignment_id) {
+        if let Ok(mut a) = w.tx.get_assignment(&j.assignment_id) {
             a.attempts += 1;
             a.cost_usd += out.cost_usd;
             if !out.session_id.is_empty() {
                 a.session_id.clone_from(&out.session_id);
             }
-            tx.update_assignment(&a)?;
+            w.tx.update_assignment(&a)?;
         }
-        let mut w = Wtx::new(inner, tx, format!("finish:{}", at.id), Actor::coordinator());
-        w.obj_id.clone_from(&obj);
+        if let Some(done) = parked {
+            let (obj_rec, _) = w.objective()?;
+            let dead = matches!(
+                obj_rec.state_as::<Objective>()?,
+                ObjectiveState::Cancelled | ObjectiveState::Failed
+            );
+            if dead {
+                at.state = AttemptState::Parked;
+                w.tx.update_attempt(&at)?;
+                w.set_job_state(j, JobState::Cancelled, "objective is no longer running")?;
+            } else {
+                w.park_attempt(j, &mut at, &done)?;
+                w.tx.update_attempt(&at)?;
+            }
+            w.settle()?;
+            drop(w);
+            let c = committed(tx, start, &obj)?;
+            return Ok(((), c));
+        }
+        w.tx.update_attempt(&at)?;
         if j.state == JobState::Running {
             let (obj_rec, _) = w.objective()?;
             let obj_state = obj_rec.state_as::<Objective>()?;
@@ -217,7 +243,12 @@ pub(crate) fn finish_attempt(inner: &Inner, out: AttemptOutcome) -> Result<()> {
                         .is_some_and(|ph| {
                             ph.on_attempts_exhausted == accord_plan::OnAttemptsExhausted::Fail
                         });
-                    if !dead && fail {
+                    if kind == accord_core::JobKind::Manage {
+                        // Nothing waits on the manager: its requests fail
+                        // and the items for the user stay as they are.
+                        let failed = w.tx.get_job(&jid)?;
+                        w.manager_job_failed(&failed, &out.error)?;
+                    } else if !dead && fail {
                         w.fail_objective(&format!(
                             "job {jid} ({kind}) failed: {why} after {started} attempt(s) (on_attempts_exhausted: fail): {}",
                             out.error

@@ -645,8 +645,39 @@ impl Harness {
             note: format!("worker {}", j.kind),
             ..Default::default()
         };
-        let res = self.eng.report(&c.who, req);
+        let res = self.eng.report(&c.who, req.clone());
         self.ran.push(j.kind);
+        // A result refused while a request that blocks it is open: like a
+        // real worker, report the rest and end the run (it parks).
+        if let Err(e) = &res
+            && e.code == Code::Gate
+            && e.details.as_ref().and_then(|d| d.get("park")) == Some(&serde_json::json!(true))
+        {
+            let terminal = accord_core::ops::terminal_ops(j.kind);
+            let rest: Vec<Change> = req
+                .changes
+                .iter()
+                .filter(|c| !terminal.contains(&c.op))
+                .cloned()
+                .collect();
+            let first = if rest.is_empty() {
+                None
+            } else {
+                Some(self.eng.report(
+                    &c.who,
+                    ReportRequest {
+                        request_id: format!("{}-rest", req.request_id),
+                        changes: rest,
+                        ..req.clone()
+                    },
+                ))
+            };
+            self.finish(&c, OutcomeKind::Retry, "no result", "");
+            return match first {
+                Some(r) => r,
+                None => res,
+            };
+        }
         match &res {
             Err(e) => self.finish(&c, OutcomeKind::Rejected, &e.message, e.code.as_str()),
             Ok(_) => self.finish(&c, OutcomeKind::Succeeded, "", ""),
@@ -966,6 +997,33 @@ pub fn default_behavior(h: &mut Harness, j: &Job) -> Vec<Change> {
             )]
         }
         JobKind::CustomCheck => vec![approve_change(h, &j.subject_id, "")],
+        JobKind::Consult => {
+            let input = job_input(j);
+            let cid = input["consultation"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned();
+            let dispute = h
+                .board()
+                .consultation_by_id(&cid)
+                .is_some_and(|c| c.data.dispute.is_some());
+            vec![ch(
+                Op::ConsultAnswer,
+                &accord_core::ops::ConsultAnswer {
+                    answer: format!("fake answer to {cid}"),
+                    ruling: dispute.then_some(accord_core::record::Ruling::Guidance),
+                    data: None,
+                    consultation: String::new(),
+                },
+            )]
+        }
+        JobKind::Manage => vec![ch(
+            Op::ManagerReply,
+            &accord_core::ops::ManagerReply {
+                answer: "fake manager reply".into(),
+                based_on: Vec::new(),
+            },
+        )],
         JobKind::Supply => {
             let input = job_input(j);
             vec![ch(

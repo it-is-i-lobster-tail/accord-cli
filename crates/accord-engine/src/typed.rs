@@ -322,6 +322,7 @@ impl Wtx<'_, '_> {
             ));
         }
         let req = build_request(p, &phase.id)?;
+        let ticket = crate::tickets::ticket(&a.job, p.ticket_blocks, &p.part, "")?;
         let probe = InterfaceAsk {
             asker_phase: phase.id.clone(),
             asker_job: a.job.id.clone(),
@@ -457,7 +458,7 @@ impl Wtx<'_, '_> {
                 .phase_by_id(from_phase)
                 .is_some_and(|s| b.phase_result_done(s));
         }
-        self.raise_interface_question(&b, &a, &phase, ask, used + 1)
+        self.raise_interface_question(&b, &a, &phase, ask, used + 1, ticket)
     }
 
     fn raise_interface_question(
@@ -467,6 +468,7 @@ impl Wtx<'_, '_> {
         phase: &ResolvedPhase,
         ask: InterfaceAsk,
         n: usize,
+        ticket: accord_core::record::Ticket,
     ) -> Result<()> {
         let what = describe(&ask.request);
         let agent = if a.assignment.agent.is_empty() {
@@ -546,6 +548,8 @@ impl Wtx<'_, '_> {
             subject_id: format!("{}:{n}", phase.id),
             answer: None,
             interface: Some(to_value(&ask)?),
+            ticket: Some(ticket),
+            manager: None,
         };
         let _ = b;
         let id = self.derived_id(Kind::Question.id_prefix());

@@ -90,6 +90,33 @@ string_enum! {
         /// [`FieldSupply`]: the supplying phase's author publishes one field
         /// it was asked for (terminal for `supply`).
         FieldSupply = "field.supply",
+        /// [`JobPark`]: an agent ends its attempt waiting for answers its
+        /// result depends on (any agent job; costs no attempt budget).
+        JobPark = "job.park",
+        /// [`ConsultRequest`]: an agent consults another phase's author
+        /// agent its phase's `talk_to` allows (not terminal).
+        ConsultRequest = "consult.request",
+        /// [`ConsultAnswer`]: the consulted agent answers (terminal for
+        /// `consult`; the manager's ruling on `{consult: manager}` too).
+        ConsultAnswer = "consult.answer",
+        /// [`ManagerAsk`]: the user asks the objective's manager.
+        ManagerAsk = "manager.ask",
+        /// [`ManagerReply`]: the manager ends its run (terminal for
+        /// `manage`).
+        ManagerReply = "manager.reply",
+        /// [`ManagerAnswer`]: the manager answers an agent's question from
+        /// the record (`answer_from_record`).
+        ManagerAnswer = "manager.answer",
+        /// [`ManagerGuide`]: non-binding guidance to a working agent
+        /// (`guide`).
+        ManagerGuide = "manager.guide",
+        /// [`ManagerNoteOp`]: item context (`add_context`) or a phase
+        /// digest (`digest`).
+        ManagerNote = "manager.note",
+        /// [`ManagerApprove`]: the approval `human` requires on a listed
+        /// phase (`approve_phases`), or "add for this objective" on an
+        /// interface request (`approve_interfaces`).
+        ManagerApprove = "manager.approve",
     }
 }
 
@@ -108,6 +135,20 @@ const ALL_AGENTS_AND_USER: &[Persona] = &[
     P::Tester,
     P::Author,
     P::Checker,
+];
+const MANAGER: &[Persona] = &[P::Manager];
+const CONSULTED: &[Persona] = &[
+    P::Researcher,
+    P::Architect,
+    P::Challenger,
+    P::Planner,
+    P::Implementer,
+    P::Reviewer,
+    P::Integrator,
+    P::Tester,
+    P::Author,
+    P::Checker,
+    P::Manager,
 ];
 const ALL_AGENTS: &[Persona] = &[
     P::Researcher,
@@ -163,6 +204,14 @@ pub const fn permitted(op: Op) -> &'static [Persona] {
         Op::FindingResolve | Op::FindingDismiss => USER,
         Op::QuestionAsk => ALL_AGENTS,
         Op::QuestionAnswer | Op::ExceptionAccept | Op::ExceptionRevoke | Op::JobRetry => USER,
+        Op::JobPark | Op::ConsultRequest => ALL_AGENTS,
+        Op::ConsultAnswer => CONSULTED,
+        Op::ManagerAsk => USER,
+        Op::ManagerReply
+        | Op::ManagerAnswer
+        | Op::ManagerGuide
+        | Op::ManagerNote
+        | Op::ManagerApprove => MANAGER,
     }
 }
 
@@ -189,6 +238,8 @@ pub const fn terminal_ops(kind: JobKind) -> &'static [Op] {
         JobKind::Custom => &[Op::OutputSubmit],
         JobKind::CustomCheck => &[Op::ApprovalSubmit],
         JobKind::Supply => &[Op::FieldSupply],
+        JobKind::Consult => &[Op::ConsultAnswer],
+        JobKind::Manage => &[Op::ManagerReply],
     }
 }
 
@@ -320,6 +371,15 @@ impl Change {
             Op::OutputSubmit => D::OutputSubmit(self.decode()?),
             Op::InterfaceRequest => D::InterfaceRequest(self.decode()?),
             Op::FieldSupply => D::FieldSupply(self.decode()?),
+            Op::JobPark => D::JobPark(self.decode()?),
+            Op::ConsultRequest => D::ConsultRequest(self.decode()?),
+            Op::ConsultAnswer => D::ConsultAnswer(self.decode()?),
+            Op::ManagerAsk => D::ManagerAsk(self.decode()?),
+            Op::ManagerReply => D::ManagerReply(self.decode()?),
+            Op::ManagerAnswer => D::ManagerAnswer(self.decode()?),
+            Op::ManagerGuide => D::ManagerGuide(self.decode()?),
+            Op::ManagerNote => D::ManagerNote(self.decode()?),
+            Op::ManagerApprove => D::ManagerApprove(self.decode()?),
         })
     }
 }
@@ -360,6 +420,15 @@ pub enum ChangeData {
     OutputSubmit(OutputSubmit),
     InterfaceRequest(InterfaceRequest),
     FieldSupply(FieldSupply),
+    JobPark(JobPark),
+    ConsultRequest(ConsultRequest),
+    ConsultAnswer(ConsultAnswer),
+    ManagerAsk(ManagerAsk),
+    ManagerReply(ManagerReply),
+    ManagerAnswer(ManagerAnswer),
+    ManagerGuide(ManagerGuide),
+    ManagerNote(ManagerNoteOp),
+    ManagerApprove(ManagerApprove),
 }
 
 impl ChangeData {
@@ -399,6 +468,15 @@ impl ChangeData {
             D::OutputSubmit(_) => Op::OutputSubmit,
             D::InterfaceRequest(_) => Op::InterfaceRequest,
             D::FieldSupply(_) => Op::FieldSupply,
+            D::JobPark(_) => Op::JobPark,
+            D::ConsultRequest(_) => Op::ConsultRequest,
+            D::ConsultAnswer(_) => Op::ConsultAnswer,
+            D::ManagerAsk(_) => Op::ManagerAsk,
+            D::ManagerReply(_) => Op::ManagerReply,
+            D::ManagerAnswer(_) => Op::ManagerAnswer,
+            D::ManagerGuide(_) => Op::ManagerGuide,
+            D::ManagerNote(_) => Op::ManagerNote,
+            D::ManagerApprove(_) => Op::ManagerApprove,
         }
     }
 
@@ -442,6 +520,15 @@ impl ChangeData {
             D::OutputSubmit(p) => enc(p),
             D::InterfaceRequest(p) => enc(p),
             D::FieldSupply(p) => enc(p),
+            D::JobPark(p) => enc(p),
+            D::ConsultRequest(p) => enc(p),
+            D::ConsultAnswer(p) => enc(p),
+            D::ManagerAsk(p) => enc(p),
+            D::ManagerReply(p) => enc(p),
+            D::ManagerAnswer(p) => enc(p),
+            D::ManagerGuide(p) => enc(p),
+            D::ManagerNote(p) => enc(p),
+            D::ManagerApprove(p) => enc(p),
         }
     }
 }
@@ -793,6 +880,16 @@ pub struct QuestionAsk {
         deserialize_with = "null_default"
     )]
     pub blocks: Vec<String>,
+    /// What the answer blocks for the asking agent (default `result`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ticket_blocks: Option<crate::record::TicketBlocks>,
+    /// The part of the work it blocks (`ticket_blocks: part`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub part: String,
+    /// A ticket the manager answered from the record whose answer the
+    /// agent does not accept: the user is asked.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub insist: String,
 }
 
 /// `job.retry`.
@@ -849,6 +946,12 @@ pub struct InterfaceRequest {
     /// What the agent would do without it.
     #[serde(default)]
     pub without_it: String,
+    /// What the outcome blocks for the asking agent (default `result`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ticket_blocks: Option<crate::record::TicketBlocks>,
+    /// The part of the work it blocks (`ticket_blocks: part`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub part: String,
 }
 
 /// `field.supply`: the value of the one field a `supply` job publishes.
@@ -860,6 +963,147 @@ pub struct FieldSupply {
     /// The value, validated against the field's declaration.
     #[serde(default)]
     pub value: Value,
+}
+
+/// `job.park`: the agent ends its attempt waiting for the answers its
+/// result depends on.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct JobPark {
+    /// What the agent has done so far (handed back when it resumes).
+    #[serde(default)]
+    pub done_so_far: String,
+    /// The tickets it waits on (informative; the engine knows them).
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "null_default"
+    )]
+    pub waiting_on: Vec<String>,
+}
+
+/// `consult.request`: a question to another phase's author agent.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ConsultRequest {
+    /// The phase to consult (one the asker's phase may talk to anytime).
+    #[serde(default)]
+    pub phase: String,
+    /// The question.
+    #[serde(default)]
+    pub question: String,
+    /// Context for the consulted agent.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub context: String,
+    /// What the answer blocks (default `result`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ticket_blocks: Option<crate::record::TicketBlocks>,
+    /// The part of the work it blocks.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub part: String,
+}
+
+/// `consult.answer`: the consulted agent's answer (and ruling).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ConsultAnswer {
+    /// The answer.
+    #[serde(default)]
+    pub answer: String,
+    /// The ruling (required on a dispute).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ruling: Option<crate::record::Ruling>,
+    /// Typed data for the asker.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data: Option<Value>,
+    /// The consultation (the manager's rulings name it; a consult job's
+    /// is its subject).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub consultation: String,
+}
+
+/// `manager.ask`: the user's question to the objective's manager.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ManagerAsk {
+    /// The question (or a status request).
+    #[serde(default)]
+    pub question: String,
+}
+
+/// `manager.reply`: the manager's reply that ends its run.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ManagerReply {
+    /// The reply (to the user's questions in this run; else a summary of
+    /// what the run did).
+    #[serde(default)]
+    pub answer: String,
+    /// The records the reply is based on.
+    #[serde(default, deserialize_with = "null_default")]
+    pub based_on: Vec<String>,
+}
+
+/// `manager.answer`: the manager answers an agent's question itself.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ManagerAnswer {
+    /// The question (the agent's ticket).
+    #[serde(default)]
+    pub ticket: String,
+    /// The answer: an option key of the question, or text.
+    #[serde(default)]
+    pub answer: String,
+    /// Records of this objective that settle the question.
+    #[serde(default, deserialize_with = "null_default")]
+    pub based_on: Vec<String>,
+}
+
+/// `manager.guide`: guidance to the agents of a phase or a task.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ManagerGuide {
+    /// The phase id (or empty with `task`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub phase: String,
+    /// The task id (or empty with `phase`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub task: String,
+    /// The guidance.
+    #[serde(default)]
+    pub text: String,
+    /// Also open a blocking finding on the phase (or task), e.g. when a
+    /// later answer contradicts a submitted result.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub finding: bool,
+}
+
+/// `manager.note`: context for an inbox item or a phase digest.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ManagerNoteOp {
+    /// `context` (`add_context`) or `digest` (`digest`).
+    #[serde(default)]
+    pub kind: String,
+    /// The inbox item (context) or phase (digest).
+    #[serde(default)]
+    pub target: String,
+    /// The text.
+    #[serde(default)]
+    pub text: String,
+    /// context: duplicate items merged into `target`.
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "null_default"
+    )]
+    pub merges: Vec<String>,
+    /// context: position in the inbox (lower first).
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub order: i64,
+}
+
+/// `manager.approve`: an approval the plan lets the manager give.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ManagerApprove {
+    /// The `phase_approval` or `interface_request` question.
+    #[serde(default)]
+    pub question: String,
+    /// Why.
+    #[serde(default)]
+    pub text: String,
 }
 
 /// The durable outcome of an accepted report.

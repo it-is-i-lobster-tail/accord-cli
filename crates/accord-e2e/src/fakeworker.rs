@@ -23,7 +23,8 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use accord_e2e::scenario::{
-    self, Crash, DesignRound, ImplRound, Question, Scenario, Section, TraceLine, mode,
+    self, ConsultAsk, ConsultReply, Crash, DesignRound, ImplRound, ManagerRun, Question, Scenario,
+    Section, TraceLine, mode,
 };
 use accord_mcp::{Client, ToolError};
 use serde::Deserialize;
@@ -233,6 +234,7 @@ impl Worker {
             task_id: task_id.clone(),
             task_key: task_key.clone(),
             inputs: checkin["inputs"].to_string(),
+            tickets: checkin["tickets"].to_string(),
             ..TraceLine::default()
         };
         let mut w = Worker {
@@ -415,12 +417,29 @@ impl Worker {
                 if q.blocks_task && !self.task_id.is_empty() {
                     a["blocks"] = json!([self.task_id]);
                 }
+                if !q.blocks.is_empty() {
+                    a["blocks"] = json!(q.blocks);
+                }
+                if !q.part.is_empty() {
+                    a["part"] = json!(q.part);
+                }
                 a
             })
             .collect()
     }
 
+    /// Whether this run resumes a parked one (its check-in lists the
+    /// tickets of its earlier requests): it does not ask again.
+    fn resumed(&self) -> bool {
+        self.checkin["tickets"]
+            .as_array()
+            .is_some_and(|a| !a.is_empty())
+    }
+
     async fn ask(&self, qs: &[Question]) -> Res<()> {
+        if self.resumed() {
+            return Ok(());
+        }
         for a in self.questions(qs) {
             self.must("accord_ask_question", a).await?;
         }
@@ -607,7 +626,21 @@ impl Worker {
             }
         }
         self.trace.head = self.head();
-        let r = self.must(tool, args.clone()).await?;
+        let r = match self.call(tool, args.clone()).await {
+            Ok(r) => r,
+            // A request that blocks the result is open: park, as the
+            // tool error says; the job resumes in this session.
+            Err(e) if e.code == "gate" && e.details.as_ref().is_some_and(|d| d["park"] == true) => {
+                self.must(
+                    "accord_park",
+                    json!({"done_so_far": format!("ready to call {tool}")}),
+                )
+                .await?;
+                self.trace.parked = true;
+                return Ok(Value::Null);
+            }
+            Err(e) => return Err(format!("{tool}: {}: {}", e.code, e.message)),
+        };
         self.trace.records = r["records"]
             .as_array()
             .map(|a| {
@@ -649,6 +682,8 @@ impl Worker {
             scenario::job::CUSTOM => self.custom().await,
             scenario::job::CUSTOM_CHECK => self.custom_check().await,
             scenario::job::SUPPLY => self.supply().await,
+            scenario::job::CONSULT => self.consult().await,
+            scenario::job::MANAGE => self.manage().await,
             other => Err(format!("unknown job {other:?}")),
         }
     }
@@ -881,6 +916,7 @@ impl Worker {
             })
             .collect();
         self.ask(&r.questions).await?;
+        self.consult_requests("design").await;
         self.terminal(
             "accord_propose_design",
             json!({"sections": sections, "rationale": r.rationale}),
@@ -953,7 +989,21 @@ impl Worker {
     }
 
     async fn implement(&mut self) -> Res<()> {
-        let idx = self.counter(&format!("implement:{}", self.task_id));
+        // A task matched by a prefix entry (`fix-*`) counts its runs across
+        // every task of that prefix: the Nth corrective run takes entry N.
+        let pattern = if self.sc.implement.contains_key(&self.task_key) {
+            None
+        } else {
+            self.sc
+                .implement
+                .keys()
+                .find(|k| k.ends_with('*') && self.task_key.starts_with(k.trim_end_matches('*')))
+                .cloned()
+        };
+        let idx = match pattern {
+            Some(p) => self.counter(&format!("implement-prefix:{p}")),
+            None => self.counter(&format!("implement:{}", self.task_id)),
+        };
         self.trace.round = idx;
         let rounds = lookup_key(&self.sc.implement, &self.task_key).ok_or_else(|| {
             format!(
@@ -973,6 +1023,7 @@ impl Worker {
             if let Some(d) = full.parent() {
                 std::fs::create_dir_all(d).map_err(|e| format!("mkdir {}: {e}", d.display()))?;
             }
+            let content = content.replace("{task_key}", &self.task_key);
             std::fs::write(&full, content).map_err(|e| format!("write {}: {e}", full.display()))?;
         }
         for p in &r.delete {
@@ -992,6 +1043,18 @@ impl Worker {
             ));
         }
         self.ask(&r.questions).await?;
+        if !r.then_gate.is_empty() {
+            let p = scenario::state_dir(&self.sc_path)
+                .join("gates")
+                .join(&r.then_gate);
+            let deadline = Instant::now() + Duration::from_secs(300);
+            while Instant::now() < deadline && !p.exists() {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            let c = self.must("accord_checkin", json!({})).await?;
+            self.trace.tickets_after = c["tickets"].to_string();
+        }
+        self.consult_requests("implement").await;
         let mut summary = if r.summary.is_empty() {
             format!("Implemented task {}", self.task_key)
         } else {
@@ -1167,9 +1230,163 @@ impl Worker {
             }
         }
         self.trace.result = results.join(",");
+        self.consult_requests("verify").await;
         self.terminal(
             "accord_complete_verification",
             json!({"summary": "Verified the candidate by running each criterion's check"}),
+        )
+        .await?;
+        Ok(())
+    }
+}
+
+impl Worker {
+    // ------------------------------------------------------------ communication
+
+    fn consult_args(c: &ConsultAsk) -> Value {
+        let mut a = json!({"phase": c.phase, "question": c.question});
+        if !c.blocks.is_empty() {
+            a["blocks"] = json!(c.blocks);
+        }
+        if !c.part.is_empty() {
+            a["part"] = json!(c.part);
+        }
+        a
+    }
+
+    async fn consult_one(&mut self, c: &ConsultAsk) {
+        let out = match self
+            .client
+            .call("accord_consult", Self::consult_args(c))
+            .await
+        {
+            Ok(v) => v["ticket"]["id"].as_str().unwrap_or_default().to_owned(),
+            Err(e) => format!("error:{}", e.code),
+        };
+        self.trace.consults.push(out);
+    }
+
+    /// The consultations scripted for `phase`, on its first run only.
+    async fn consult_requests(&mut self, phase: &str) {
+        let Some(list) = self.sc.consults.get(phase).cloned() else {
+            return;
+        };
+        if self.resumed() || self.counter(&format!("consults:{phase}")) > 0 {
+            return;
+        }
+        for c in &list {
+            self.consult_one(c).await;
+        }
+    }
+
+    /// A consult job: answer the consultation (asking onward first when
+    /// scripted).
+    async fn consult(&mut self) -> Res<()> {
+        let input = &self.checkin["job"]["input"];
+        let phase = input["phase"].as_str().unwrap_or_default().to_owned();
+        let cid = input["consultation"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
+        let resumed = self.resumed();
+        let n = self.counter(&format!("consult:{phase}"));
+        let list = self
+            .sc
+            .consult_replies
+            .get(&phase)
+            .cloned()
+            .unwrap_or_default();
+        // A resumed run answers with the reply of the run it resumes.
+        let idx = if resumed { (n - 1).max(0) } else { n };
+        let r: ConsultReply = pick(&list, idx, ConsultReply::default());
+        if let (Some(o), false) = (&r.onward, resumed) {
+            self.consult_one(o).await;
+        }
+        let answer = if r.answer.is_empty() {
+            format!("The author of {phase} answers {cid}: keep to the approved design.")
+        } else {
+            r.answer.clone()
+        };
+        let ruling = if r.ruling.is_empty() {
+            "guidance".to_owned()
+        } else {
+            r.ruling.clone()
+        };
+        self.trace.consulted = format!("{cid}:{ruling}");
+        self.terminal(
+            "accord_answer_consult",
+            json!({"answer": answer, "ruling": ruling}),
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// A manage job: what the scenario asks, then the reply.
+    async fn manage(&mut self) -> Res<()> {
+        let n = self.counter("manage");
+        let r: ManagerRun = pick(&self.sc.manager, n, ManagerRun::default());
+        let qs = self
+            .call("accord_questions", json!({}))
+            .await
+            .map_err(|e| format!("accord_questions: {}: {}", e.code, e.message))?;
+        let open: Vec<Value> = qs["questions"].as_array().cloned().unwrap_or_default();
+        if r.answer_from_record {
+            let decision = self.checkin["records"]
+                .as_array()
+                .and_then(|a| {
+                    a.iter()
+                        .find(|x| x["kind"] == "decision" || x["kind"] == "criterion")
+                        .and_then(|x| x["id"].as_str().map(str::to_owned))
+                })
+                .unwrap_or_default();
+            for q in &open {
+                let id = q["id"].as_str().unwrap_or_default();
+                if q["escalation"].as_str().is_some_and(|e| !e.is_empty()) {
+                    continue;
+                }
+                let out = match self
+                    .client
+                    .call(
+                        "accord_manager_answer",
+                        json!({"ticket": id, "answer": "As the record says: keep the line format.", "based_on": [decision]}),
+                    )
+                    .await
+                {
+                    Ok(_) => format!("answered:{id}"),
+                    Err(e) => format!("error:{}:{id}", e.code),
+                };
+                self.trace.manager.push(out);
+            }
+        }
+        if r.approve_phases {
+            for q in &open {
+                let id = q["id"].as_str().unwrap_or_default();
+                if q["escalation"] != "phase_approval" {
+                    continue;
+                }
+                let out = match self
+                    .client
+                    .call(
+                        "accord_manager_approve",
+                        json!({"question": id, "text": "approved for the user"}),
+                    )
+                    .await
+                {
+                    Ok(_) => format!("approved:{id}"),
+                    Err(e) => format!("error:{}:{id}", e.code),
+                };
+                self.trace.manager.push(out);
+            }
+        }
+        let reply = if r.reply.is_empty() {
+            format!("Status: {} open question(s).", open.len())
+        } else {
+            r.reply.clone()
+        };
+        self.trace.manager.push("reply".into());
+        self.terminal(
+            "accord_manager_reply",
+            json!({"answer": reply, "based_on": []}),
         )
         .await?;
         Ok(())

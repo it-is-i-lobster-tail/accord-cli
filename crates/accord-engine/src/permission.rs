@@ -136,17 +136,33 @@ pub fn allowed_ops_for(persona: Persona, kind: Option<JobKind>) -> Vec<Op> {
             .filter(|op| is_permitted(*op, Persona::User))
             .collect(),
         _ => {
-            // A supply job runs on the supplying phase author's assignment,
-            // whatever its persona.
-            let Some(kind) = kind.filter(|k| k.persona() == persona || *k == JobKind::Supply)
-            else {
+            // A supply or consult job runs on the phase author's
+            // assignment, whatever its persona.
+            let Some(kind) = kind.filter(|k| {
+                k.persona() == persona || matches!(k, JobKind::Supply | JobKind::Consult)
+            }) else {
                 return Vec::new();
             };
             let mut out = terminal_ops(kind).to_vec();
-            if matches!(kind, JobKind::Select | JobKind::Supply) {
+            match kind {
                 // The selector only judges the difficulty; a supply job
                 // only publishes its field.
-                return out;
+                JobKind::Select | JobKind::Supply => return out,
+                // The manager's own terminal reply plus the ability-gated
+                // ops (narrowed by the plan in `allowed_ops_in_plan`). It
+                // never gets findings, evidence, approvals as a checker,
+                // criteria, exceptions, plan ops or repository writes.
+                JobKind::Manage => {
+                    out.extend(MANAGER_ABILITY_OPS.iter().map(|(op, _)| *op));
+                    return out;
+                }
+                // A consulted agent answers; it may ask onward under its
+                // own phase's rules and park like anyone else.
+                JobKind::Consult => {
+                    out.extend([Op::QuestionAsk, Op::ConsultRequest, Op::JobPark]);
+                    return out;
+                }
+                _ => {}
             }
             if kind == JobKind::Verify {
                 out.push(Op::EvidenceRecord);
@@ -154,9 +170,38 @@ pub fn allowed_ops_for(persona: Persona, kind: Option<JobKind>) -> Vec<Op> {
             out.push(Op::FindingOpen);
             out.push(Op::QuestionAsk);
             out.push(Op::InterfaceRequest);
+            out.push(Op::ConsultRequest);
+            out.push(Op::JobPark);
             out
         }
     }
+}
+
+/// The manager's ability-gated ops and the abilities that grant each
+/// (any of them).
+pub const MANAGER_ABILITY_OPS: &[(Op, &[&str])] = &[
+    (Op::ManagerAnswer, &["answer_from_record"]),
+    (Op::ManagerGuide, &["guide"]),
+    (Op::ManagerNote, &["add_context", "digest"]),
+    (
+        Op::ManagerApprove,
+        &["approve_interfaces", "approve_phases"],
+    ),
+    (Op::ConsultAnswer, &["rule_disputes"]),
+];
+
+/// Whether the plan's manager has an ability that grants `op`.
+pub fn manager_may(plan: Option<&accord_plan::ResolvedPlan>, op: Op) -> bool {
+    let Some(m) = plan.map(|p| &p.manager) else {
+        return false;
+    };
+    if op == Op::ManagerReply {
+        return m.enabled;
+    }
+    MANAGER_ABILITY_OPS
+        .iter()
+        .find(|(o, _)| *o == op)
+        .is_some_and(|(_, abilities)| abilities.iter().any(|a| m.can(a)))
 }
 
 /// [`allowed_ops_for`] narrowed by the objective's plan: a phase with
@@ -169,6 +214,13 @@ pub fn allowed_ops_in_plan(
     phase: Option<&str>,
 ) -> Vec<Op> {
     let mut out = allowed_ops_for(persona, Some(kind));
+    if kind == JobKind::Manage {
+        out.retain(|op| manager_may(plan, *op));
+        return out;
+    }
+    if consult_targets(plan, kind, phase).is_empty() {
+        out.retain(|op| *op != Op::ConsultRequest);
+    }
     if questions_forbidden(plan, kind, phase) {
         out.retain(|op| *op != Op::QuestionAsk);
     }
@@ -191,13 +243,46 @@ pub fn interface_requests_off(
 
 /// Whether the plan forbids questions to agents of `kind`'s phase (`phase`:
 /// the custom phase a job's input names, see [`crate::plan::job_phase`]).
+///
+/// A phase whose agents may reach the user only as an escalation step
+/// (`talk_to: [{human: true, when: no_accord}]`) forbids them too.
 pub fn questions_forbidden(
     plan: Option<&accord_plan::ResolvedPlan>,
     kind: JobKind,
     phase: Option<&str>,
 ) -> bool {
     plan.and_then(|p| crate::plan::job_phase(p, kind, phase))
-        .is_some_and(|ph| ph.questions == accord_plan::Questions::Forbidden)
+        .is_some_and(|ph| {
+            ph.human_access()
+                .is_none_or(|h| h.when != accord_plan::TalkWhen::Anytime)
+        })
+}
+
+/// The phases agents of `kind`'s phase may consult while they work
+/// (`talk_to` targets with `when: anytime` that are present in the
+/// objective's plan), with each target's bound.
+pub fn consult_targets(
+    plan: Option<&accord_plan::ResolvedPlan>,
+    kind: JobKind,
+    phase: Option<&str>,
+) -> Vec<(String, Option<u32>)> {
+    let Some(plan) = plan else {
+        return Vec::new();
+    };
+    if matches!(kind, JobKind::Select | JobKind::Supply | JobKind::Manage) {
+        return Vec::new();
+    }
+    let Some(ph) = crate::plan::job_phase(plan, kind, phase) else {
+        return Vec::new();
+    };
+    ph.consult_targets()
+        .filter_map(|t| match &t.target {
+            accord_plan::TalkTarget::Phase(p) if p != &ph.id && plan.phase_by_id(p).is_some() => {
+                Some((p.clone(), t.max))
+            }
+            _ => None,
+        })
+        .collect()
 }
 
 /// Ops an attempt of `kind` may submit as part of a report although they are

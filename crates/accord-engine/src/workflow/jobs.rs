@@ -38,17 +38,17 @@ use crate::wtx::{COORDINATOR, Wtx, to_value};
 
 /// A job advance wants to exist.
 pub(crate) struct Want {
-    kind: JobKind,
-    subject: String,
-    subject_rev: i64,
-    round: i64,
-    key: String,
-    asg_subject: String,
+    pub(crate) kind: JobKind,
+    pub(crate) subject: String,
+    pub(crate) subject_rev: i64,
+    pub(crate) round: i64,
+    pub(crate) key: String,
+    pub(crate) asg_subject: String,
     /// Tester: a new assignment for every new verify job.
-    fresh: bool,
-    input: Value,
+    pub(crate) fresh: bool,
+    pub(crate) input: Value,
     /// The custom phase the job belongs to (also in `input`).
-    phase: Option<String>,
+    pub(crate) phase: Option<String>,
 }
 
 /// The number of `continue` answers given to escalation `esc` for `subject`.
@@ -115,13 +115,22 @@ fn objective_answers(b: &Board) -> Vec<Value> {
 }
 
 fn task_suffix(b: &Board, task_id: &str) -> String {
-    match answers_for(b, task_id).len() {
+    // Answers to an agent's own requests (tickets) reach it in the same job
+    // (it parks and resumes); they do not make a new job.
+    let n = b
+        .questions()
+        .iter()
+        .filter(|q| q.state == QuestionState::Answered && !is_job_escalation(&q.data))
+        .filter(|q| q.data.ticket.is_none())
+        .filter(|q| q.data.subject_id == task_id || q.data.blocks.iter().any(|x| x == task_id))
+        .count();
+    match n {
         0 => String::new(),
         n => format!(":a{n}"),
     }
 }
 
-fn challenges_of(b: &Board, target_id: &str) -> Vec<Value> {
+pub(crate) fn challenges_of(b: &Board, target_id: &str) -> Vec<Value> {
     b.approvals_for(target_id)
         .into_iter()
         .filter(|a| a.data.verdict == Verdict::Challenge)
@@ -252,8 +261,13 @@ pub(crate) fn candidate_matches_live(b: &Board) -> bool {
 }
 
 fn answered_since(b: &Board, t: OffsetDateTime) -> bool {
+    // Answers to agents' requests (tickets) are delivered to the asking
+    // job (it resumes if it parked); they re-run nothing that finished.
     b.questions().iter().any(|q| {
-        q.state == QuestionState::Answered && !is_job_escalation(&q.data) && q.rec.updated_at > t
+        q.state == QuestionState::Answered
+            && !is_job_escalation(&q.data)
+            && q.data.ticket.is_none()
+            && q.rec.updated_at > t
     })
 }
 
@@ -281,6 +295,7 @@ impl Wtx<'_, '_> {
         };
         // Supply jobs owed to interface requests run whatever phase is open.
         let mut wants: Vec<Want> = self.supply_wants(b, &plan)?;
+        wants.extend(self.comms_wants(b, &plan)?);
         let last_code = plan.last_code_phase().map(|p| p.id.clone());
         for phase in &plan.phases {
             if b.phase_done(phase) {
@@ -356,6 +371,51 @@ impl Wtx<'_, '_> {
         Ok(out)
     }
 
+    /// One `consult` job per open consultation of a phase's author: it runs
+    /// on that author's assignment (its session), read-only. (Disputes put
+    /// to the manager are handled by the manager's runs.)
+    fn comms_wants(&self, b: &Board, plan: &ResolvedPlan) -> Result<Vec<Want>> {
+        let mut out = Vec::new();
+        for c in b.consultations() {
+            if c.state != accord_core::record::ConsultationState::Open
+                || c.data.target == accord_plan::MANAGER
+            {
+                continue;
+            }
+            let Some(phase) = plan.phase_by_id(&c.data.target) else {
+                continue;
+            };
+            out.push(Want {
+                kind: JobKind::Consult,
+                subject: c.rec.id.clone(),
+                subject_rev: 0,
+                round: 1,
+                key: format!("consult:{}", c.rec.id),
+                asg_subject: self.author_subject(phase),
+                fresh: false,
+                phase: Some(phase.id.clone()),
+                input: obj(vec![
+                    (crate::plan::PHASE_INPUT, json!(phase.id)),
+                    ("consultation", json!(c.rec.id)),
+                ]),
+            });
+        }
+        Ok(out)
+    }
+
+    /// The subject of the assignment a finished phase's author runs extra
+    /// jobs (supply, consult) on.
+    fn author_subject(&self, phase: &ResolvedPhase) -> String {
+        if phase.is_document()
+            || phase.outputs.scope != accord_plan::OutputScope::Phase
+            || phase.kind.builtin() == Some(PhaseKind::Verify)
+        {
+            crate::permission::output_subject(&self.obj_id, &phase.id)
+        } else {
+            self.obj_id.clone()
+        }
+    }
+
     /// Whether `wt` belongs to a phase whose interface request still waits
     /// for its supply job (the asker continues once the field is there).
     fn waits_for_supply(b: &Board, wt: &Want) -> bool {
@@ -367,6 +427,14 @@ impl Wtx<'_, '_> {
         };
         crate::plan::job_phase(plan, wt.kind, wt.phase.as_deref())
             .is_some_and(|p| crate::typed::supply_pending_for(b, &p.id))
+    }
+
+    /// Jobs reconcile does not derive from the phase that is open but
+    /// that stay wanted while their request is: consult and manage jobs
+    /// (see `comms_wants`).
+    fn keeps_waiting(b: &Board, j: &Job) -> bool {
+        let _ = b;
+        matches!(j.kind, JobKind::Consult | JobKind::Manage) && j.state == JobState::Waiting
     }
 
     fn finish_step(&mut self, b: &Board, step: Step, wants: Vec<Want>) -> Result<bool> {
@@ -459,7 +527,10 @@ impl Wtx<'_, '_> {
         input.push(("round", json!(round)));
         let done = round - 1 - last_approved_round(b);
         let limit = b.round_limit(PhaseKind::Design);
-        if phase.check.is_some() && done >= limit * (1 + grants(b, Escalation::DesignRounds, &o)) {
+        let ruled = crate::consult::ruled(b, Escalation::DesignRounds.as_str(), &o);
+        if phase.check.is_some()
+            && done >= limit * (1 + grants(b, Escalation::DesignRounds, &o)) + ruled
+        {
             return self.no_accord(b, phase, NoAccord::Design { done, limit });
         }
         wants.push(Want {
@@ -520,7 +591,10 @@ impl Wtx<'_, '_> {
         let done = b.plans().iter().filter(|p| pins(p)).count();
         let done = i64::try_from(done).unwrap_or(i64::MAX);
         let limit = b.round_limit(PhaseKind::Breakdown);
-        if phase.check.is_some() && done >= limit * (1 + grants(b, Escalation::PlanRounds, &o)) {
+        let ruled = crate::consult::ruled(b, Escalation::PlanRounds.as_str(), &o);
+        if phase.check.is_some()
+            && done >= limit * (1 + grants(b, Escalation::PlanRounds, &o)) + ruled
+        {
             return self.no_accord(b, phase, NoAccord::Breakdown { done, limit });
         }
         let mut input = vec![("answers", json!(objective_answers(b)))];
@@ -840,8 +914,9 @@ impl Wtx<'_, '_> {
         input.push(("round", json!(round)));
         let done = round - 1 - accepted;
         let limit = b.phase_round_limit(phase);
+        let ruled = crate::consult::ruled(b, Escalation::OutputRounds.as_str(), &subject);
         if phase.check.is_some()
-            && done >= limit * (1 + grants(b, Escalation::OutputRounds, &subject))
+            && done >= limit * (1 + grants(b, Escalation::OutputRounds, &subject)) + ruled
         {
             return self.no_accord(
                 b,
@@ -947,7 +1022,10 @@ impl Wtx<'_, '_> {
             .find(|j| {
                 j.kind == JobKind::Verify
                     && j.subject_id == cc.rec.id
-                    && matches!(j.state, JobState::Queued | JobState::Running)
+                    && matches!(
+                        j.state,
+                        JobState::Queued | JobState::Running | JobState::Waiting
+                    )
             })
             .map_or_else(
                 || format!("verify:{}:{}", cc.rec.id, ids::hash16(sigs.join(","))),
@@ -1012,7 +1090,12 @@ impl Wtx<'_, '_> {
         // Cancel unwanted queued jobs first so a replacement can take their place.
         let jobs = self.tx.list_jobs(&self.obj_id)?;
         for j in &jobs {
-            if j.state == JobState::Queued && !wants.iter().any(|w| w.key == j.dedupe_key) {
+            // Manager jobs are the manager step's own (crate::manager).
+            if matches!(j.state, JobState::Queued | JobState::Waiting)
+                && j.kind != JobKind::Manage
+                && !wants.iter().any(|w| w.key == j.dedupe_key)
+                && !Self::keeps_waiting(b, j)
+            {
                 self.set_job_state(j.clone(), JobState::Cancelled, "no longer needed")?;
             }
         }
@@ -1093,63 +1176,67 @@ impl Wtx<'_, '_> {
             if busy {
                 continue;
             }
-            let Some(role) = self.role_for(b, wt.kind, wt.phase.as_deref()) else {
-                continue;
-            };
-            let st = if wt.fresh {
-                self.fresh_assignment(b, &role, &wt.asg_subject)?
-            } else {
-                let ex = self.exclusion(b, &role, &wt.asg_subject);
-                self.ensure_assignment(b, &role, &wt.asg_subject, &ex)?
-            };
-            let asg = match st {
-                AsgStatus::Ready(a) => a,
-                AsgStatus::Asked => {
-                    changed = true;
-                    continue;
-                }
-                _ => continue,
-            };
-            let now = self.now();
-            let job = Job {
-                id: ids::job_id(&wt.key),
-                objective_id: self.obj_id.clone(),
-                kind: wt.kind,
-                subject_id: wt.subject.clone(),
-                subject_rev: wt.subject_rev,
-                round: wt.round,
-                dedupe_key: wt.key.clone(),
-                assignment_id: asg.id.clone(),
-                state: JobState::Queued,
-                attempts: 0,
-                attempt_base: 0,
-                abandoned: 0,
-                max_attempts: cfg.limits.max_attempts_per_job,
-                not_before: now,
-                input: Some(wt.input),
-                error: String::new(),
-                created_at: now,
-                updated_at: now,
-            };
-            if self.tx.insert_job(&job)? {
-                let p = crate::payload! {
-                    "job_id": job.id,
-                    "kind": job.kind,
-                    "dedupe_key": job.dedupe_key,
-                    "assignment_id": asg.id,
-                    "round": job.round,
-                };
-                self.event(
-                    EventType::JobQueued,
-                    &wt.subject,
-                    wt.subject_rev,
-                    COORDINATOR,
-                    Some(p),
-                )?;
-                self.note_job(&job.id);
-            }
+            changed |= self.create_job(b, wt, cfg.limits.max_attempts_per_job)?;
         }
         Ok(changed)
+    }
+
+    /// Creates the job `wt` wants (with its assignment); `true` when the
+    /// board changed without a job (the user was asked to pick a model).
+    pub(crate) fn create_job(&mut self, b: &Board, wt: Want, max_attempts: i64) -> Result<bool> {
+        let Some(role) = self.role_for(b, wt.kind, wt.phase.as_deref()) else {
+            return Ok(false);
+        };
+        let st = if wt.fresh {
+            self.fresh_assignment(b, &role, &wt.asg_subject)?
+        } else {
+            let ex = self.exclusion(b, &role, &wt.asg_subject);
+            self.ensure_assignment(b, &role, &wt.asg_subject, &ex)?
+        };
+        let asg = match st {
+            AsgStatus::Ready(a) => a,
+            AsgStatus::Asked => return Ok(true),
+            _ => return Ok(false),
+        };
+        let now = self.now();
+        let job = Job {
+            id: ids::job_id(&wt.key),
+            objective_id: self.obj_id.clone(),
+            kind: wt.kind,
+            subject_id: wt.subject.clone(),
+            subject_rev: wt.subject_rev,
+            round: wt.round,
+            dedupe_key: wt.key.clone(),
+            assignment_id: asg.id.clone(),
+            state: JobState::Queued,
+            attempts: 0,
+            attempt_base: 0,
+            abandoned: 0,
+            max_attempts,
+            not_before: now,
+            input: Some(wt.input),
+            error: String::new(),
+            created_at: now,
+            updated_at: now,
+        };
+        if self.tx.insert_job(&job)? {
+            let p = crate::payload! {
+                "job_id": job.id,
+                "kind": job.kind,
+                "dedupe_key": job.dedupe_key,
+                "assignment_id": asg.id,
+                "round": job.round,
+            };
+            self.event(
+                EventType::JobQueued,
+                &wt.subject,
+                wt.subject_rev,
+                COORDINATOR,
+                Some(p),
+            )?;
+            self.note_job(&job.id);
+        }
+        Ok(false)
     }
 
     /// Whether the job's last attempt has an accepted report that changed at
@@ -1188,6 +1275,7 @@ impl Wtx<'_, '_> {
             JobState::Failed => EventType::JobFailed,
             JobState::Succeeded => EventType::JobSucceeded,
             JobState::Queued => EventType::JobQueued,
+            JobState::Waiting => EventType::JobWaiting,
             JobState::Running => return Ok(()),
         };
         self.job_event(&j, typ, why)
@@ -1249,10 +1337,13 @@ impl Wtx<'_, '_> {
         self.job_event(&j, EventType::JobQueued, "re-queued")
     }
 
-    /// Cancels every queued job of the objective.
+    /// Cancels every queued (or waiting) job of the objective.
     pub(crate) fn cancel_queued_jobs(&mut self, why: &str) -> Result<()> {
         for j in self.tx.list_jobs(&self.obj_id)? {
-            if j.state == JobState::Queued {
+            // The manager may still answer the user about a finished
+            // objective's last questions; its run ends by itself.
+            if matches!(j.state, JobState::Queued | JobState::Waiting) && j.kind != JobKind::Manage
+            {
                 self.set_job_state(j, JobState::Cancelled, why)?;
             }
         }

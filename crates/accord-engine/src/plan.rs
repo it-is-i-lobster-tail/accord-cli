@@ -276,7 +276,12 @@ pub const fn job_role(kind: JobKind) -> Option<(PhaseKind, bool)> {
         JobKind::Review => (PhaseKind::Implement, true),
         JobKind::Integrate => (PhaseKind::Integrate, false),
         JobKind::Verify => (PhaseKind::Verify, false),
-        JobKind::Select | JobKind::Custom | JobKind::CustomCheck | JobKind::Supply => {
+        JobKind::Select
+        | JobKind::Custom
+        | JobKind::CustomCheck
+        | JobKind::Supply
+        | JobKind::Consult
+        | JobKind::Manage => {
             return None;
         }
     })
@@ -367,8 +372,9 @@ pub fn job_phase<'p>(
             let fits = match kind {
                 JobKind::Custom | JobKind::CustomCheck => p.is_document(),
                 JobKind::Implement | JobKind::Review => p.is_changes(),
-                // A supply job names the (any) phase whose author supplies.
-                JobKind::Supply => true,
+                // A supply job names the (any) phase whose author supplies;
+                // a consult job the phase whose author is consulted.
+                JobKind::Supply | JobKind::Consult => true,
                 _ => false,
             };
             fits.then_some(p)
@@ -378,9 +384,9 @@ pub fn job_phase<'p>(
 }
 
 /// The persona that runs a job of `kind` in `phase`: the kind's, except
-/// for `supply`, which runs as the phase author's persona.
+/// for `supply` and `consult`, which run as the phase author's persona.
 pub fn job_persona(kind: JobKind, phase: &ResolvedPhase) -> Option<Persona> {
-    if kind == JobKind::Supply {
+    if matches!(kind, JobKind::Supply | JobKind::Consult) {
         phase_persona(phase, false)
     } else {
         Some(kind.persona())

@@ -819,7 +819,7 @@ fn custom_agents_cannot_record_evidence_approve_or_change_criteria() {
         want_code(r, Code::Forbidden);
     }
     // The allowed set of a custom job kind is exactly its submit op,
-    // findings and questions.
+    // findings, questions, interface requests, consultations and parking.
     let ops = accord_engine::permission::allowed_ops_for(Persona::Author, Some(JobKind::Custom));
     assert_eq!(
         ops,
@@ -827,7 +827,9 @@ fn custom_agents_cannot_record_evidence_approve_or_change_criteria() {
             Op::OutputSubmit,
             Op::FindingOpen,
             Op::QuestionAsk,
-            Op::InterfaceRequest
+            Op::InterfaceRequest,
+            Op::ConsultRequest,
+            Op::JobPark
         ]
     );
     let ops =
@@ -838,7 +840,9 @@ fn custom_agents_cannot_record_evidence_approve_or_change_criteria() {
             Op::ApprovalSubmit,
             Op::FindingOpen,
             Op::QuestionAsk,
-            Op::InterfaceRequest
+            Op::InterfaceRequest,
+            Op::ConsultRequest,
+            Op::JobPark
         ]
     );
 }

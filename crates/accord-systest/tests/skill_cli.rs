@@ -50,10 +50,18 @@ fn front_matter(text: &str) -> (String, String) {
 
 /// Tools only attempt identities see (the scheduler's tool table).
 const WORKER_TOOLS: &[&str] = &[
+    "accord_answer_consult",
     "accord_ask_question",
     "accord_block_task",
     "accord_checkin",
     "accord_complete_verification",
+    "accord_consult",
+    "accord_manager_answer",
+    "accord_manager_approve",
+    "accord_manager_guide",
+    "accord_manager_note",
+    "accord_manager_reply",
+    "accord_park",
     "accord_propose_design",
     "accord_record_candidate",
     "accord_record_evidence",

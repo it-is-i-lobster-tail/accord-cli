@@ -12,7 +12,7 @@ use accord_core::record::{
     Verdict,
 };
 use accord_core::{IntegrationOutcome, IntegrationRequest, Persona, Record, Result};
-use accord_plan::{NoAccordChain, OnNoAccord, PhaseKind, ResolvedPhase};
+use accord_plan::{NoAccordStep, OnNoAccord, PhaseKind, ResolvedPhase};
 
 use super::{OPT_CONTINUE, OPT_STOP, answer_text};
 use crate::wtx::{COORDINATOR, Wtx};
@@ -92,6 +92,17 @@ impl NoAccord {
             NoAccord::Correction { .. } => "correction rounds",
             NoAccord::Output { .. } => "document rounds",
         }
+    }
+
+    /// The dispute key of this no-accord: `(what, subject)` as recorded
+    /// on a dispute consultation.
+    pub(crate) fn dispute_key(&self, obj: &str) -> (String, String) {
+        let subject = match self {
+            NoAccord::Review { task_id, .. } => task_id.clone(),
+            NoAccord::Output { phase, .. } => crate::permission::output_subject(obj, phase),
+            _ => obj.to_owned(),
+        };
+        (self.escalation().as_str().to_owned(), subject)
     }
 
     fn limit(&self) -> i64 {
@@ -479,15 +490,36 @@ impl Wtx<'_, '_> {
         phase: &ResolvedPhase,
         what: NoAccord,
     ) -> Result<Step> {
-        let on = match what {
-            NoAccord::Correction { .. } => phase
-                .on_no_accord
-                .as_ref()
-                .map_or(OnNoAccord::AskHuman, NoAccordChain::terminal),
-            _ => phase
-                .check
-                .as_ref()
-                .map_or(OnNoAccord::AskHuman, |c| c.on_no_accord.terminal()),
+        let correction = matches!(what, NoAccord::Correction { .. });
+        let (key, subject) = what.dispute_key(&self.obj_id);
+        if b.open_dispute(&key, &subject).is_some() {
+            // A consulted agent is ruling: reconcile its job and wait.
+            return Ok(Step::Wait);
+        }
+        // The effective chain: consult steps naming a phase absent from
+        // this objective (or a manager that cannot rule) are passed over.
+        let chain = b
+            .plan()
+            .and_then(|p| p.effective_no_accord(&phase.id, correction))
+            .unwrap_or_default()
+            .normalized();
+        let k = b
+            .disputes(&key, &subject)
+            .into_iter()
+            .filter(|c| c.state != accord_core::record::ConsultationState::Withdrawn)
+            .count();
+        let step = chain
+            .steps()
+            .get(k)
+            .cloned()
+            .unwrap_or(NoAccordStep::AskHuman);
+        let on = match step {
+            NoAccordStep::Consult(target) => {
+                let pos = crate::consult::positions(b, &what);
+                self.open_dispute(&phase.id, &key, &subject, k, &target, pos)?;
+                return Ok(Step::Changed);
+            }
+            s => s.terminal().unwrap_or(OnNoAccord::AskHuman),
         };
         match on {
             OnNoAccord::AskHuman => {

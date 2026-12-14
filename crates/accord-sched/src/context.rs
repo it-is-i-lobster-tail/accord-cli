@@ -296,7 +296,23 @@ pub(crate) fn resolve_subjects(b: &Board, job: &Job, asg: &Assignment) -> Result
                 )));
             }
         }
-        JobKind::Research | JobKind::Design | JobKind::Integrate => {}
+        JobKind::Consult => {
+            let cid = job
+                .input
+                .as_ref()
+                .and_then(|v| v.get("consultation"))
+                .and_then(|v| v.as_str())
+                .unwrap_or_default();
+            let open = b
+                .consultation_by_id(cid)
+                .is_some_and(|c| c.state == accord_core::record::ConsultationState::Open);
+            if !open {
+                return Err(Error::gate(format!(
+                    "consultation {cid:?} no longer waits for an answer"
+                )));
+            }
+        }
+        JobKind::Research | JobKind::Design | JobKind::Integrate | JobKind::Manage => {}
     }
     Ok(s)
 }
@@ -397,6 +413,10 @@ pub(crate) fn prior_feedback(b: &Board, job: &Job, attempt: &Attempt) -> String 
         return String::new();
     }
     let terminal = crate::tools::terminal_names(job.kind);
+    if msg.starts_with(accord_engine::tickets::PARKED_PREFIX) {
+        // The prompt shows the answers and what the run had done.
+        return String::new();
+    }
     if msg.starts_with(NO_RESULT_PREFIX) {
         return format!(
             "Your previous run of this job did not submit a result: it ended without calling {terminal}, \

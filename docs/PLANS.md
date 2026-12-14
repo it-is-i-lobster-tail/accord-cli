@@ -555,6 +555,43 @@ the checker, or the service. A plan that asks for more is invalid.
 - Everything the manager says, forwards, merges, answers or approves is
   recorded with the ability it used.
 
+**Decisions where this document was silent** (recorded when tickets,
+consultations and the manager were built):
+
+- `blocks` defaults to `result`. `accord_ask_question` still accepts the
+  older `blocks: [record ids]` list, read as `result`.
+- A consultation chain counts the phases that asked: a request whose chain
+  would hold more than `MAX_CONSULT_DEPTH` (3) phases goes to the user as a
+  question instead (the consultation reads `redirected`), and its ticket is
+  that question.
+- Each ruled dispute adds exactly one round to the bound that ran out
+  (design, breakdown, review cycles, document rounds, verify corrections).
+  A `{consult: …}` step naming a phase absent from the objective is passed
+  over; a dispute the manager cannot rule after all (its run failed or it
+  is out of turns) is marked `redirected` and the next step runs.
+- One `manage` job runs at a time per objective; its `accord_manager_reply`
+  answers the requests the job was created for, and requests that arrive
+  meanwhile go to the next run. `max_turns` counts the manager's attempts.
+  The manager does not run for a completed, cancelled, failed or paused
+  objective: `accord_ask_manager` then fails at once with the board status.
+- An inbox item starts a manager run only when an ability lets it act on
+  that item (`add_context` on any; `answer_from_record` on agents'
+  questions; `approve_phases` on approvals of listed phases;
+  `approve_interfaces` on interface requests). A question an agent insisted
+  on is for the user: only `add_context` applies to it.
+- `answer_from_record` may cite a decision record, a question the user (not
+  the manager) answered, a criterion, or a plan rule written
+  `plan:<phase id>`. The user may answer a question the manager answered or
+  approved; the user's answer replaces it and the manager's mark is cleared.
+- `approve_phases` approves only the exact result asked about: the
+  question's subject must still be one of the phase's current approval
+  subjects.
+- `guide` with `finding` opens a blocking finding: routed to the phase
+  (interface route) or, for a task, as a code finding.
+- `accord_questions` keeps every existing field and adds `inbox`
+  (`blocks`: result, objective, phase, part or nothing; `original`;
+  `manager_summary`; `merged`; `order`), ordered result first.
+
 ### Acceptance
 
 | value | the objective completes when |

@@ -142,7 +142,17 @@ async fn typed_data_reaches_prompts_tools_and_supply_jobs() {
                     )])
                     .await
                     .map_err(err)?;
-                    c.play().await.map_err(err)?;
+                    // The request blocks the result (the default): the
+                    // author parks instead of submitting.
+                    c.report(vec![ch(
+                        Op::JobPark,
+                        &accord_core::ops::JobPark {
+                            done_so_far: "notes drafted without the owner".into(),
+                            waiting_on: Vec::new(),
+                        },
+                    )])
+                    .await
+                    .map_err(err)?;
                 }
                 _ => {
                     c.play().await.map_err(err)?;

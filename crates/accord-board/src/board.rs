@@ -6,9 +6,10 @@ use std::collections::HashMap;
 
 use accord_core::config::Limits;
 use accord_core::record::{
-    self as model, ApprovalState, BaselineState, BriefState, CandidateState, CriterionState,
-    DecisionState, EvidenceState, ExceptionState, FindingState, Kind, ObjectiveState, OutputState,
-    PlanState, PublishedState, QuestionState, RecordData, SectionState, TaskState,
+    self as model, ApprovalState, BaselineState, BriefState, CandidateState, ConsultationState,
+    CriterionState, DecisionState, EvidenceState, ExceptionState, FindingState, Kind,
+    ManagerNoteState, ManagerRequestState, ObjectiveState, OutputState, PlanState, PublishedState,
+    QuestionState, RecordData, SectionState, TaskState,
 };
 use accord_core::{Assignment, Attempt, Error, Job, Record, Result};
 use accord_plan::ResolvedPlan;
@@ -89,6 +90,12 @@ wrappers! {
     Output(model::Output, OutputState);
     /// What one phase published beyond its result records.
     Published(model::Published, PublishedState);
+    /// A consultation (or a dispute ruling).
+    Consultation(model::Consultation, ConsultationState);
+    /// Something the manager is asked to act on.
+    ManagerRequest(model::ManagerRequest, ManagerRequestState);
+    /// Something the manager said or did.
+    ManagerNote(model::ManagerNote, ManagerNoteState);
 }
 
 /// The decoded, indexed snapshot of one objective. Construct it with
@@ -114,6 +121,9 @@ pub struct Board {
     pub(crate) decisions: Vec<Decision>,
     pub(crate) outputs: Vec<Output>,
     pub(crate) published: Vec<Published>,
+    pub(crate) consultations: Vec<Consultation>,
+    pub(crate) manager_requests: Vec<ManagerRequest>,
+    pub(crate) manager_notes: Vec<ManagerNote>,
 
     /// Record ID → (kind, index within that kind's list). Excludes the
     /// objective.
@@ -221,6 +231,9 @@ impl Board {
             decisions: Vec::new(),
             outputs: Vec::new(),
             published: Vec::new(),
+            consultations: Vec::new(),
+            manager_requests: Vec::new(),
+            manager_notes: Vec::new(),
             index: HashMap::new(),
             assignments: Vec::new(),
             assignment_idx: HashMap::new(),
@@ -276,6 +289,9 @@ impl Board {
                 Kind::Decision => push!(b.decisions, Decision, r),
                 Kind::Output => push!(b.outputs, Output, r),
                 Kind::Published => push!(b.published, Published, r),
+                Kind::Consultation => push!(b.consultations, Consultation, r),
+                Kind::ManagerRequest => push!(b.manager_requests, ManagerRequest, r),
+                Kind::ManagerNote => push!(b.manager_notes, ManagerNote, r),
                 Kind::Objective => {
                     return Err(load_error(format!(
                         "record {id} has unknown kind {:?}",
@@ -377,6 +393,9 @@ impl Board {
             Kind::Decision => &self.decisions[i].rec,
             Kind::Output => &self.outputs[i].rec,
             Kind::Published => &self.published[i].rec,
+            Kind::Consultation => &self.consultations[i].rec,
+            Kind::ManagerRequest => &self.manager_requests[i].rec,
+            Kind::ManagerNote => &self.manager_notes[i].rec,
         })
     }
 }
@@ -417,6 +436,9 @@ lists! {
     decisions, decision_by_id, Decision, Decision;
     outputs, output_by_id, Output, Output;
     published, published_by_id, Published, Published;
+    consultations, consultation_by_id, Consultation, Consultation;
+    manager_requests, manager_request_by_id, ManagerRequest, ManagerRequest;
+    manager_notes, manager_note_by_id, ManagerNote, ManagerNote;
 }
 
 /// The element with the highest round; ties go to the newest record.

@@ -1167,6 +1167,17 @@ pub struct DecisionsView {
     pub answered_questions: Vec<QuestionItem>,
     /// Exceptions.
     pub exceptions: Vec<ExceptionItem>,
+    /// Consultations between phases (and dispute consultations), oldest
+    /// first.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub consultations: Vec<serde_json::Value>,
+    /// Rulings on disputes (each also a decision record), oldest first.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub rulings: Vec<serde_json::Value>,
+    /// What the manager was asked and what it said or did, with the
+    /// ability used, oldest first.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub manager: Vec<serde_json::Value>,
     /// Snapshot cursor.
     pub cursor: i64,
 }
@@ -1247,6 +1258,16 @@ impl Board {
                     rationale: e.data.rationale.clone(),
                 })
                 .collect(),
+            consultations: self.consultation_items(),
+            rulings: self
+                .consultations()
+                .iter()
+                .filter_map(|c| c.data.dispute.as_ref().map(|d| d.phase.clone()))
+                .collect::<std::collections::BTreeSet<_>>()
+                .into_iter()
+                .flat_map(|p| self.rulings_for_phase(&p))
+                .collect(),
+            manager: self.manager_activity(),
             cursor: self.cursor,
         }
     }
@@ -1407,6 +1428,13 @@ pub struct WorkView {
     pub outputs: Vec<OutputItem>,
     /// Jobs whose subject is not a task.
     pub other_jobs: Vec<TaskJobItem>,
+    /// Agents' requests (questions, interface requests, consultations) and
+    /// what each blocks.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub tickets: Vec<crate::comms::TicketView>,
+    /// Jobs parked until the answers that block their results arrive.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub waiting_jobs: Vec<String>,
     /// Snapshot cursor.
     pub cursor: i64,
 }
@@ -1589,6 +1617,8 @@ impl Board {
             current_candidate_id: cc.map(|c| c.rec.id.clone()).unwrap_or_default(),
             outputs: self.output_items(false),
             other_jobs,
+            tickets: self.tickets(),
+            waiting_jobs: self.waiting_jobs().iter().map(|j| j.id.clone()).collect(),
             cursor: self.cursor,
         }
     }

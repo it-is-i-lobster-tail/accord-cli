@@ -179,6 +179,16 @@ impl Wtx<'_, '_> {
             });
         }
         let plan = b.plan()?;
+        if kind == JobKind::Manage {
+            let m = &plan.manager;
+            let agent = m.agent.as_ref().filter(|_| m.enabled)?;
+            return Some(Role {
+                per: Persona::Manager,
+                agent: agent.name.clone(),
+                profile: agent.profile.clone(),
+                phase: None,
+            });
+        }
         let ph = crate::plan::job_phase(plan, kind, phase)?;
         let checker = crate::plan::is_checker(kind);
         let agent = crate::plan::phase_agent(ph, checker)?;

@@ -73,6 +73,7 @@ agents' questions. Main tools and the same operations in the terminal:
 | `accord_start_objective` | `accord objective create --title T --description D --repo ~/src/app --criterion "exports all rows" --criterion "optional: streams large files"` |
 | `accord_list_objectives`, `accord_board` | `accord objective list`, `accord board <obj> [overview\|design\|decisions\|work\|findings\|acceptance]` |
 | `accord_questions`, `accord_answer_question` | `accord questions`, `accord answer <q> --option continue [--text ...]` |
+| `accord_ask_manager` | `accord ask <obj> "how far along are we?"` |
 | `accord_decide` | `accord decide <id> --rev N --verdict approve\|challenge --rationale ...` |
 | `accord_accept_exception` | `accord exception accept --objective <obj> --criterion <crit> --rationale ...` |
 | `accord_report_finding` | `accord finding open --objective <obj> --title ... --route code` |
@@ -164,6 +165,16 @@ each task: implementer in its own worktree, reviewer on the other provider →
 integrator builds one candidate → tester in a fresh session records evidence
 per criterion. Findings go back to the earliest affected stage: code →
 corrective task, interface → design, assumption → research, product → you.
+When the implementer and its reviewer or tester cannot agree, the architect
+rules first and both get one more round; only then are you asked.
+
+Asking never stops an agent: a question, consultation or interface request
+returns a ticket, and the agent keeps working on what the answer does not
+block; if the answer blocks its result it parks (no attempt is charged) and
+resumes in the same session when the answer arrives. Everything waiting on
+you is in `accord_questions` (the manager's inbox), result-blocking items
+first. The objective's manager answers status questions (`accord ask`)
+without interrupting anyone; a plan can let it do more (`manager.can`).
 
 Workers are MCP clients of `accordd` with a per-attempt token; only their tool
 calls count, and each job ends with exactly one accepted terminal call.

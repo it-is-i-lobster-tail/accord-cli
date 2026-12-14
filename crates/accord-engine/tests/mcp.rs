@@ -145,23 +145,58 @@ fn allowed_ops_per_job_kind() {
     let table: &[(JobKind, &[Op])] = &[
         (
             JobKind::Research,
-            &[BriefPut, FindingOpen, QuestionAsk, InterfaceRequest],
+            &[
+                BriefPut,
+                FindingOpen,
+                QuestionAsk,
+                InterfaceRequest,
+                ConsultRequest,
+                JobPark,
+            ],
         ),
         (
             JobKind::Design,
-            &[BaselinePropose, FindingOpen, QuestionAsk, InterfaceRequest],
+            &[
+                BaselinePropose,
+                FindingOpen,
+                QuestionAsk,
+                InterfaceRequest,
+                ConsultRequest,
+                JobPark,
+            ],
         ),
         (
             JobKind::Challenge,
-            &[ApprovalSubmit, FindingOpen, QuestionAsk, InterfaceRequest],
+            &[
+                ApprovalSubmit,
+                FindingOpen,
+                QuestionAsk,
+                InterfaceRequest,
+                ConsultRequest,
+                JobPark,
+            ],
         ),
         (
             JobKind::Plan,
-            &[PlanPropose, FindingOpen, QuestionAsk, InterfaceRequest],
+            &[
+                PlanPropose,
+                FindingOpen,
+                QuestionAsk,
+                InterfaceRequest,
+                ConsultRequest,
+                JobPark,
+            ],
         ),
         (
             JobKind::PlanCheck,
-            &[ApprovalSubmit, FindingOpen, QuestionAsk, InterfaceRequest],
+            &[
+                ApprovalSubmit,
+                FindingOpen,
+                QuestionAsk,
+                InterfaceRequest,
+                ConsultRequest,
+                JobPark,
+            ],
         ),
         (
             JobKind::Implement,
@@ -171,15 +206,31 @@ fn allowed_ops_per_job_kind() {
                 FindingOpen,
                 QuestionAsk,
                 InterfaceRequest,
+                ConsultRequest,
+                JobPark,
             ],
         ),
         (
             JobKind::Review,
-            &[ApprovalSubmit, FindingOpen, QuestionAsk, InterfaceRequest],
+            &[
+                ApprovalSubmit,
+                FindingOpen,
+                QuestionAsk,
+                InterfaceRequest,
+                ConsultRequest,
+                JobPark,
+            ],
         ),
         (
             JobKind::Integrate,
-            &[CandidateRecord, FindingOpen, QuestionAsk, InterfaceRequest],
+            &[
+                CandidateRecord,
+                FindingOpen,
+                QuestionAsk,
+                InterfaceRequest,
+                ConsultRequest,
+                JobPark,
+            ],
         ),
         (
             JobKind::Verify,
@@ -189,6 +240,8 @@ fn allowed_ops_per_job_kind() {
                 FindingOpen,
                 QuestionAsk,
                 InterfaceRequest,
+                ConsultRequest,
+                JobPark,
             ],
         ),
     ];
@@ -206,6 +259,26 @@ fn allowed_ops_per_job_kind() {
         };
         assert!(allowed_ops_for(other, Some(*kind)).is_empty());
     }
+    // Communication: a consulted author answers (and may ask or park); the
+    // manager gets its reply and the ops its abilities may unlock.
+    let mut got = allowed_ops_for(Persona::Architect, Some(JobKind::Consult));
+    got.sort();
+    let mut want = vec![ConsultAnswer, QuestionAsk, ConsultRequest, JobPark];
+    want.sort();
+    assert_eq!(got, want);
+    let got = allowed_ops_for(Persona::Manager, Some(JobKind::Manage));
+    assert!(got.contains(&ManagerReply) && got.contains(&ManagerAnswer));
+    for op in [
+        EvidenceRecord,
+        ApprovalSubmit,
+        ExceptionAccept,
+        CriterionAdd,
+        QuestionAnswer,
+        ObjectiveSetPlan,
+        PlanSelect,
+    ] {
+        assert!(!got.contains(&op), "manager gets {op}");
+    }
     // The user gets every op the matrix grants the user, and no agent tools.
     let user = allowed_ops_for(Persona::User, None);
     assert!(user.contains(&ObjectiveCreate) && user.contains(&QuestionAnswer));
@@ -219,7 +292,14 @@ fn allowed_ops_per_job_kind() {
     let c = h.claim(&j.id);
     let mut got = h.eng.allowed_ops(&c.who);
     got.sort();
-    let mut want = vec![BriefPut, FindingOpen, QuestionAsk, InterfaceRequest];
+    // The plan's research phase may consult no one: no consult.request.
+    let mut want = vec![
+        BriefPut,
+        FindingOpen,
+        QuestionAsk,
+        InterfaceRequest,
+        JobPark,
+    ];
     want.sort();
     assert_eq!(got, want);
     // An op of the persona but not of this job kind is forbidden: an

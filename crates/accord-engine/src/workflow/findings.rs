@@ -264,7 +264,12 @@ impl Wtx<'_, '_> {
                     rounds.sort_unstable();
                     rounds.dedup();
                     let per = b.correction_limit();
-                    let limit = per * (1 + grants(b, Escalation::CorrectionRounds, &self.obj_id));
+                    let limit = per * (1 + grants(b, Escalation::CorrectionRounds, &self.obj_id))
+                        + crate::consult::ruled(
+                            b,
+                            Escalation::CorrectionRounds.as_str(),
+                            &self.obj_id,
+                        );
                     let n = i64::try_from(rounds.len()).unwrap_or(i64::MAX);
                     if !rounds.contains(&correction_round(&d, &f.rec.id)) && n >= limit {
                         let phase = b

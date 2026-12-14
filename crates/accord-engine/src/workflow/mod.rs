@@ -38,7 +38,7 @@
 //! integrate → a mechanical merge.
 
 mod findings;
-mod jobs;
+pub(crate) mod jobs;
 pub(crate) mod planning;
 pub(crate) mod steps;
 
@@ -272,6 +272,11 @@ impl Wtx<'_, '_> {
         if sticky(b.objective_state()) {
             return Ok(false);
         }
+        // The manager runs beside the work (its own slot) and is never held
+        // by an open question.
+        if self.manager_step(b)? {
+            return Ok(true);
+        }
         if b.readiness().0 != Readiness::NotReady {
             // Completion waits for a verify attempt still in flight on the
             // current candidate (like its partial results); nothing else is
@@ -280,6 +285,9 @@ impl Wtx<'_, '_> {
                 self.cancel_queued_jobs("objective is complete")?;
             }
             return Ok(false);
+        }
+        if self.resume_parked(b)? {
+            return Ok(true);
         }
         let deferred = self.deferred_records()?;
         if self.auto_findings(b, &deferred)?
@@ -315,7 +323,10 @@ impl Wtx<'_, '_> {
     pub(crate) fn deferred_records(&self) -> Result<HashSet<String>> {
         let mut out = HashSet::new();
         for j in self.tx.list_jobs(&self.obj_id)? {
-            if !matches!(j.state, JobState::Queued | JobState::Running) {
+            if !matches!(
+                j.state,
+                JobState::Queued | JobState::Running | JobState::Waiting
+            ) {
                 continue;
             }
             let mut attempts = self.tx.list_attempts_by_job(&j.id)?;
@@ -493,6 +504,11 @@ impl Wtx<'_, '_> {
     /// personas' answers flow downstream; reconcile re-queues the asker's
     /// own job because an answer arrived after its last attempt.
     pub(crate) fn revisit_asker(&mut self, q: &Question) -> Result<()> {
+        // An agent's request (a ticket) is answered into the asking job: it
+        // parked if the answer blocked its result, and resumes.
+        if q.ticket.is_some() {
+            return Ok(());
+        }
         let (per, asg_id) = q.source.split_once(':').unwrap_or((q.source.as_str(), ""));
         let b = self.board()?;
         match per.parse::<Persona>() {

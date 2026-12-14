@@ -67,6 +67,12 @@ pub struct AttemptLog {
     /// The first accepted report containing a terminal op of the job kind.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub terminal: Option<String>,
+    /// The report that parked the attempt (`job.park`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parked: Option<String>,
+    /// What the agent had done when it parked.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub done_so_far: String,
 }
 
 fn log_key(attempt_id: &str) -> String {
@@ -82,7 +88,11 @@ pub fn attempt_log(tx: &ReadTx<'_>, attempt_id: &str) -> Result<AttemptLog> {
     }
 }
 
-fn put_attempt_log(tx: &mut WriteTx<'_>, attempt_id: &str, log: &AttemptLog) -> Result<()> {
+pub(crate) fn put_attempt_log(
+    tx: &mut WriteTx<'_>,
+    attempt_id: &str,
+    log: &AttemptLog,
+) -> Result<()> {
     let s = serde_json::to_string(log)
         .map_err(|e| Error::internal(format!("encode attempt log: {e}")))?;
     tx.set_meta(&log_key(attempt_id), &s)?;
@@ -288,6 +298,14 @@ pub(crate) fn report(inner: &Inner, who: &Identity, mut req: ReportRequest) -> R
                 a.attempt.id
             )));
         }
+        if let (Some(a), Some(l)) = (&agent, &log)
+            && let Some(p) = &l.parked
+        {
+            return Err(Error::gate(format!(
+                "this attempt is parked (report {p}); stop — the job resumes in this session when the answers arrive (attempt {})",
+                a.attempt.id
+            )));
+        }
         let start = tx.max_seq()?;
         // 3. The persona matrix and job kind do not depend on board state:
         // a forbidden op is forbidden whatever its payload.
@@ -325,6 +343,19 @@ pub(crate) fn report(inner: &Inner, who: &Identity, mut req: ReportRequest) -> R
                     verify_at = Some(i);
                 }
             }
+            // A result may not be submitted while a request that blocks
+            // it is open (the agent parks instead).
+            if let Some(a) = &agent {
+                let b = w.board()?;
+                crate::tickets::submit_gate(&b, &a.job, &req.changes)?;
+                if req.changes.iter().any(|c| c.op == Op::JobPark)
+                    && crate::tickets::submits_result(a.job.kind, &req.changes)
+                {
+                    return Err(Error::invalid(
+                        "job.park and a result cannot be in the same report",
+                    ));
+                }
+            }
             if let Some(i) = verify_at {
                 let b = w.board()?;
                 let mut created = log.as_ref().map(|l| l.records.clone()).unwrap_or_default();
@@ -344,6 +375,9 @@ pub(crate) fn report(inner: &Inner, who: &Identity, mut req: ReportRequest) -> R
         // the partial results of an attempt that has not delivered its
         // terminal report yet, and acts on them once it has.
         if let (Some(a), Some(l)) = (&agent, log.as_mut()) {
+            let now = attempt_log(w.rtx(), &a.attempt.id)?;
+            l.parked = now.parked;
+            l.done_so_far = now.done_so_far;
             l.requests.push(req.request_id.clone());
             l.records.extend(w.created.iter().cloned());
             l.blocking.extend(blocking_here);

@@ -157,6 +157,17 @@ pub enum Cmd {
         #[arg(long)]
         all: bool,
     },
+    /// Ask the objective's manager a question or for a status report.
+    Ask {
+        /// Objective ID.
+        objective: String,
+        /// The question (or a status request).
+        question: String,
+        /// How long to wait for the reply (seconds, default 30, max 50);
+        /// otherwise the ticket is returned for later.
+        #[arg(long)]
+        wait: Option<i64>,
+    },
     /// Answer a question.
     Answer {
         /// Question ID.
@@ -916,6 +927,15 @@ impl App {
                 } else {
                     self.out(&Value::Array(qs))
                 }
+            }
+            Cmd::Ask {
+                objective,
+                question,
+                wait,
+            } => {
+                let mut a = json!({"objective_id": objective, "question": question});
+                opt(&mut a, "wait_seconds", wait);
+                self.print_call("accord_ask_manager", a).await
             }
             Cmd::Answer {
                 question,

@@ -46,6 +46,11 @@ string_enum! {
         /// Judges the document of a phase of a custom `document` kind
         /// (`custom_check` jobs).
         Checker = "checker",
+        /// The objective's manager: the point of contact between the user
+        /// and the working agents (`manage` jobs). Never approves as a
+        /// checker, records evidence, accepts, changes criteria or plans,
+        /// or writes to a repository.
+        Manager = "manager",
     }
 }
 
@@ -318,6 +323,13 @@ string_enum! {
         /// the author of a finished phase → one field an interface request
         /// added to its outputs (persona: the phase author's).
         Supply = "supply",
+        /// the author of a phase → the answer to a consultation (or a
+        /// ruling on a dispute), in its own session (persona: the phase
+        /// author's).
+        Consult = "consult",
+        /// manager → a reply to the user, context for inbox items, a
+        /// digest or a ruling (persona: manager).
+        Manage = "manage",
     }
 }
 
@@ -340,6 +352,10 @@ impl JobKind {
             // Nominal: a supply job runs on the supplying phase author's
             // assignment, whatever its persona.
             JobKind::Supply => Persona::Author,
+            // Nominal: a consult job runs on the consulted phase author's
+            // assignment, whatever its persona.
+            JobKind::Consult => Persona::Author,
+            JobKind::Manage => Persona::Manager,
         }
     }
 
@@ -363,6 +379,9 @@ string_enum! {
         Failed = "failed",
         /// Superseded, objective cancelled, etc.
         Cancelled = "cancelled",
+        /// Parked: its agent waits for the answers its result depends on;
+        /// re-queued (same session) when they arrive.
+        Waiting = "waiting",
     }
 }
 
@@ -454,6 +473,9 @@ string_enum! {
         Uncertain = "uncertain",
         /// Reconciled: no durable effect, safe to retry.
         Abandoned = "abandoned",
+        /// Ended waiting for answers (`accord_park`, or an exit with an
+        /// open request that blocks the result); costs no attempt budget.
+        Parked = "parked",
     }
 }
 
@@ -572,6 +594,8 @@ string_enum! {
         JobFailed = "job.failed",
         /// A job was cancelled.
         JobCancelled = "job.cancelled",
+        /// A job parked: its agent waits for answers.
+        JobWaiting = "job.waiting",
         /// An attempt became uncertain.
         AttemptUncertain = "attempt.uncertain",
         /// An uncertain attempt was reconciled.

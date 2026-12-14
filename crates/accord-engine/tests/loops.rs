@@ -249,7 +249,10 @@ fn review_cycles_escalation() {
     let b = h.board();
     let tk = b.tasks()[0].clone();
     assert_eq!(tk.state, TaskState::Escalated);
-    assert_eq!(tk.data.review_cycles, 2);
+    // The full plan's chain: the architect rules first (one more round),
+    // then the user is asked.
+    assert_eq!(tk.data.review_cycles, 3);
+    assert_eq!(b.rulings_for_phase("implement").len(), 1);
     let qs = h.open_questions();
     assert_eq!(qs.len(), 1);
     assert_eq!(qs[0].data.escalation, Some(Escalation::ReviewCycles));
@@ -263,7 +266,7 @@ fn review_cycles_escalation() {
     let q = h.queued();
     assert_eq!(q.len(), 1);
     assert_eq!(q[0].kind, JobKind::Implement);
-    assert_eq!(q[0].round, 2);
+    assert_eq!(q[0].round, 3);
     h.on.remove(&JobKind::Review);
     h.run_all();
     assert_eq!(h.obj_state().0, ObjectiveState::Completed);

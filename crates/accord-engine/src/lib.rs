@@ -35,13 +35,16 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+mod consult;
 pub mod events;
+mod manager;
 pub mod permission;
 pub mod persona;
 pub mod plan;
 mod reads;
 pub mod report;
 pub mod runtime;
+pub mod tickets;
 pub mod typed;
 pub mod validation;
 pub mod workflow;

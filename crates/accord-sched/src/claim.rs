@@ -95,16 +95,26 @@ fn claim_tx(
     let mut per_provider: HashMap<String, i64> = HashMap::new();
     let mut busy_jobs: HashSet<String> = HashSet::new();
     let mut busy_ws: HashSet<String> = HashSet::new();
+    // The manager runs in a reserved slot: its jobs count against neither
+    // limit, and at most one runs per objective.
+    let mut managing: HashSet<String> = HashSet::new();
     for a in &active {
-        global += 1;
         busy_jobs.insert(a.job_id.clone());
         let Ok(j) = tx.get_job(&a.job_id) else {
+            global += 1;
             continue;
         };
+        if j.kind == JobKind::Manage {
+            managing.insert(j.objective_id.clone());
+        } else {
+            global += 1;
+        }
         let Some(asg) = get_asg(tx, &j.assignment_id) else {
             continue;
         };
-        *per_provider.entry(asg.provider.clone()).or_default() += 1;
+        if j.kind != JobKind::Manage {
+            *per_provider.entry(asg.provider.clone()).or_default() += 1;
+        }
         busy_ws.insert(workspace_key(&j, &asg));
     }
     let mut obj_state: HashMap<String, Option<ObjectiveState>> = HashMap::new();
@@ -124,11 +134,14 @@ fn claim_tx(
                 }
             }
         });
-        if !matches!(
+        // The manager also answers about an objective that is blocked or
+        // paused.
+        let runs = matches!(
             st,
             Some(ObjectiveState::Active | ObjectiveState::WaitingInput)
-        ) || busy_jobs.contains(&j.id)
-        {
+        ) || (j.kind == JobKind::Manage
+            && matches!(st, Some(ObjectiveState::Blocked | ObjectiveState::Paused)));
+        if !runs || busy_jobs.contains(&j.id) {
             continue;
         }
         let Some(asg) = get_asg(tx, &j.assignment_id) else {
@@ -139,12 +152,17 @@ fn claim_tx(
         if busy_ws.contains(&ws_key) {
             continue;
         }
-        // Concurrency limits are service-wide: always the service config's,
-        // never an objective's (overrides cannot set them).
-        if service.max_concurrent_jobs > 0 && global >= service.max_concurrent_jobs {
+        let manage = j.kind == JobKind::Manage;
+        if manage && managing.contains(&j.objective_id) {
             continue;
         }
-        if service.max_concurrent_provider > 0
+        // Concurrency limits are service-wide: always the service config's,
+        // never an objective's (overrides cannot set them).
+        if !manage && service.max_concurrent_jobs > 0 && global >= service.max_concurrent_jobs {
+            continue;
+        }
+        if !manage
+            && service.max_concurrent_provider > 0
             && per_provider.get(&asg.provider).copied().unwrap_or(0)
                 >= service.max_concurrent_provider
         {
@@ -208,8 +226,12 @@ fn claim_tx(
             payload,
         ))?;
         let token = persona::issue_attempt_token(tx, &id)?;
-        global += 1;
-        *per_provider.entry(asg.provider.clone()).or_default() += 1;
+        if manage {
+            managing.insert(j.objective_id.clone());
+        } else {
+            global += 1;
+            *per_provider.entry(asg.provider.clone()).or_default() += 1;
+        }
         busy_jobs.insert(j.id.clone());
         busy_ws.insert(ws_key);
         u.0 += 1;

@@ -321,6 +321,40 @@ pub(crate) fn specs() -> Vec<Spec> {
             start_objective
         ),
         spec!(
+            "accord_ask_manager",
+            "Ask the objective's manager",
+            &[Op::ManagerAsk],
+            WRITE,
+            "Put a question or a status request to the objective's manager. It reads the board and replies, stating what the reply is based on; no working agent is interrupted. Waits up to wait_seconds (default 30) for the reply; otherwise returns the ticket (a manager_request record): call again with ticket to fetch the reply, or watch accord_events. If the manager cannot run (turned off, failed, out of turns) the reply says so and carries the plain board status instead.",
+            || object(
+                mutation(
+                    vec![
+                        (
+                            "objective_id",
+                            string("Objective ID (not needed with ticket).")
+                        ),
+                        ("question", string("The question, or a status request.")),
+                        (
+                            "ticket",
+                            string(
+                                "A ticket an earlier call returned: fetch its reply instead of asking."
+                            )
+                        ),
+                        (
+                            "wait_seconds",
+                            integer(
+                                "How long to wait for the reply (0 returns the ticket at once).",
+                                0
+                            )
+                        ),
+                    ],
+                    false,
+                ),
+                &[],
+            ),
+            ask_manager
+        ),
+        spec!(
             "accord_answer_question",
             "Answer a question",
             &[Op::QuestionAnswer],
@@ -835,10 +869,14 @@ fn snapshot(ctx: &Ctx<'_>, a: &Args) -> Result<Value, ToolError> {
     to_json(&s)
 }
 
-fn questions(ctx: &Ctx<'_>, a: &Args) -> Result<Value, ToolError> {
+pub(crate) fn questions(ctx: &Ctx<'_>, a: &Args) -> Result<Value, ToolError> {
     let include_closed = a.bool("include_closed").unwrap_or(false);
     let mut objs: Vec<(String, String)> = Vec::new();
-    let only = a.trimmed("objective_id");
+    // The manager sees its own objective's inbox only.
+    let only = match ctx.who.objective_id() {
+        Some(o) => o.to_owned(),
+        None => a.trimmed("objective_id"),
+    };
     if !only.is_empty() {
         objs.push((only, String::new()));
     } else {
@@ -854,24 +892,50 @@ fn questions(ctx: &Ctx<'_>, a: &Args) -> Result<Value, ToolError> {
     }
     let mut out = Vec::new();
     for (id, title) in objs {
-        let snap = ctx
-            .engine
+        let board = ctx.engine.board(&id).map_err(engine_err)?;
+        let inbox: std::collections::HashMap<String, (usize, accord_board::InboxItem)> = board
+            .inbox()
+            .into_iter()
+            .enumerate()
+            .map(|(i, (q, item))| (q.rec.id.clone(), (i, item)))
+            .collect();
+        let mut part = Vec::new();
+        // Read access as for a snapshot; the questions come from the same
+        // board as the inbox, so every open question carries its entry.
+        ctx.engine
             .snapshot(
                 ctx.who,
                 SnapshotRequest {
                     objective_id: id.clone(),
-                    kinds: vec![Kind::Question],
+                    kinds: vec![Kind::Objective],
                 },
             )
             .map_err(engine_err)?;
-        for r in snap.records {
+        for q in board.questions() {
+            let r = &q.rec;
             if r.kind != Kind::Question
                 || (!include_closed && r.state != QuestionState::Open.as_str())
             {
                 continue;
             }
-            out.push(question_info(&r, &title));
+            let mut info = question_info(r, &title);
+            let rank = match inbox.get(&r.id) {
+                Some((i, item)) => {
+                    info["inbox"] = json!({
+                        "blocks": item.blocks,
+                        "original": r.data,
+                        "manager_summary": item.manager_summary,
+                        "merged": item.merged,
+                        "order": i + 1,
+                    });
+                    *i
+                }
+                None => usize::MAX,
+            };
+            part.push((rank, info));
         }
+        part.sort_by_key(|(rank, _)| *rank);
+        out.extend(part.into_iter().map(|(_, v)| v));
     }
     out.sort_by(|x, y| x["objective_id"].as_str().cmp(&y["objective_id"].as_str()));
     Ok(json!({ "questions": out }))
@@ -1205,6 +1269,95 @@ fn answer(ctx: &Ctx<'_>, a: &Args) -> Result<Value, ToolError> {
         ..Default::default()
     };
     user_report(ctx, a, req)
+}
+
+/// `accord_ask_manager`: asks (or fetches a ticket) and waits for the
+/// manager's reply up to `wait_seconds`.
+fn ask_manager(ctx: &Ctx<'_>, a: &Args) -> Result<Value, ToolError> {
+    let wait = a
+        .int("wait_seconds")
+        .unwrap_or(30)
+        .clamp(0, MAX_WAIT_SECONDS);
+    let ticket = a.trimmed("ticket");
+    let (id, request_id) = if ticket.is_empty() {
+        let question = a.s("question");
+        if question.trim().is_empty() {
+            return Err(bad_args("give question (or ticket)"));
+        }
+        let req = ReportRequest {
+            objective_id: a.trimmed("objective_id"),
+            changes: vec![change(
+                Op::ManagerAsk,
+                "",
+                None,
+                value(&accord_core::ops::ManagerAsk { question })?,
+            )],
+            ..Default::default()
+        };
+        let r = user_report(ctx, a, req)?;
+        let id = r["receipt"]["records"][0]["id"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
+        (id, r["request_id"].clone())
+    } else {
+        (ticket, Value::Null)
+    };
+    let deadline =
+        std::time::Instant::now() + Duration::from_secs(u64::try_from(wait).unwrap_or(0));
+    loop {
+        let rec = current(ctx, &id)?;
+        expect_kind(&rec, Kind::ManagerRequest)?;
+        if rec.state != "pending" || std::time::Instant::now() >= deadline {
+            return manager_reply_json(ctx, &rec, request_id);
+        }
+        std::thread::sleep(Duration::from_millis(150));
+    }
+}
+
+fn manager_reply_json(
+    ctx: &Ctx<'_>,
+    rec: &accord_core::Record,
+    request_id: Value,
+) -> Result<Value, ToolError> {
+    let d = &rec.data;
+    let mut out = json!({
+        "ticket": rec.id,
+        "objective_id": rec.objective_id,
+        "status": rec.state,
+        "question": d["question"],
+    });
+    if !request_id.is_null() {
+        out["request_id"] = request_id;
+    }
+    match rec.state.as_str() {
+        "answered" => {
+            out["answer"] = d["answer"].clone();
+            out["based_on"] = d["based_on"].clone();
+        }
+        "failed" => {
+            let why = d["failure"].as_str().unwrap_or_default();
+            out["answer"] = json!(format!(
+                "The manager cannot answer: {why}. The board status follows; items for you are in accord_questions as they are."
+            ));
+            out["board"] = ctx
+                .engine
+                .view(
+                    ctx.who,
+                    ViewRequest {
+                        objective_id: rec.objective_id.clone(),
+                        view: ViewName::Overview,
+                    },
+                )
+                .map_err(engine_err)?;
+        }
+        _ => {
+            out["note"] = json!(
+                "The manager has not replied yet: call accord_ask_manager with this ticket later, or watch accord_events."
+            );
+        }
+    }
+    Ok(out)
 }
 
 fn add_criterion(ctx: &Ctx<'_>, a: &Args) -> Result<Value, ToolError> {

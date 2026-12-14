@@ -608,7 +608,22 @@ pub(crate) fn apply(w: &mut Wtx<'_, '_>, i: usize, ch: &Change) -> Result<()> {
                     "the plan forbids questions in this phase; decide yourself and state your assumptions",
                 ));
             }
-            let q = validation::question_ask(&b, &p, &actor)?;
+            let mut q = validation::question_ask(&b, &p, &actor)?;
+            if let Some(a) = &w.agent {
+                q.ticket = Some(crate::tickets::ticket(
+                    &a.job,
+                    p.ticket_blocks,
+                    &p.part,
+                    &p.insist,
+                )?);
+                if !p.insist.trim().is_empty() {
+                    validation::insist_on(&b, p.insist.trim(), &a.job.id)?;
+                }
+            } else if p.ticket_blocks.is_some() || !p.part.is_empty() || !p.insist.is_empty() {
+                return Err(Error::invalid(
+                    "ticket_blocks, part and insist are for agents' questions",
+                ));
+            }
             let id = w.change_id(Kind::Question, i, 0);
             w.create(
                 &id,
@@ -638,9 +653,20 @@ pub(crate) fn apply(w: &mut Wtx<'_, '_>, i: usize, ch: &Change) -> Result<()> {
             {
                 accord_board::OPT_REJECT.clone_into(&mut ans.option_key);
             }
-            validation::question_answer(q, &ans)?;
+            // The user may override what the manager answered or approved
+            // on their behalf.
+            let overriding =
+                q.state == QuestionState::Answered && q.data.manager.is_some() && w.agent.is_none();
+            let mut qv = q.clone();
+            if overriding {
+                qv.state = QuestionState::Open;
+            }
+            validation::question_answer(&qv, &ans)?;
             let mut d = q.data.clone();
             d.answer = Some(ans);
+            if overriding {
+                d.manager = None;
+            }
             w.update(&r.id, QuestionState::Answered.as_str(), &d, &actor)?;
             w.on_answer(&r.id, &d)
         }
@@ -748,6 +774,51 @@ pub(crate) fn apply(w: &mut Wtx<'_, '_>, i: usize, ch: &Change) -> Result<()> {
             require_no_id(ch)?;
             let p: accord_core::ops::FieldSupply = ch.decode()?;
             w.field_supply(&p)
+        }
+        Op::JobPark => {
+            require_no_id(ch)?;
+            let p: accord_core::ops::JobPark = ch.decode()?;
+            w.job_park(&p)
+        }
+        Op::ConsultRequest => {
+            require_no_id(ch)?;
+            let p: accord_core::ops::ConsultRequest = ch.decode()?;
+            w.consult_request(&p, i)
+        }
+        Op::ConsultAnswer => {
+            require_no_id(ch)?;
+            let p: accord_core::ops::ConsultAnswer = ch.decode()?;
+            w.consult_answer(&p)
+        }
+        Op::ManagerAsk => {
+            require_no_id(ch)?;
+            let p: accord_core::ops::ManagerAsk = ch.decode()?;
+            w.manager_ask(&p, i)
+        }
+        Op::ManagerReply => {
+            require_no_id(ch)?;
+            let p: accord_core::ops::ManagerReply = ch.decode()?;
+            w.manager_reply(&p)
+        }
+        Op::ManagerAnswer => {
+            require_no_id(ch)?;
+            let p: accord_core::ops::ManagerAnswer = ch.decode()?;
+            w.manager_answer(&p)
+        }
+        Op::ManagerGuide => {
+            require_no_id(ch)?;
+            let p: accord_core::ops::ManagerGuide = ch.decode()?;
+            w.manager_guide(&p)
+        }
+        Op::ManagerNote => {
+            require_no_id(ch)?;
+            let p: accord_core::ops::ManagerNoteOp = ch.decode()?;
+            w.manager_note_op(&p)
+        }
+        Op::ManagerApprove => {
+            require_no_id(ch)?;
+            let p: accord_core::ops::ManagerApprove = ch.decode()?;
+            w.manager_approve(&p)
         }
         Op::ObjectiveSetPlan => {
             w.objective_target(ch)?;

@@ -15,6 +15,7 @@ const USER_TOOLS: &[&str] = &[
     "accord_activity",
     "accord_add_criterion",
     "accord_answer_question",
+    "accord_ask_manager",
     "accord_backup",
     "accord_board",
     "accord_config_history",

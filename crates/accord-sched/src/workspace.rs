@@ -407,7 +407,9 @@ pub(crate) fn prepare(
         | JobKind::Select
         | JobKind::Custom
         | JobKind::CustomCheck
-        | JobKind::Supply => {
+        | JobKind::Supply
+        | JobKind::Consult
+        | JobKind::Manage => {
             ws.dir = layout.obj_dir(obj).join(format!("read-{}", jc.asg.id));
             ws.commit.clone_from(&base_head);
             ws.access = Access::ReadOnly;

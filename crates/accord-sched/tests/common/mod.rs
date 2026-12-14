@@ -474,6 +474,33 @@ pub fn default_changes(
             )]
         }
         JobKind::CustomCheck => vec![approve(&job.subject_id, "", "document is fine")],
+        JobKind::Consult => {
+            let cid = job
+                .input
+                .as_ref()
+                .and_then(|v| v["consultation"].as_str())
+                .unwrap_or_default()
+                .to_owned();
+            let dispute = b
+                .consultation_by_id(&cid)
+                .is_some_and(|c| c.data.dispute.is_some());
+            vec![ch(
+                Op::ConsultAnswer,
+                &accord_core::ops::ConsultAnswer {
+                    answer: format!("CONSULT-ANSWER-{cid}"),
+                    ruling: dispute.then_some(accord_core::record::Ruling::Guidance),
+                    data: None,
+                    consultation: String::new(),
+                },
+            )]
+        }
+        JobKind::Manage => vec![ch(
+            Op::ManagerReply,
+            &accord_core::ops::ManagerReply {
+                answer: "MANAGER-REPLY".into(),
+                based_on: Vec::new(),
+            },
+        )],
         JobKind::Supply => {
             let input = job.input.clone().unwrap_or_default();
             vec![ch(

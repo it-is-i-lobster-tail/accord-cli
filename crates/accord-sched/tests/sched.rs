@@ -1353,3 +1353,57 @@ fn tool_names_per_job_kind() {
         assert_eq!(terminal_tools(k).len(), k.terminal_ops().len(), "{k}");
     }
 }
+
+/// The manager runs in its own reserved slot: it is claimed even when the
+/// global limit is reached, never more than one per objective, and it
+/// never takes a working agent's slot.
+#[tokio::test(flavor = "multi_thread")]
+async fn manager_has_a_reserved_slot_and_runs_once_per_objective() {
+    let mut cfg = test_config();
+    cfg.limits.max_concurrent_jobs = 1;
+    let fx = Fx::with_config(cfg);
+    let g = Gate::new();
+    fx.set_all(g.behavior());
+    let obj = fx.create(None);
+    assert_eq!(fx.sched.tick_once().await.unwrap(), 1, "research claimed");
+    assert_eq!(fx.sched.running(), 1);
+    let ask = |q: &str| {
+        fx.eng
+            .report(
+                &Identity::User,
+                accord_core::ReportRequest {
+                    request_id: format!("ask-{q}"),
+                    objective_id: obj.clone(),
+                    changes: vec![ch(
+                        Op::ManagerAsk,
+                        &accord_core::ops::ManagerAsk { question: q.into() },
+                    )],
+                    ..Default::default()
+                },
+            )
+            .expect("ask")
+    };
+    ask("status?");
+    assert_eq!(
+        fx.sched.tick_once().await.unwrap(),
+        1,
+        "the manager is claimed at the global limit"
+    );
+    assert_eq!(fx.sched.running(), 2);
+    let running: Vec<JobKind> = fx
+        .jobs(&obj)
+        .into_iter()
+        .filter(|j| j.state == JobState::Running)
+        .map(|j| j.kind)
+        .collect();
+    assert!(running.contains(&JobKind::Manage) && running.contains(&JobKind::Research));
+    // A second request while the manager runs waits for the next run.
+    ask("and now?");
+    assert_eq!(
+        fx.sched.tick_once().await.unwrap(),
+        0,
+        "one manager at a time"
+    );
+    g.open();
+    fx.sched.wait_idle().await;
+}

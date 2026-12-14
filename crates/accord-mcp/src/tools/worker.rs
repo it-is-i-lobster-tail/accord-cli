@@ -9,13 +9,15 @@
 use std::collections::BTreeMap;
 
 use accord_core::ops::{
-    ApprovalSubmit, BaselinePropose, CandidateRecord, EvidenceRecord, FieldSupply, FindingOpen,
-    InterfaceRequest as InterfaceRequestOp, OutputSubmit, PlanPropose, PlanSelect, PlanTask,
-    QuestionAsk, Reason, SectionPut, SectionRemove, TaskSubmit, VerifyComplete,
+    ApprovalSubmit, BaselinePropose, CandidateRecord, ConsultAnswer, ConsultRequest,
+    EvidenceRecord, FieldSupply, FindingOpen, InterfaceRequest as InterfaceRequestOp, JobPark,
+    ManagerAnswer, ManagerApprove, ManagerGuide, ManagerNoteOp, ManagerReply, OutputSubmit,
+    PlanPropose, PlanSelect, PlanTask, QuestionAsk, Reason, SectionPut, SectionRemove, TaskSubmit,
+    VerifyComplete,
 };
 use accord_core::record::{
     ArtifactRef, Brief, CriterionState, Kind, QuestionOption, Ref, SectionState, Source,
-    TaskCommit, TaskState,
+    TaskCommit, TaskState, TicketBlocks,
 };
 use accord_core::service::{SnapshotRequest, ViewName, ViewRequest};
 use accord_core::{Change, Code, Identity, Job, JobKind, Op, Receipt, ReportRequest, ids};
@@ -46,6 +48,8 @@ pub fn terminal_tools(kind: JobKind) -> &'static [&'static str] {
         JobKind::Select => &["accord_select_plan"],
         JobKind::Custom => &["accord_submit_output"],
         JobKind::Supply => &["accord_supply_field"],
+        JobKind::Consult => &["accord_answer_consult"],
+        JobKind::Manage => &["accord_manager_reply"],
     }
 }
 
@@ -67,6 +71,38 @@ macro_rules! spec {
 }
 
 /// The `data` argument of every author terminal tool.
+/// The `blocks` argument of a request: what the answer blocks for the
+/// asking agent (`legacy`: an array of record IDs is accepted too).
+fn blocks_schema(legacy: bool) -> Value {
+    let mut d = "What the answer blocks for you: nothing, part (name it in part) or result (default: you cannot submit your result until it is answered).".to_owned();
+    if legacy {
+        d.push_str(" An array of record IDs (the older form) blocks result.");
+    }
+    json!({ "description": d })
+}
+
+/// Reads `blocks` (and `part`): a string mode, or (legacy) an array of
+/// record IDs.
+fn ticket_args(a: &Args) -> Result<(Option<TicketBlocks>, Vec<String>, String), ToolError> {
+    let part = a.trimmed("part");
+    match a.0.get("blocks") {
+        None | Some(Value::Null) => Ok((None, Vec::new(), part)),
+        Some(Value::String(t)) if t.trim().is_empty() => Ok((None, Vec::new(), part)),
+        Some(Value::String(t)) => t
+            .trim()
+            .parse::<TicketBlocks>()
+            .map(|b| (Some(b), Vec::new(), part))
+            .map_err(|e| bad_args(format!("argument blocks: {e}"))),
+        Some(Value::Array(_)) => Ok((None, a.list("blocks"), part)),
+        Some(_) => Err(bad_args("argument blocks must be nothing, part or result")),
+    }
+}
+
+/// The ticket of an accepted request (its record).
+fn ticket_of(r: &Receipt) -> String {
+    r.records.first().map(|x| x.id.clone()).unwrap_or_default()
+}
+
 fn data_schema() -> Value {
     json!({
         "type": "object",
@@ -249,7 +285,7 @@ pub(crate) fn specs() -> Vec<Spec> {
             "Ask the user a question",
             &[Op::QuestionAsk],
             WRITE,
-            "Ask the user to decide something only they can decide (an ambiguous requirement, a trade-off with product impact). Give 2–4 concrete options with consequences and your recommendation, or no options when only a free-text answer makes sense (one option is rejected). With no blocks the question blocks the whole objective; implementers and reviewers: with no blocks it blocks your task. The user answers asynchronously; your job is re-run with the answer if it needs it. Do not ask about things you can find out yourself.",
+            "Ask the user to decide something only they can decide (an ambiguous requirement, a trade-off with product impact). Give 2–4 concrete options with consequences and your recommendation, or no options when only a free-text answer makes sense (one option is rejected). Returns a ticket at once; your work does not stop. blocks says what the answer blocks for you: nothing, part (name it in part) or result (default: you cannot submit your result until it is answered — park with accord_park if you cannot go on). The answer arrives in accord_checkin (tickets) and in your next prompt. Do not ask about things you can find out yourself.",
             || object(
                 vec![
                     ("title", string("The question, in one line.")),
@@ -275,10 +311,15 @@ pub(crate) fn specs() -> Vec<Spec> {
                         "recommendation",
                         string("Which option you recommend and why.")
                     ),
+                    ("blocks", blocks_schema(true)),
                     (
-                        "blocks",
-                        strings(
-                            "Record IDs that cannot proceed until answered (default for implementers/reviewers: your task)."
+                        "part",
+                        string("blocks part: the part of your work the answer blocks.")
+                    ),
+                    (
+                        "insist",
+                        string(
+                            "The ticket (question id) of a question the manager answered from the record whose answer you do not accept: the user is asked."
                         )
                     ),
                 ],
@@ -291,7 +332,7 @@ pub(crate) fn specs() -> Vec<Spec> {
             "Ask for an input the plan does not give you",
             &[Op::InterfaceRequest],
             WRITE,
-            "Ask for data your phase needs but the plan does not hand you. kind field: earlier phase from_phase should publish field name, declared by field ({type, required, description, values, ...} as in plan outputs); kind talk_to: leave for your phase to consult target (an earlier phase id or human; from_phase may name the phase instead). why: what you need it for; without_it: what you will do if the answer is no. The plan is checked at once: a request the plan cannot take (unknown or later phase, a type clash, a repeat of a declined request, the phase's limit reached) is refused with a validation error and the user is not asked; when the value is already available the result says which inputs path to read (already_available). Otherwise the user decides — add it for this objective, add it and save it to the plan, answer directly, or decline — and the outcome reaches you in your prompt and in accord_checkin (interface_requests, inputs). Stop after an accepted request unless you can finish without it.",
+            "Ask for data your phase needs but the plan does not hand you. kind field: earlier phase from_phase should publish field name, declared by field ({type, required, description, values, ...} as in plan outputs); kind talk_to: leave for your phase to consult target (an earlier phase id or human; from_phase may name the phase instead). why: what you need it for; without_it: what you will do if the answer is no. The plan is checked at once: a request the plan cannot take (unknown or later phase, a type clash, a repeat of a declined request, the phase's limit reached) is refused with a validation error and the user is not asked; when the value is already available the result says which inputs path to read (already_available). Otherwise the user decides — add it for this objective, add it and save it to the plan, answer directly, or decline — and the outcome reaches you in your prompt and in accord_checkin (interface_requests, inputs). Returns a ticket at once; blocks (nothing, part or result — default result) says what the outcome blocks for you.",
             || object(
                 vec![
                     (
@@ -328,10 +369,211 @@ pub(crate) fn specs() -> Vec<Spec> {
                         "without_it",
                         string("What you will do if the request is declined.")
                     ),
+                    ("blocks", blocks_schema(false)),
+                    (
+                        "part",
+                        string("blocks part: the part of your work the outcome blocks.")
+                    ),
                 ],
                 &["kind", "why"],
             ),
             request_interface
+        ),
+        spec!(
+            "accord_park",
+            "Park: wait for answers",
+            &[Op::JobPark],
+            WRITE,
+            "End this run while a ticket that blocks your result is open. Not a failure and no attempt is used: your job waits, and once every result-blocking ticket is answered it resumes in this same session with the answers in your prompt and accord_checkin. done_so_far: what you have done (you will see it again); waiting_on: the tickets you wait for (optional). Stop after it.",
+            || object(
+                vec![
+                    ("done_so_far", string("What you have done so far.")),
+                    (
+                        "waiting_on",
+                        strings("The tickets you wait for (optional).")
+                    ),
+                ],
+                &["done_so_far"],
+            ),
+            park
+        ),
+        spec!(
+            "accord_consult",
+            "Consult another phase's author",
+            &[Op::ConsultRequest],
+            WRITE,
+            "Ask the author agent of another phase your plan lets you consult (talk_to with when: anytime) a question. Returns a ticket at once; the author answers in its own session from its phase's work and the answer arrives in accord_checkin (tickets) and your next prompt. Each phase's bound (max per objective) is enforced. blocks: nothing, part or result (default).",
+            || object(
+                vec![
+                    ("phase", string("The phase whose author you consult.")),
+                    ("question", string("The question.")),
+                    ("context", string("What you found and why you ask.")),
+                    ("blocks", blocks_schema(false)),
+                    (
+                        "part",
+                        string("blocks part: the part of your work the answer blocks.")
+                    ),
+                ],
+                &["phase", "question"],
+            ),
+            consult
+        ),
+        spec!(
+            "accord_answer_consult",
+            "Answer a consultation",
+            &[Op::ConsultAnswer],
+            WRITE,
+            "Answer the consultation you were asked (job.input.consultation; the manager names it in consultation). A dispute needs a ruling: side_with_author, side_with_checker or guidance. data: an optional JSON object for the asker. You approve nothing. This finishes a consult job.",
+            || object(
+                vec![
+                    (
+                        "answer",
+                        string("Your answer (and, for a dispute, your reasons).")
+                    ),
+                    (
+                        "ruling",
+                        enumeration(
+                            "Disputes: side_with_author, side_with_checker or guidance.",
+                            accord_core::record::Ruling::STRS
+                        )
+                    ),
+                    (
+                        "data",
+                        json!({"type": "object", "description": "Optional typed data for the asker."})
+                    ),
+                    (
+                        "consultation",
+                        string("The consultation (default: your job's).")
+                    ),
+                ],
+                &["answer"],
+            ),
+            answer_consult
+        ),
+        // ------------------------------------------------------------ manager
+        spec!(
+            "accord_questions",
+            "The inbox",
+            &[Op::ManagerReply],
+            READ,
+            "The objective's inbox: open questions ordered by what each blocks (result-blocking first), each with its original request.",
+            || object(
+                vec![(
+                    "include_closed",
+                    super::schema::boolean("Also include answered and withdrawn questions.")
+                )],
+                &[]
+            ),
+            user::questions
+        ),
+        spec!(
+            "accord_activity",
+            "Agent activity",
+            &[Op::ManagerReply],
+            READ,
+            "The objective's assignments, jobs (kind, state, attempts, errors) and attempts.",
+            || object(vec![], &[]),
+            |ctx, _| {
+                let m = me(ctx.who)?;
+                let a = ctx
+                    .engine
+                    .activity(ctx.who, m.objective_id)
+                    .map_err(engine_err)?;
+                to_json(&a)
+            }
+        ),
+        spec!(
+            "accord_manager_reply",
+            "Reply and finish",
+            &[Op::ManagerReply],
+            WRITE,
+            "Manager: your reply to the user's question(s) and the triggers you handled. based_on: the record ids it rests on. This finishes your run.",
+            || object(
+                vec![
+                    ("answer", string("Your reply, plain and short.")),
+                    ("based_on", strings("Record ids the reply rests on.")),
+                ],
+                &["answer"],
+            ),
+            manager_reply
+        ),
+        spec!(
+            "accord_manager_answer",
+            "Answer an agent question from the record",
+            &[Op::ManagerAnswer],
+            WRITE,
+            "Manager (answer_from_record): answer an agent's open question when a decision, a user answer, a criterion or a plan rule already settles it. based_on must cite those records; anything else is refused. The agent may still insist and the user may answer anyway.",
+            || object(
+                vec![
+                    ("ticket", string("The question id.")),
+                    ("answer", string("The answer.")),
+                    ("based_on", strings("The settling record ids.")),
+                ],
+                &["ticket", "answer", "based_on"],
+            ),
+            manager_answer
+        ),
+        spec!(
+            "accord_manager_guide",
+            "Guide a phase or task",
+            &[Op::ManagerGuide],
+            WRITE,
+            "Manager (guide): guidance the agents of a phase (or of a task) read in their next checkin and prompt. finding: true also records a finding on the phase (for a contradiction after a submit).",
+            || object(
+                vec![
+                    ("phase", string("The phase id.")),
+                    ("task", string("Or the task id.")),
+                    ("text", string("The guidance.")),
+                    (
+                        "finding",
+                        super::schema::boolean("Also open a finding on the phase.")
+                    ),
+                ],
+                &["text"],
+            ),
+            manager_guide
+        ),
+        spec!(
+            "accord_manager_note",
+            "Add context or a digest",
+            &[Op::ManagerNote],
+            WRITE,
+            "Manager: kind context (add_context) rewrites inbox item target for the user — what is asked, what is blocked, what was tried, the options — merges: duplicate questions it covers, order: its place; kind digest (digest) records a status report for phase target. The original question stays.",
+            || object(
+                vec![
+                    (
+                        "kind",
+                        enumeration("context or digest.", &["context", "digest"])
+                    ),
+                    (
+                        "target",
+                        string("context: the question id; digest: the phase id.")
+                    ),
+                    ("text", string("The text.")),
+                    ("merges", strings("context: duplicate question ids.")),
+                    (
+                        "order",
+                        integer("context: place in the inbox (1 first).", 0)
+                    ),
+                ],
+                &["kind", "target", "text"],
+            ),
+            manager_note
+        ),
+        spec!(
+            "accord_manager_approve",
+            "Approve as your abilities allow",
+            &[Op::ManagerApprove],
+            WRITE,
+            "Manager: settle inbox item question — approve_interfaces: add a requested interface for this objective only; approve_phases: give the approval the plan requires on a phase you may approve (bound to the exact revision asked about).",
+            || object(
+                vec![
+                    ("question", string("The question id.")),
+                    ("text", string("Why (recorded).")),
+                ],
+                &["question"],
+            ),
+            manager_approve
         ),
         // ------------------------------------------------------------ terminal tools
         spec!(
@@ -741,6 +983,34 @@ fn checkin_kinds(kind: JobKind) -> &'static [Kind] {
         ],
         JobKind::Select => &[K::Objective, K::Criterion],
         JobKind::Supply => &[K::Objective, K::Criterion, K::Published],
+        JobKind::Consult => &[
+            K::Objective,
+            K::Criterion,
+            K::Brief,
+            K::Section,
+            K::Baseline,
+            K::Output,
+            K::Published,
+            K::Consultation,
+            K::Decision,
+        ],
+        JobKind::Manage => &[
+            K::Objective,
+            K::Criterion,
+            K::Brief,
+            K::Baseline,
+            K::Plan,
+            K::Task,
+            K::Output,
+            K::Candidate,
+            K::Approval,
+            K::Finding,
+            K::Question,
+            K::Decision,
+            K::Consultation,
+            K::ManagerRequest,
+            K::ManagerNote,
+        ],
         JobKind::Custom | JobKind::CustomCheck => &[
             K::Objective,
             K::Criterion,
@@ -793,13 +1063,19 @@ fn instructions(kind: JobKind) -> &'static str {
         JobKind::Supply => {
             "Your phase (job.input.phase) has finished, but a later phase asked for one more field from it (job.input.name, declared as job.input.field, needed because job.input.why). Work it out from the repository (read-only) and what your phase produced, and publish it with accord_supply_field {name, value}. Do not redo the phase."
         }
+        JobKind::Consult => {
+            "You are consulted as the author of phase job.input.phase: another phase's agent (or Accord, for a dispute) asks you consultation job.input.consultation (records lists it). Answer from your phase's work, your inputs and the repository (read-only) with accord_answer_consult; a dispute needs a ruling. You may consult onward or ask the user only as your own phase allows; those tickets block your answer (park if you must wait)."
+        }
+        JobKind::Manage => {
+            "You are the manager of this objective. Handle the pending manager requests (job.input.requests; records lists them): answer the user from the record, and use only the abilities your tools offer. You never record evidence, approve as a checker, accept exceptions or the objective, change criteria, re-plan, decide the plan selection or write to the repository. Finish with accord_manager_reply."
+        }
         JobKind::Select => {
             "You are the selector. Read the objective, its criteria and the repository (read-only) and judge its difficulty by blast radius and uncertainty; job.input.options shows what each difficulty runs. Report with accord_select_plan."
         }
     }
 }
 
-const COMMON: &str = "Use accord_report_finding for problems outside your job and accord_ask_question only for decisions that belong to the user. Never git push, publish or deploy. Your job ends only when a terminal tool call is accepted; your final chat message is not read.";
+const COMMON: &str = "Use accord_report_finding for problems outside your job and accord_ask_question only for decisions that belong to the user. Requests return a ticket at once and do not stop your work; tickets lists each with its state and answer. If a ticket that blocks your result is open and you cannot go on, call accord_park and stop. Never git push, publish or deploy. Your job ends only when a terminal tool call is accepted; your final chat message is not read.";
 
 fn checkin(ctx: &Ctx<'_>, _: &Args) -> Result<Value, ToolError> {
     let m = me(ctx.who)?;
@@ -832,6 +1108,7 @@ fn checkin(ctx: &Ctx<'_>, _: &Args) -> Result<Value, ToolError> {
         }
     }
     let typed = typed_context(ctx, m.objective_id, &j)?;
+    let comms = comms_context(ctx, m.objective_id, &j)?;
     let assignment = match asg {
         Some(a) => json!({
             "id": a.id,
@@ -861,7 +1138,42 @@ fn checkin(ctx: &Ctx<'_>, _: &Args) -> Result<Value, ToolError> {
         "input_notes": typed.notes,
         "outputs": typed.outputs,
         "interface_requests": typed.requests,
+        "tickets": comms.tickets,
+        "rulings": comms.rulings,
+        "guidance": comms.guidance,
     }))
+}
+
+/// Tickets, rulings and guidance, re-read at every checkin.
+struct CommsContext {
+    tickets: Value,
+    rulings: Value,
+    guidance: Value,
+}
+
+fn comms_context(ctx: &Ctx<'_>, objective_id: &str, j: &Job) -> Result<CommsContext, ToolError> {
+    let b = ctx.engine.board(objective_id).map_err(engine_err)?;
+    let phase = b
+        .plan()
+        .and_then(|p| {
+            accord_engine::plan::job_phase(
+                p,
+                j.kind,
+                accord_engine::plan::job_phase_id(j.input.as_ref()),
+            )
+        })
+        .map(|p| p.id.clone())
+        .unwrap_or_default();
+    let task = task_subject(j).unwrap_or_default();
+    Ok(CommsContext {
+        tickets: to_json(&b.job_tickets(&j.id))?,
+        rulings: if j.kind == JobKind::Consult || phase.is_empty() {
+            json!([])
+        } else {
+            json!(b.rulings_for_phase(&phase))
+        },
+        guidance: json!(b.guidance_for(&phase, task)),
+    })
 }
 
 /// The typed-data part of a checkin, re-read at every call.
@@ -1118,7 +1430,7 @@ struct OptionArg {
 fn ask_question(ctx: &Ctx<'_>, a: &Args) -> Result<Value, ToolError> {
     let j = job(ctx)?;
     let opts: Vec<OptionArg> = a.decode("options")?;
-    let mut blocks = a.list("blocks");
+    let (ticket_blocks, mut blocks, part) = ticket_args(a)?;
     if blocks.is_empty()
         && let Some(t) = task_subject(&j)
     {
@@ -1137,6 +1449,9 @@ fn ask_question(ctx: &Ctx<'_>, a: &Args) -> Result<Value, ToolError> {
             .collect(),
         recommendation: a.s("recommendation"),
         blocks,
+        ticket_blocks,
+        part,
+        insist: a.trimmed("insist"),
     };
     let r = report(
         ctx,
@@ -1144,13 +1459,11 @@ fn ask_question(ctx: &Ctx<'_>, a: &Args) -> Result<Value, ToolError> {
         vec![change(Op::QuestionAsk, "", &p)?],
         BTreeMap::new(),
     )?;
-    accepted(
+    ticket_accepted(
         &r,
-        false,
-        format!(
-            "Question recorded for the user. If you can finish without the answer, continue and finish with {}. If you cannot, stop now: the job is re-run with the answer.",
-            finish_with(j.kind)
-        ),
+        &j,
+        ticket_blocks.unwrap_or_default(),
+        "Question recorded for the user",
     )
 }
 
@@ -1162,7 +1475,10 @@ fn request_interface(ctx: &Ctx<'_>, a: &Args) -> Result<Value, ToolError> {
         Some(Value::String(t)) => Some(json!({ "type": t })),
         Some(_) => return Err(bad_args("argument field must be an object ({type, ...})")),
     };
+    let (ticket_blocks, _, part) = ticket_args(a)?;
     let p = InterfaceRequestOp {
+        ticket_blocks,
+        part,
         kind: a.trimmed("kind"),
         from_phase: a.trimmed("from_phase"),
         name: a.trimmed("name"),
@@ -1180,13 +1496,11 @@ fn request_interface(ctx: &Ctx<'_>, a: &Args) -> Result<Value, ToolError> {
         BTreeMap::new(),
     );
     match res {
-        Ok(r) => accepted(
+        Ok(r) => ticket_accepted(
             &r,
-            false,
-            format!(
-                "Request sent to the user. If you can finish without it, continue and finish with {}. If you cannot, stop now: your job is re-run with the outcome (see interface_requests and inputs in accord_checkin).",
-                finish_with(j.kind)
-            ),
+            &j,
+            ticket_blocks.unwrap_or_default(),
+            "Request sent to the user (see interface_requests and inputs in accord_checkin)",
         ),
         Err(e)
             if e.details
@@ -1214,6 +1528,189 @@ fn request_interface(ctx: &Ctx<'_>, a: &Args) -> Result<Value, ToolError> {
         }
         Err(e) => Err(e),
     }
+}
+
+/// The result of an accepted request: its ticket and what to do next.
+fn ticket_accepted(
+    r: &Receipt,
+    j: &Job,
+    blocks: TicketBlocks,
+    what: &str,
+) -> Result<Value, ToolError> {
+    let ticket = ticket_of(r);
+    let next = match blocks {
+        TicketBlocks::Result => format!(
+            "{what}; ticket {ticket}. Keep working on what does not need the answer. You cannot submit your result while it is open: if you cannot go on, call accord_park and stop — your job resumes in this session with the answer."
+        ),
+        TicketBlocks::Part | TicketBlocks::Nothing => format!(
+            "{what}; ticket {ticket}. Keep working; the answer arrives in accord_checkin (tickets). Finish with {}.",
+            finish_with(j.kind)
+        ),
+    };
+    let mut v = accepted(r, false, next)?;
+    v["ticket"] = json!({"id": ticket, "status": "open", "blocks": blocks});
+    Ok(v)
+}
+
+fn park(ctx: &Ctx<'_>, a: &Args) -> Result<Value, ToolError> {
+    let p = JobPark {
+        done_so_far: a.s("done_so_far"),
+        waiting_on: a.list("waiting_on"),
+    };
+    let r = report(ctx, a, vec![change(Op::JobPark, "", &p)?], BTreeMap::new())?;
+    accepted(
+        &r,
+        false,
+        "Parked: your job waits for the answers and resumes in this session. Stop now.",
+    )
+}
+
+fn consult(ctx: &Ctx<'_>, a: &Args) -> Result<Value, ToolError> {
+    let j = job(ctx)?;
+    let (ticket_blocks, _, part) = ticket_args(a)?;
+    let p = ConsultRequest {
+        phase: a.trimmed("phase"),
+        question: a.s("question"),
+        context: a.s("context"),
+        ticket_blocks,
+        part,
+    };
+    let r = report(
+        ctx,
+        a,
+        vec![change(Op::ConsultRequest, "", &p)?],
+        BTreeMap::new(),
+    )?;
+    ticket_accepted(
+        &r,
+        &j,
+        ticket_blocks.unwrap_or_default(),
+        "Consultation sent",
+    )
+}
+
+fn answer_consult(ctx: &Ctx<'_>, a: &Args) -> Result<Value, ToolError> {
+    let j = job(ctx)?;
+    let ruling = match a.opt("ruling").map(str::trim).filter(|s| !s.is_empty()) {
+        Some(r) => Some(
+            r.parse()
+                .map_err(|e: accord_core::ParseEnumError| bad_args(e.to_string()))?,
+        ),
+        None => None,
+    };
+    let p = ConsultAnswer {
+        answer: a.s("answer"),
+        ruling,
+        data: data_arg(a)?,
+        consultation: a.trimmed("consultation"),
+    };
+    let r = report(
+        ctx,
+        a,
+        vec![change(Op::ConsultAnswer, "", &p)?],
+        BTreeMap::new(),
+    )?;
+    if j.kind == JobKind::Consult {
+        accepted(&r, true, STOP)
+    } else {
+        accepted(
+            &r,
+            false,
+            format!("Ruling recorded. Finish with {}.", finish_with(j.kind)),
+        )
+    }
+}
+
+fn manager_reply(ctx: &Ctx<'_>, a: &Args) -> Result<Value, ToolError> {
+    let p = ManagerReply {
+        answer: a.s("answer"),
+        based_on: a.list("based_on"),
+    };
+    let r = report(
+        ctx,
+        a,
+        vec![change(Op::ManagerReply, "", &p)?],
+        BTreeMap::new(),
+    )?;
+    accepted(&r, true, STOP)
+}
+
+fn manager_answer(ctx: &Ctx<'_>, a: &Args) -> Result<Value, ToolError> {
+    let p = ManagerAnswer {
+        ticket: a.trimmed("ticket"),
+        answer: a.s("answer"),
+        based_on: a.list("based_on"),
+    };
+    let r = report(
+        ctx,
+        a,
+        vec![change(Op::ManagerAnswer, "", &p)?],
+        BTreeMap::new(),
+    )?;
+    accepted(
+        &r,
+        false,
+        "Answer recorded as yours. Finish with accord_manager_reply.",
+    )
+}
+
+fn manager_guide(ctx: &Ctx<'_>, a: &Args) -> Result<Value, ToolError> {
+    let p = ManagerGuide {
+        phase: a.trimmed("phase"),
+        task: a.trimmed("task"),
+        text: a.s("text"),
+        finding: a.bool("finding").unwrap_or(false),
+    };
+    let r = report(
+        ctx,
+        a,
+        vec![change(Op::ManagerGuide, "", &p)?],
+        BTreeMap::new(),
+    )?;
+    accepted(
+        &r,
+        false,
+        "Guidance recorded. Finish with accord_manager_reply.",
+    )
+}
+
+fn manager_note(ctx: &Ctx<'_>, a: &Args) -> Result<Value, ToolError> {
+    let p = ManagerNoteOp {
+        kind: a.trimmed("kind"),
+        target: a.trimmed("target"),
+        text: a.s("text"),
+        merges: a.list("merges"),
+        order: a.int("order").unwrap_or(0),
+    };
+    let r = report(
+        ctx,
+        a,
+        vec![change(Op::ManagerNote, "", &p)?],
+        BTreeMap::new(),
+    )?;
+    accepted(
+        &r,
+        false,
+        "Note recorded. Finish with accord_manager_reply.",
+    )
+}
+
+fn manager_approve(ctx: &Ctx<'_>, a: &Args) -> Result<Value, ToolError> {
+    let p = ManagerApprove {
+        question: a.trimmed("question"),
+        text: a.s("text"),
+    };
+    let r = report(
+        ctx,
+        a,
+        vec![change(Op::ManagerApprove, "", &p)?],
+        BTreeMap::new(),
+    )?;
+    accepted(
+        &r,
+        false,
+        "Approval recorded under your ability. Finish with accord_manager_reply.",
+    )
 }
 
 fn supply_field(ctx: &Ctx<'_>, a: &Args) -> Result<Value, ToolError> {

@@ -21,9 +21,19 @@
 //!   "interface_requests": {"notes": [{"kind": "field", ...}]},
 //!                                        // per phase id (or job kind): requests sent
 //!                                        // once per control dir, before the terminal call
-//!   "supply":             {"owner": "team-blue"}
+//!   "supply":             {"owner": "team-blue"},
 //!                                        // per field name: what a supply job publishes
+//!   "consults":           {"implement": [{"phase": "design", "question": "...", "blocks": "result"}]},
+//!                                        // per phase id (or job kind): consultations
+//!                                        // asked once per control dir, before the terminal call
+//!   "rulings":            {"design": "side_with_author"}
+//!                                        // per consulted phase: the ruling on a dispute
+//!                                        // (default guidance)
 //! }
+//!
+//! A terminal call refused because a request that blocks the result is
+//! still open parks the run (`accord_park`); consult jobs answer with
+//! `accord_answer_consult`, manage jobs reply with `accord_manager_reply`.
 //! ```
 //!
 //! Every run appends a JSON line to `<control dir>/runs.jsonl`; a hung run
@@ -49,7 +59,12 @@ struct Control {
     data: serde_json::Map<String, Value>,
     interface_requests: serde_json::Map<String, Value>,
     supply: serde_json::Map<String, Value>,
+    consults: serde_json::Map<String, Value>,
+    rulings: serde_json::Map<String, Value>,
 }
+
+/// The session id to print when a run parks.
+static SESSION: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
@@ -75,6 +90,21 @@ fn s<'a>(v: &'a Value, path: &[&str]) -> &'a str {
 async fn call(c: &Client, tool: &str, args: Value) -> Value {
     match c.call(tool, args).await {
         Ok(v) => v,
+        // A request that blocks the result is open: park, as the error says.
+        Err(e) if e.code == "gate" && e.details.as_ref().is_some_and(|d| d["park"] == true) => {
+            if let Err(e) = c
+                .call(
+                    "accord_park",
+                    json!({"done_so_far": format!("ready to call {tool}")}),
+                )
+                .await
+            {
+                fatal(format!("accord_park: {}: {}", e.code, e.message));
+            }
+            let session = SESSION.get().cloned().unwrap_or_default();
+            println!("{}", json!({"session_id": session, "final": "parked"}));
+            std::process::exit(0);
+        }
         Err(e) => fatal(format!("{tool}: {}: {} {:?}", e.code, e.message, e.details)),
     }
 }
@@ -94,6 +124,7 @@ async fn main() {
     let mut raw = String::new();
     let _ = std::io::stdin().read_to_string(&mut raw);
     let inv: Invocation = serde_json::from_str(&raw).unwrap_or_default();
+    let _ = SESSION.set(inv.session_id.clone());
     let url =
         std::env::var("ACCORD_MCP_URL").unwrap_or_else(|_| fatal("ACCORD_MCP_URL is not set"));
     let token =
@@ -204,6 +235,29 @@ async fn main() {
                     .create(true)
                     .append(true)
                     .open(ctl_dir.join("interface.jsonl"))
+                {
+                    let _ = writeln!(f, "{}", json!({"phase": key, "result": out}));
+                }
+            }
+        }
+    }
+    if let Some(reqs) = ctl.consults.get(&key).and_then(Value::as_array) {
+        let marker = ctl_dir.join(format!("consult-{key}"));
+        if std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(marker)
+            .is_ok()
+        {
+            for r in reqs {
+                let out = match client.call("accord_consult", r.clone()).await {
+                    Ok(v) => v,
+                    Err(e) => json!({"error": e.code, "message": e.message}),
+                };
+                if let Ok(mut f) = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(ctl_dir.join("consult.jsonl"))
                 {
                     let _ = writeln!(f, "{}", json!({"phase": key, "result": out}));
                 }
@@ -351,6 +405,28 @@ async fn main() {
                 &client,
                 "accord_select_plan",
                 json!({"difficulty": "medium", "rationale": "The fake selector always says medium.", "skip_phases": []}),
+            )
+            .await;
+        }
+        "consult" => {
+            let ruling = ctl
+                .rulings
+                .get(&phase)
+                .and_then(Value::as_str)
+                .unwrap_or("guidance")
+                .to_owned();
+            call(
+                &client,
+                "accord_answer_consult",
+                json!({"answer": format!("The {phase} author says: keep to the design."), "ruling": ruling}),
+            )
+            .await;
+        }
+        "manage" => {
+            call(
+                &client,
+                "accord_manager_reply",
+                json!({"answer": "The fake manager: work is on track.", "based_on": []}),
             )
             .await;
         }

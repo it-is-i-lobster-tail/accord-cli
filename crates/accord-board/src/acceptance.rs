@@ -280,7 +280,8 @@ impl Board {
             }
         }
         for qn in self.open_questions() {
-            if question_blocks_criterion(qn, id, &linked) {
+            // An agent's request (a ticket) holds back only its own job.
+            if qn.data.ticket.is_none() && question_blocks_criterion(qn, id, &linked) {
                 why.push(format!(
                     "open question {} ({}) blocks it",
                     qn.rec.id,
@@ -421,10 +422,13 @@ impl Board {
 
     /// Whether an open question has empty `blocks` (the whole objective
     /// waits; advance creates no new jobs).
+    ///
+    /// Agent requests (questions with a ticket) never block scheduling:
+    /// they hold back only their asking job's result.
     pub fn objective_wide_question_open(&self) -> bool {
         self.open_questions()
             .iter()
-            .any(|q| q.data.blocks.is_empty())
+            .any(|q| q.data.blocks.is_empty() && q.data.ticket.is_none())
     }
 
     /// Whether an open question names the task (in `blocks` or as
@@ -443,6 +447,7 @@ impl Board {
             .unwrap_or_default();
         self.open_questions()
             .into_iter()
+            .filter(|q| q.data.ticket.is_none())
             .filter(|q| {
                 q.data.blocks.iter().any(|b| b == task_id)
                     || q.data.subject_id == task_id

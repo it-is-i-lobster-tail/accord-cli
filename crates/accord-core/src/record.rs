@@ -58,6 +58,16 @@ string_enum! {
         /// outputs per submission, service-filled values and fields
         /// supplied on interface requests (key = phase id, one per phase).
         Published = "published",
+        /// A recorded question from one phase's agent to another phase's
+        /// author agent (or the manager), including dispute rulings.
+        Consultation = "consultation",
+        /// Something the objective's manager is asked to act on: the
+        /// user's question, an inbox item, a finished phase, a dispute.
+        ManagerRequest = "manager_request",
+        /// Something the manager said or did (reply, guidance, digest,
+        /// item context, answer from the record, approval, ruling), with
+        /// the ability it used.
+        ManagerNote = "manager_note",
     }
 }
 
@@ -82,6 +92,9 @@ impl Kind {
             Kind::Decision => "dec",
             Kind::Output => "out",
             Kind::Published => "pub",
+            Kind::Consultation => "cons",
+            Kind::ManagerRequest => "mreq",
+            Kind::ManagerNote => "mnote",
         }
     }
 
@@ -1050,6 +1063,14 @@ pub struct Question {
     /// and its outcome (see the engine's `InterfaceAsk`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub interface: Option<Value>,
+    /// Requests an agent made (its questions and interface requests): the
+    /// ticket — what the answer blocks and which job waits for it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ticket: Option<Ticket>,
+    /// Set when the manager answered the question itself
+    /// (`answer_from_record`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manager: Option<ManagerCite>,
 }
 
 impl RecordData for Question {
@@ -1278,6 +1299,9 @@ pub fn states_of(kind: Kind) -> &'static [&'static str] {
         Kind::Decision => DecisionState::STRS,
         Kind::Output => OutputState::STRS,
         Kind::Published => PublishedState::STRS,
+        Kind::Consultation => ConsultationState::STRS,
+        Kind::ManagerRequest => ManagerRequestState::STRS,
+        Kind::ManagerNote => ManagerNoteState::STRS,
     }
 }
 
@@ -1316,4 +1340,271 @@ pub struct Published {
 impl RecordData for Published {
     const KIND: Kind = Kind::Published;
     type State = PublishedState;
+}
+
+// ---------------------------------------------------------------- tickets
+
+string_enum! {
+    /// What the answer to an agent's request (its ticket) blocks.
+    pub enum TicketBlocks("ticket blocks") {
+        /// Nothing: the agent goes on and may submit.
+        Nothing = "nothing",
+        /// A named part of the agent's work; the agent may still submit.
+        Part = "part",
+        /// The agent's result: it may not submit until the answer is in
+        /// (it parks).
+        Result = "result",
+    }
+}
+
+impl Default for TicketBlocks {
+    /// [`TicketBlocks::Result`]: a request that says nothing blocks the
+    /// result (what a question always did).
+    fn default() -> Self {
+        TicketBlocks::Result
+    }
+}
+
+/// The ticket of an agent's request: what its answer blocks and which job
+/// it belongs to. The ticket ID is the request's record ID.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct Ticket {
+    /// What the answer blocks.
+    #[serde(default)]
+    pub blocks: TicketBlocks,
+    /// The part of the work it blocks (`blocks: part`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub part: String,
+    /// The asking job.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub job_id: String,
+    /// The ticket whose manager answer the asker does not accept: the
+    /// user is asked anyway.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub insist: String,
+}
+
+impl Ticket {
+    /// Whether the answer blocks the asking job's result.
+    pub fn blocks_result(&self) -> bool {
+        self.blocks == TicketBlocks::Result
+    }
+}
+
+/// How the manager answered a question itself.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ManagerCite {
+    /// The records that settle it.
+    #[serde(default, deserialize_with = "null_default")]
+    pub based_on: Vec<String>,
+    /// The ability used (`answer_from_record`).
+    #[serde(default)]
+    pub ability: String,
+    /// The manage job that answered.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub job_id: String,
+}
+
+// ---------------------------------------------------------------- consultations
+
+string_enum! {
+    /// Consultation record states.
+    pub enum ConsultationState("consultation state") {
+        /// Waiting for the consulted agent's answer.
+        Open = "open",
+        /// Answered (and, for disputes, ruled).
+        Answered = "answered",
+        /// The chain was too deep: the user was asked instead
+        /// (`redirected_to`).
+        Redirected = "redirected",
+        /// No longer needed.
+        Withdrawn = "withdrawn",
+    }
+}
+
+string_enum! {
+    /// A consulted agent's ruling on a dispute.
+    pub enum Ruling("ruling") {
+        /// The author's latest result stands; the checker should accept
+        /// it unless something else is wrong.
+        SideWithAuthor = "side_with_author",
+        /// The checker's objections stand; the author must address them.
+        SideWithChecker = "side_with_checker",
+        /// Guidance for both sides (in the answer text).
+        Guidance = "guidance",
+    }
+}
+
+/// The dispute a consultation asks a ruling on (an `on_no_accord` step).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct Dispute {
+    /// The phase whose check (or correction loop) found no accord.
+    #[serde(default)]
+    pub phase: String,
+    /// What ran out (`design_rounds`, `plan_rounds`, `review_cycles`,
+    /// `output_rounds`, `correction_rounds`).
+    #[serde(default)]
+    pub what: String,
+    /// The escalation subject (objective, task or output subject).
+    #[serde(default)]
+    pub subject: String,
+    /// Index of the step in the effective chain.
+    #[serde(default)]
+    pub step: i64,
+    /// The author's (or implementer's) position.
+    #[serde(default)]
+    pub author_position: String,
+    /// The checker's (or tester's) position.
+    #[serde(default)]
+    pub checker_position: String,
+}
+
+/// A recorded question from one agent to another phase's author agent (or
+/// the manager), answered in that agent's own session.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct Consultation {
+    /// Actor string of the asker (`coordinator` for disputes).
+    #[serde(default)]
+    pub asker: String,
+    /// The asker's phase.
+    #[serde(default)]
+    pub asker_phase: String,
+    /// The consulted phase id, or `manager`.
+    #[serde(default)]
+    pub target: String,
+    /// The question.
+    #[serde(default)]
+    pub question: String,
+    /// Context the asker gave.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub context: String,
+    /// What the answer blocks and which job waits (none for disputes).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ticket: Option<Ticket>,
+    /// The phases on the chain so far, the original asker's first.
+    #[serde(default, deserialize_with = "null_default")]
+    pub chain: Vec<String>,
+    /// The consultation being answered when this one was asked onward.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub parent: String,
+    /// Set when this consultation asks for a ruling on a dispute.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dispute: Option<Dispute>,
+    /// The answer.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub answer: String,
+    /// The ruling (disputes).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ruling: Option<Ruling>,
+    /// Typed data the consulted agent added.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data: Option<Value>,
+    /// Actor string of who answered.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub answered_by: String,
+    /// The user question it was turned into (state redirected).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub redirected_to: String,
+    /// The decision record of a ruling.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub decision: String,
+}
+
+impl RecordData for Consultation {
+    const KIND: Kind = Kind::Consultation;
+    type State = ConsultationState;
+}
+
+// ---------------------------------------------------------------- manager
+
+string_enum! {
+    /// Manager request states.
+    pub enum ManagerRequestState("manager request state") {
+        /// Waiting for a manage run.
+        Pending = "pending",
+        /// The manager replied (or acted).
+        Answered = "answered",
+        /// The manager could not run; see `failure`.
+        Failed = "failed",
+    }
+}
+
+/// Something the manager is asked to act on.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ManagerRequest {
+    /// `ask` (the user's question), `inbox` (an item reached the inbox),
+    /// `phase_done` (digest) or `dispute` (a ruling).
+    #[serde(default)]
+    pub trigger: String,
+    /// The user's question (`ask`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub question: String,
+    /// What it is about: the inbox item, the phase, the consultation.
+    #[serde(default, deserialize_with = "null_default")]
+    pub refs: Vec<String>,
+    /// The manager's reply.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub answer: String,
+    /// The records the reply is based on.
+    #[serde(default, deserialize_with = "null_default")]
+    pub based_on: Vec<String>,
+    /// The manage job that handled it.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub job_id: String,
+    /// Why the manager could not handle it.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub failure: String,
+}
+
+impl RecordData for ManagerRequest {
+    const KIND: Kind = Kind::ManagerRequest;
+    type State = ManagerRequestState;
+}
+
+string_enum! {
+    /// Manager note states.
+    pub enum ManagerNoteState("manager note state") {
+        /// Recorded.
+        Recorded = "recorded",
+    }
+}
+
+/// Something the manager said or did.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ManagerNote {
+    /// The ability used (empty: the thin role, e.g. a reply).
+    #[serde(default)]
+    pub ability: String,
+    /// `reply`, `guidance`, `digest`, `context`, `answer`, `approval`,
+    /// `finding` or `ruling`.
+    #[serde(default)]
+    pub kind: String,
+    /// What it is about (question, phase, task, request or consultation).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub target: String,
+    /// The text.
+    #[serde(default)]
+    pub text: String,
+    /// The records it is based on.
+    #[serde(default, deserialize_with = "null_default")]
+    pub based_on: Vec<String>,
+    /// `context`: duplicates merged into `target`.
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "null_default"
+    )]
+    pub merges: Vec<String>,
+    /// `context`: the position of `target` in the inbox (lower first; 0:
+    /// unordered).
+    #[serde(default, skip_serializing_if = "crate::json::is_zero_i64")]
+    pub order: i64,
+    /// The manage job.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub job_id: String,
+}
+
+impl RecordData for ManagerNote {
+    const KIND: Kind = Kind::ManagerNote;
+    type State = ManagerNoteState;
 }

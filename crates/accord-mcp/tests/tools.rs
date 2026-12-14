@@ -26,6 +26,7 @@ const BASE_WORKER: &[&str] = &[
     "accord_report_finding",
     "accord_ask_question",
     "accord_request_interface",
+    "accord_park",
 ];
 
 const USER_TOOLS: &[&str] = &[
@@ -40,6 +41,7 @@ const USER_TOOLS: &[&str] = &[
     "accord_activity",
     "accord_evidence",
     "accord_start_objective",
+    "accord_ask_manager",
     "accord_answer_question",
     "accord_add_criterion",
     "accord_update_criterion",
@@ -869,6 +871,12 @@ async fn play(env: &Env, obj: &str, c: &Claimed, commits: &mut u32) {
             )
             .await
         }
+        JobKind::Consult => {
+            Env::call(&w, "accord_answer_consult", json!({"answer": "fine"})).await
+        }
+        JobKind::Manage => {
+            Env::call(&w, "accord_manager_reply", json!({"answer": "status"})).await
+        }
         JobKind::Custom => {
             Env::call(
                 &w,
@@ -1094,4 +1102,77 @@ async fn worker_defaults_and_conflicts() {
         .expect_err("no commit observed");
     assert!(e.message.contains("accord_submit_task"), "{e:?}");
     env.finish(&c, OutcomeKind::Rejected);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ask_manager_returns_a_ticket_then_the_reply_or_the_status() {
+    let env = Env::new().await;
+    let u = env.user().await;
+    let obj = env.start(&u).await;
+    // No reply yet (nothing runs the manager here): the ticket comes back.
+    let r = Env::call(
+        &u,
+        "accord_ask_manager",
+        json!({"objective_id": obj, "question": "How far along?", "wait_seconds": 0}),
+    )
+    .await;
+    assert_eq!(r["status"], "pending", "{r}");
+    let ticket = r["ticket"].as_str().expect("ticket").to_owned();
+    assert!(ticket.starts_with("mreq_"), "{ticket}");
+    let m = env
+        .jobs(&obj, None)
+        .into_iter()
+        .find(|j| j.kind == JobKind::Manage)
+        .expect("a manage job");
+    assert_eq!(m.state, JobState::Queued);
+    // The manager replies through its own tools.
+    let c = env.claim(&m.id);
+    let w = env.client(&c.token).await;
+    let tools = names(&w).await;
+    for t in ["accord_manager_reply", "accord_questions", "accord_board"] {
+        assert!(tools.contains(t), "manager lacks {t}: {tools:?}");
+    }
+    for t in [
+        "accord_record_evidence",
+        "accord_submit_verdict",
+        "accord_report_finding",
+    ] {
+        assert!(!tools.contains(t), "manager has {t}");
+    }
+    Env::call(
+        &w,
+        "accord_manager_reply",
+        json!({"answer": "Research is running.", "based_on": [obj]}),
+    )
+    .await;
+    let r = Env::call(
+        &u,
+        "accord_ask_manager",
+        json!({"ticket": ticket, "wait_seconds": 1}),
+    )
+    .await;
+    assert_eq!(r["status"], "answered", "{r}");
+    assert_eq!(r["answer"], "Research is running.");
+    assert_eq!(r["based_on"][0], obj.as_str());
+    // A manager that cannot run says so and returns the board status.
+    Env::call(
+        &u,
+        "accord_control",
+        json!({"objective_id": obj, "action": "pause", "reason": "lunch"}),
+    )
+    .await;
+    let r = Env::call(
+        &u,
+        "accord_ask_manager",
+        json!({"objective_id": obj, "question": "status?"}),
+    )
+    .await;
+    assert_eq!(r["status"], "failed", "{r}");
+    assert!(
+        r["answer"]
+            .as_str()
+            .is_some_and(|a| a.contains("cannot answer")),
+        "{r}"
+    );
+    assert!(r["board"].is_object(), "{r}");
 }

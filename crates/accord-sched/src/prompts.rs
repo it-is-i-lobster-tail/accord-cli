@@ -36,7 +36,10 @@ pub(crate) fn build(jc: &JobContext<'_>) -> (String, String) {
         JobKind::Custom => custom(jc),
         JobKind::CustomCheck => custom_check(jc),
         JobKind::Supply => supply(jc),
+        JobKind::Consult => consult(jc),
+        JobKind::Manage => manage(jc),
     };
+    let prompt = format!("{prompt}{}", crate::comms::received(jc));
     (system_prompt(jc), prompt)
 }
 
@@ -93,6 +96,11 @@ fn persona_role(p: Persona) -> &'static str {
              produces a document. You judge the exact revision submitted for you; agreement is not the goal, a \
              document the later phases can rely on is."
         }
+        Persona::Manager => {
+            "You are the manager of this objective: the user's single point of contact. You keep the user's \
+             inbox clear and answer the user's questions about the objective from its record. You read the board; \
+             you change nothing except what your abilities below allow."
+        }
         Persona::User | Persona::Coordinator => "",
     }
 }
@@ -143,6 +151,10 @@ fn persona_must_not(p: Persona) -> &'static [&'static str] {
             "Do not create, modify or delete files.",
             "Do not rewrite the document yourself; state conditions.",
         ],
+        Persona::Manager => &[
+            "Do not create, modify or delete files.",
+            "Do not decide what belongs to the user; say what they need to decide.",
+        ],
         Persona::User | Persona::Coordinator => &[],
     }
 }
@@ -157,7 +169,8 @@ fn tool_line(b: &mut String, t: &ToolSpec) {
 }
 
 /// How the worker reports: the Accord MCP tools, in order.
-fn reporting_contract(kind: JobKind, questions_forbidden: bool, interface_off: bool) -> String {
+fn reporting_contract(kind: JobKind, x: &crate::planned::PlanExtras) -> String {
+    let (questions_forbidden, interface_off) = (x.questions_forbidden, x.interface_off);
     let mut b = String::new();
     let _ = writeln!(
         b,
@@ -172,11 +185,18 @@ fn reporting_contract(kind: JobKind, questions_forbidden: bool, interface_off: b
         tools::CHECKIN.signature(),
         tools::CHECKIN.purpose
     );
-    let anytime: Vec<&ToolSpec> = tools::anytime_tools(kind)
+    let manager = tools::manager_tools(&x.manager_can);
+    let mut anytime: Vec<&ToolSpec> = tools::anytime_tools(kind)
         .iter()
         .filter(|t| !(questions_forbidden && t.name == tools::ASK_QUESTION.name))
         .filter(|t| !(interface_off && t.name == tools::REQUEST_INTERFACE.name))
         .collect();
+    if !x.consult_targets.is_empty() && kind != JobKind::Manage {
+        anytime.push(&tools::CONSULT);
+    }
+    if kind == JobKind::Manage {
+        anytime.extend(manager.iter());
+    }
     if anytime.is_empty() {
         b.push_str("2. There are no other tools for this job.\n");
     } else {
@@ -199,6 +219,18 @@ fn reporting_contract(kind: JobKind, questions_forbidden: bool, interface_off: b
     for t in terminal {
         tool_line(&mut b, t);
     }
+    if !x.consult_targets.is_empty() && kind != JobKind::Manage {
+        let list: Vec<String> = x
+            .consult_targets
+            .iter()
+            .map(|(p, max)| match max {
+                Some(m) => format!("{p} (at most {m} per objective)"),
+                None => p.clone(),
+            })
+            .collect();
+        let _ = writeln!(b, "Phases you may consult: {}.", list.join(", "));
+    }
+    b.push_str(&crate::comms::ticket_rules(kind, x));
     b.push_str(
         "Call the terminal tool exactly once, after everything else; once it succeeds, stop: make no further tool \
          calls and end your run. If a call is rejected, read the error, correct the arguments and call again.\n",
@@ -212,8 +244,13 @@ fn reporting_contract(kind: JobKind, questions_forbidden: bool, interface_off: b
     }
     let _ = writeln!(
         b,
-        "A run that ends without the terminal call ({}) counts as failed and will be retried.",
-        tools::terminal_names(kind)
+        "A run that ends without the terminal call ({}) counts as failed and will be retried{}.",
+        tools::terminal_names(kind),
+        if crate::comms::ticket_rules(kind, x).is_empty() {
+            ""
+        } else {
+            " (unless a ticket that blocks your result is open: then it parks)"
+        }
     );
     b
 }
@@ -288,11 +325,7 @@ fn system_prompt(jc: &JobContext<'_>) -> String {
         }
     }
     let _ = write!(b, "\n{TRUST_BOUNDARY}\n\n");
-    b.push_str(&reporting_contract(
-        kind,
-        x.questions_forbidden,
-        x.interface_off,
-    ));
+    b.push_str(&reporting_contract(kind, x));
     b
 }
 
@@ -1468,6 +1501,33 @@ fn supply(jc: &JobContext<'_>) -> String {
     }
     b.objective(jc);
     b.workspace(jc);
+    if !jc.feedback.is_empty() {
+        b.section("Previous attempt");
+        b.line(&jc.feedback);
+    }
+    b.0
+}
+
+/// A consulted author answers (or rules) in its own session, read-only.
+fn consult(jc: &JobContext<'_>) -> String {
+    let mut b = P::new(jc);
+    b.0.push_str(&crate::comms::consult_task(jc));
+    b.objective(jc);
+    b.typed_inputs(jc);
+    b.workspace(jc);
+    if !jc.feedback.is_empty() {
+        b.section("Previous attempt");
+        b.line(&jc.feedback);
+    }
+    b.0
+}
+
+/// The manager handles its pending requests, read-only.
+fn manage(jc: &JobContext<'_>) -> String {
+    let mut b = P::new(jc);
+    b.0.push_str(&crate::comms::manage_task(jc));
+    b.objective(jc);
+    b.criteria(&jc.active_criteria());
     if !jc.feedback.is_empty() {
         b.section("Previous attempt");
         b.line(&jc.feedback);

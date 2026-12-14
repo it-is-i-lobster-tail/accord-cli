@@ -249,6 +249,7 @@ agent's consumer is always its assignment ID, scoped to its objective.
 | `accord_backup` | — (user only) | `accord backup [dir]` |
 | `accord_start_objective` (optional `plan`, `difficulty`, `skip_phases`) | `objective.create` | `accord objective create\|start [--plan] [--difficulty] [--skip]` |
 | `accord_set_plan` | `objective.set_plan` | `accord objective plan <obj> [--plan] [--difficulty] [--skip\|--no-skip] [--reason]` |
+| `accord_ask_manager` (`objective_id`, `question`, or `ticket` to fetch a reply; `wait_seconds`) | `manager.ask` | `accord ask <obj> "<question>" [--wait N]` |
 | `accord_answer_question` (plan choice: `plan`, `difficulty`, `skip_phases` for `plan_selection`) | `question.answer` | `accord answer` |
 | `accord_add_criterion` / `_update_` / `_remove_` | `criterion.*` | `accord criterion add/update/remove` |
 | `accord_decide` | `approval.submit` | `accord decide` |
@@ -309,7 +310,10 @@ needs, cursor, instructions, `terminal_tools`), `accord_board`,
 `accord_record`, `accord_events`, `accord_ack`, `accord_evidence`,
 `accord_put_artifact`, `accord_report_finding`, `accord_ask_question`,
 `accord_request_interface` (`interface.request`; withheld when the phase's
-`max_interface_requests` is 0, and for select and supply jobs), plus:
+`max_interface_requests` is 0, and for select and supply jobs),
+`accord_park` (`job.park`), `accord_consult` (`consult.request`; only when
+the phase has `talk_to` targets with `when: anytime` present in the
+objective), plus:
 
 | job kind | persona | step tools | terminal tool (op) |
 |---|---|---|---|
@@ -325,6 +329,8 @@ needs, cursor, instructions, `terminal_tools`), `accord_board`,
 | verify | tester | `accord_record_evidence` (`evidence.record`, one per criterion) | `accord_complete_verification` (`verify.complete`) |
 | custom | author (a custom `document` phase) | — | `accord_submit_output` (`output.submit`: title, summary, body, optional `data` object) |
 | custom_check | checker (of a custom `document` phase) | — | `accord_submit_verdict` (`approval.submit` on the output at its current rev) |
+| consult | the consulted phase's author agent (its own assignment/session, read-only checkout); may ask the user / consult onward / park as its own phase allows | — | `accord_answer_consult` (`consult.answer`: `{answer, ruling?, data?}`; a dispute needs a ruling) |
+| manage | manager (one assignment/session per objective, read-only checkout, reserved slot); read tools `accord_questions` (its inbox), `accord_activity`, board/record/events/evidence; ability-gated `accord_manager_answer`, `accord_manager_guide`, `accord_manager_note`, `accord_manager_approve`, `accord_answer_consult` (`rule_disputes`) | — | `accord_manager_reply` (`manager.reply`: `{answer, based_on}`) |
 | supply | the supplying phase's author agent (own assignment/session of that phase, read-only checkout; no other Accord write tools) | — | `accord_supply_field` (`field.supply`: `{name, value}`) |
 
 Every author terminal tool (`accord_submit_brief`, `accord_propose_design`,
@@ -353,8 +359,68 @@ and prompt) when the job's phase has `questions: forbidden`.
 Worker tools take no record IDs, commits or request IDs: the target is the
 job's subject (verdicts pin its current rev; review verdicts its
 `candidate_commit`), commits are observed, the request ID is derived. Defaults:
-findings and questions of implement/review jobs name the job's task (questions
-then block the task). Errors carry a hint (re-check in, fix arguments, stop).
+findings of implement/review jobs name the job's task; agents' questions are
+tickets of the asking job (see "Communication"). Errors carry a hint (re-check in, fix arguments, stop).
+
+## Communication: tickets, consultations, the manager
+
+docs/PLANS.md "Who a phase may talk to" and "Manager". Engine:
+`accord-engine/src/tickets.rs`, `consult.rs`, `manager.rs`; board:
+`accord-board/src/comms.rs`; prompts: `accord-sched/src/comms.rs`.
+
+- **Tickets.** `question.ask`, `interface.request` and `consult.request`
+  from an agent return at once; the record carries a `ticket`
+  (`{blocks: nothing|part|result, part, job_id, insist}`, default
+  `result`). `accord_checkin` returns `tickets` (state and typed answer),
+  `rulings` (on the phase's disputes) and `guidance` (the manager's). A
+  terminal op is refused with `gate` (`details: {open_tickets, park: true}`)
+  while a result-blocking ticket of the job is open. `job.park
+  {done_so_far, waiting_on}` (or an attempt that ends with such a ticket
+  open and no terminal report) ends the attempt `parked`: the job turns
+  `waiting`, `attempt_base` is raised so no attempt is charged, and when
+  every result-blocking ticket is answered the same job is queued again,
+  so it resumes in the same assignment (provider session) with "Where you
+  left off" and the answers in its prompt. Other jobs run on. A ticket
+  question never holds the objective (`objective_wide_question_open`
+  ignores it) and is never revisited by `revisit_asker`.
+- **Consultations.** `consult.request {phase, question, context, blocks}`
+  is allowed for the phase's `talk_to` targets with `when: anytime`
+  present in the objective (per-target `max` per objective; an accepted
+  `talk_to` interface request adds one for the rest of the objective). It
+  creates a `consultation` record (`chain`: the phases that asked; a chain
+  never visits a phase twice; deeper than `MAX_CONSULT_DEPTH` → a user
+  question, consultation `redirected`). The workflow adds a `consult` job
+  (`consult:<id>`) on the target phase author's assignment; it answers with
+  `consult.answer`, which the asker's ticket delivers. A consultation never
+  approves anything.
+- **Disputes.** When a check runs out of rounds, the phase's effective
+  `on_no_accord` chain (`ResolvedPlan::effective_no_accord`, normalized) is
+  walked: step *k* = number of earlier disputes of the same subject. A
+  `{consult: …}` step opens a dispute consultation (both positions in
+  `dispute`) and waits; its answer needs a `ruling`
+  (`side_with_author|side_with_checker|guidance`), recorded as a `decision`
+  (subject `ruling`) and shown to both sides; each ruled dispute adds one
+  round to the bound (`consult::ruled`). The next exhaustion takes the next
+  step; `ask_human`/`accept`/`fail` behave as before; past the end →
+  `ask_human`. A ruling never overrides failing evidence: readiness still
+  needs passing checks.
+- **Manager.** Items for the user are its inbox: `accord_questions` adds
+  `inbox` per question (`Board::inbox`, result first). `manager.ask`
+  creates a `manager_request` (`trigger: ask`); the manager step
+  (`Wtx::manager_step`, every settle, never held by open questions) also
+  raises requests for inbox items its abilities cover, finished phases
+  (`digest`) and disputes naming it, keeps at most one `manage` job per
+  objective (`manage:<first pending request>`, input `requests`), and fails
+  pending requests with the reason when the manager cannot run (disabled,
+  no agent, out of `max_turns`, objective finished or paused) or its job
+  failed (no question is raised). Ability-gated ops check the plan's `can`
+  and record a `manager_note` naming the ability; manager answers and
+  approvals mark the question `manager: {ability, based_on, job_id}`. The
+  manager persona's allowed ops are only `manager.*` and `consult.answer`,
+  so evidence, approvals as a checker, exceptions, criteria, acceptance,
+  plan ops and repository writes are refused by the permission layer.
+- **Views.** `decisions` adds `consultations`, `rulings` and `manager`
+  (requests and notes); `work` adds `tickets` and `waiting_jobs`.
 
 ## Gate rules (per op)
 
@@ -425,7 +491,8 @@ the `accord-config` repository; default: built-in plans, no selector, i.e.
 - **Checks**: no `check` → the coordinator approves ("no check in plan");
   `max_rounds` from the plan (else the config limit); `independent_provider`
   per check. `on_no_accord`: `ask_human` (continue / accept latest / stop /
-  free-text guidance), `fail` (objective failed), `accept` (latest result
+  free-text guidance), `fail` (objective failed), `{consult: <phase>|manager}`
+  (see "Communication"), `accept` (latest result
   approved by the coordinator; open objections become non-blocking findings;
   for correction rounds the findings are accepted and a still-failing
   required criterion leaves the objective `blocked`).
@@ -434,8 +501,9 @@ the `accord-config` repository; default: built-in plans, no selector, i.e.
   evaluated with `accord_plan::human_required` when the phase's result is
   accepted (`Board::human_needed`): facts = the objective's difficulty, the
   phase's declared outputs (per-task arrays for task-scoped phases), the
-  check rounds it used, and `consulted` (`Board::phase_consulted`, always
-  false until consultations exist). Required → a `phase_approval` question once the
+  check rounds it used, and `consulted` (`Board::phase_consulted`: one of
+  the phase's agents consulted another phase, or a dispute in the phase was
+  put to a consulted agent or the manager). Required → a `phase_approval` question once the
   phase's result is approved (reject + text reopens the phase with the text
   as guidance); `acceptance: user` → an `acceptance` question when every
   phase is done; `acceptance: none` completes when the last phase is done.

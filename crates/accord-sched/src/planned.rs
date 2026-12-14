@@ -7,7 +7,7 @@ use std::path::Path;
 
 use accord_board::Board;
 use accord_core::{Job, JobKind};
-use accord_plan::{Handoff, Questions, ResolvedKind};
+use accord_plan::{Handoff, ResolvedKind};
 
 use crate::tools;
 
@@ -42,6 +42,10 @@ pub(crate) struct PlanExtras {
     pub(crate) phase: Option<accord_plan::ResolvedPhase>,
     /// The plan allows no interface requests in this phase.
     pub(crate) interface_off: bool,
+    /// The phases the agent may consult while it works, with each bound.
+    pub(crate) consult_targets: Vec<(String, Option<u32>)>,
+    /// A manage job: the manager's abilities.
+    pub(crate) manager_can: Vec<String>,
 }
 
 /// Whether jobs of `kind` check an author's result.
@@ -73,6 +77,19 @@ pub(crate) fn plan_extras(
     let Some(plan) = b.plan() else {
         return Ok(out);
     };
+    if kind == JobKind::Manage {
+        let m = &plan.manager;
+        out.agent = accord_plan::MANAGER.to_owned();
+        if let Some(a) = m.agent.as_ref() {
+            out.instructions.clone_from(&a.instructions);
+            out.tools.clone_from(&a.tools);
+            out.tools_deny.clone_from(&a.tools_deny);
+        }
+        out.manager_can = m.can.iter().map(|a| a.name().to_owned()).collect();
+        out.questions_forbidden = true;
+        out.interface_off = true;
+        return Ok(out);
+    }
     let phase_id = accord_engine::plan::job_phase_id(job.input.as_ref());
     let Some(agent) = accord_engine::plan::job_agent(plan, kind, phase_id) else {
         return Ok(out);
@@ -110,7 +127,12 @@ pub(crate) fn plan_extras(
     if out.interface_off {
         out.tools_deny.push(mcp_tool(tools::REQUEST_INTERFACE.name));
     }
-    out.questions_forbidden = phase.is_some_and(|p| p.questions == Questions::Forbidden);
+    out.questions_forbidden =
+        accord_engine::permission::questions_forbidden(Some(plan), kind, phase_id);
+    out.consult_targets = accord_engine::permission::consult_targets(Some(plan), kind, phase_id);
+    if out.consult_targets.is_empty() {
+        out.tools_deny.push(mcp_tool(tools::CONSULT.name));
+    }
     if out.questions_forbidden {
         out.tools_deny.push(mcp_tool(tools::ASK_QUESTION.name));
     }

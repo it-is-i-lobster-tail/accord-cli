@@ -38,9 +38,12 @@ fn with_rev(mut c: Change, rev: i64) -> Change {
 
 // ---------------------------------------------------------------- questions
 
+/// A question an implementer asks (blocking its result, the default)
+/// parks its own job only: the other task is implemented, reviewed and
+/// approved meanwhile, and the answer resumes the same job.
 #[test]
-fn agent_question_blocks_task() {
-    let mut h = Harness::new("agent_question_blocks_task");
+fn agent_question_parks_its_task_while_others_continue() {
+    let mut h = Harness::new("agent_question_parks_its_task_while_others_continue");
     h.plan_fn = Some(|h| {
         let ids = h.crit_ids();
         let t = |key: &str, title: &str, crits: &[String]| PlanTask {
@@ -76,6 +79,7 @@ fn agent_question_blocks_task() {
                     ],
                     recommendation: "no".into(),
                     blocks: vec![j.subject_id.clone()],
+                    ..Default::default()
                 };
                 return vec![ch(Op::QuestionAsk, &q)];
             }
@@ -110,13 +114,16 @@ fn agent_question_blocks_task() {
     assert_eq!(q[0].kind, JobKind::Implement);
     assert_eq!(q[0].subject_id, task_a);
     assert!(
-        q[0].dedupe_key.ends_with(":a1"),
-        "dedupe {}",
+        q[0].dedupe_key.ends_with(":0"),
+        "the parked job itself resumes: dedupe {}",
         q[0].dedupe_key
     );
+    assert_eq!(q[0].attempts_used(), 0, "parking used no attempt");
+    let tickets = h.board().job_tickets(&q[0].id);
+    assert_eq!(tickets.len(), 1);
     assert_eq!(
-        job_input(&q[0])["answers"].as_array().map(Vec::len),
-        Some(1)
+        tickets[0].answer.as_ref().expect("answer")["option_key"],
+        "no"
     );
     let qr: Question = h.rec(&qid).decode().expect("question");
     let a = qr.answer.expect("answer");
@@ -130,9 +137,12 @@ fn agent_question_blocks_task() {
     );
 }
 
+/// An agent's question no longer holds the whole objective: it holds its
+/// own job's result (the default). Research parks without a brief, so
+/// design (which needs it) waits; the answer resumes research.
 #[test]
-fn objective_wide_question_holds_all_work() {
-    let mut h = Harness::new("objective_wide_question_holds_all_work");
+fn research_question_parks_research_and_design_waits_for_the_brief() {
+    let mut h = Harness::new("research_question_parks_research_and_design_waits_for_the_brief");
     let mut once = false;
     h.on.insert(
         JobKind::Research,
@@ -148,6 +158,7 @@ fn objective_wide_question_holds_all_work() {
                         options: vec![],
                         recommendation: String::new(),
                         blocks: vec![],
+                        ..Default::default()
                     },
                 ));
             }
@@ -163,11 +174,53 @@ fn objective_wide_question_holds_all_work() {
     h.answer(&qid, text("power users"));
     let q = h.queued();
     assert_eq!(q.len(), 1);
+    assert_eq!(q[0].id, j.id, "research resumes");
+    h.run_job(&q[0]).expect("research again");
+    let q = h.queued();
+    assert_eq!(q.len(), 1);
     assert_eq!(q[0].kind, JobKind::Design);
-    assert_eq!(
-        job_input(&q[0])["answers"].as_array().map(Vec::len),
-        Some(1)
+}
+
+/// A question that blocks nothing lets the asker submit and the objective
+/// go on while it is open.
+#[test]
+fn agent_question_blocking_nothing_does_not_hold_the_objective() {
+    let mut h = Harness::new("agent_question_blocking_nothing_does_not_hold_the_objective");
+    let mut once = false;
+    h.on.insert(
+        JobKind::Research,
+        Box::new(move |h: &mut Harness, j: &Job| {
+            let mut out = default_behavior(h, j);
+            if !once {
+                once = true;
+                out.push(ch(
+                    Op::QuestionAsk,
+                    &QuestionAsk {
+                        title: "Target which users?".into(),
+                        context: "c".into(),
+                        ticket_blocks: Some(accord_core::record::TicketBlocks::Nothing),
+                        ..Default::default()
+                    },
+                ));
+            }
+            out
+        }),
     );
+    h.create(vec![]);
+    let j = h.queued()[0].clone();
+    h.run_job(&j).expect("research");
+    assert_eq!(h.obj_state().0, ObjectiveState::Active);
+    assert_eq!(h.queued_kinds(), vec!["design"]);
+    assert_eq!(h.open_questions().len(), 1);
+    h.run_all();
+    // All work is done; readiness still waits for the open question.
+    assert_eq!(h.obj_state().0, ObjectiveState::WaitingInput);
+    assert_eq!(count_kind(&h.ran, JobKind::Research), 1);
+    let qid = h.open_questions()[0].rec.id.clone();
+    h.answer(&qid, text("power users"));
+    h.run_all();
+    assert_eq!(h.obj_state().0, ObjectiveState::Completed);
+    assert_eq!(count_kind(&h.ran, JobKind::Research), 1);
 }
 
 #[test]

@@ -26,6 +26,8 @@ pub mod job {
     pub const CUSTOM: &str = "custom";
     pub const CUSTOM_CHECK: &str = "custom_check";
     pub const SUPPLY: &str = "supply";
+    pub const CONSULT: &str = "consult";
+    pub const MANAGE: &str = "manage";
 }
 
 /// Misbehaviours a [`Crash`] entry can ask for.
@@ -71,6 +73,55 @@ pub struct Question {
     /// and reviewers the service then defaults it to their task anyway).
     #[serde(default)]
     pub blocks_task: bool,
+    /// What the answer blocks (`nothing`, `part` or `result`); empty sends
+    /// no mode (the service's default, `result`).
+    #[serde(default)]
+    pub blocks: String,
+    /// The part of the work it blocks (`blocks: part`).
+    #[serde(default)]
+    pub part: String,
+}
+
+/// A consultation the worker asks (`accord_consult`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ConsultAsk {
+    pub phase: String,
+    pub question: String,
+    /// `nothing`, `part` or `result` (empty: the default, `result`).
+    #[serde(default)]
+    pub blocks: String,
+    #[serde(default)]
+    pub part: String,
+}
+
+/// How a consulted agent answers its Nth consult job (the last repeats).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ConsultReply {
+    #[serde(default)]
+    pub answer: String,
+    /// For a dispute: `side_with_author`, `side_with_checker` or
+    /// `guidance` (the default).
+    #[serde(default)]
+    pub ruling: String,
+    /// A consultation it asks onward first (on its first run only); its
+    /// answer then waits for that ticket (the run parks).
+    #[serde(default)]
+    pub onward: Option<ConsultAsk>,
+}
+
+/// What the manager does in its Nth run (the last repeats).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ManagerRun {
+    /// Answer the open agent questions from the record (ability
+    /// `answer_from_record`), citing the objective's first decision.
+    #[serde(default)]
+    pub answer_from_record: bool,
+    /// Approve the open phase-approval questions (ability `approve_phases`).
+    #[serde(default)]
+    pub approve_phases: bool,
+    /// The reply text (default: a status line).
+    #[serde(default)]
+    pub reply: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -108,7 +159,8 @@ pub struct PlanTask {
 /// repeats).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ImplRound {
-    /// Path -> full content, written in the worktree.
+    /// Path -> full content, written in the worktree (`{task_key}` in the
+    /// content is replaced by the task's key).
     #[serde(default)]
     pub files: BTreeMap<String, String>,
     /// Paths removed.
@@ -123,6 +175,11 @@ pub struct ImplRound {
     pub no_commit: bool,
     #[serde(default)]
     pub questions: Vec<Question>,
+    /// After asking its questions, wait for this gate, check in again
+    /// (the trace's `tickets_after`) and only then submit: an agent that
+    /// keeps working while a question blocking part of its work is open.
+    #[serde(default)]
+    pub then_gate: String,
 }
 
 /// A shell command the tester runs for every criterion whose text contains
@@ -181,7 +238,9 @@ pub struct Scenario {
     #[serde(default)]
     pub plan_check_verdicts: Vec<String>,
     /// Keyed by task key; a key ending in `*` is a prefix match (used for
-    /// the coordinator's corrective tasks `fix-...`).
+    /// the coordinator's corrective tasks `fix-...`; their runs are counted
+    /// across all tasks of the prefix, so the Nth corrective run takes the
+    /// Nth entry).
     pub implement: BTreeMap<String, Vec<ImplRound>>,
     /// Per task key (or prefix*): verdict of the Nth review of that task.
     /// Reviewers also always run `make test` and challenge when it fails,
@@ -228,6 +287,17 @@ pub struct Scenario {
     /// The `data` every implementer passes with `accord_submit_task`.
     #[serde(default)]
     pub implement_data: Option<serde_json::Value>,
+    /// Per asking phase id: the consultations its author asks in the
+    /// phase's first run, before its terminal call (outcomes in the
+    /// trace's `consults`).
+    #[serde(default)]
+    pub consults: BTreeMap<String, Vec<ConsultAsk>>,
+    /// Per consulted phase id: how its author answers the Nth consult job.
+    #[serde(default)]
+    pub consult_replies: BTreeMap<String, Vec<ConsultReply>>,
+    /// What the manager does in its Nth run.
+    #[serde(default)]
+    pub manager: Vec<ManagerRun>,
 }
 
 impl Scenario {
@@ -344,6 +414,27 @@ pub struct TraceLine {
     /// or `error:<code>`.
     #[serde(default)]
     pub interface: Vec<String>,
+    /// The run parked (its result was refused while a request that blocks
+    /// it was open).
+    #[serde(default)]
+    pub parked: bool,
+    /// The tickets in the job's checkin (JSON).
+    #[serde(default)]
+    pub tickets: String,
+    /// implement with `then_gate`: the tickets of the second check-in.
+    #[serde(default)]
+    pub tickets_after: String,
+    /// How each consultation the worker asked ended: the consultation id
+    /// or `error:<code>`.
+    #[serde(default)]
+    pub consults: Vec<String>,
+    /// consult: the consultation answered and the ruling given.
+    #[serde(default)]
+    pub consulted: String,
+    /// manage: what the manager did (`answered:<question>`,
+    /// `approved:<question>`, `reply`).
+    #[serde(default)]
+    pub manager: Vec<String>,
 }
 
 /// The trace location for a scenario file path.
