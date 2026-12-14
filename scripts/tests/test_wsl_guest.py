@@ -51,6 +51,11 @@ platform.freedesktop_os_release = lambda: {
         )
 
     def test_refuses_wrong_guest_even_with_other_facts_matching(self):
+        # Under Rosetta, starting Python itself creates ~/.cache/rosetta.
+        # Measure the interpreter's footprint before invoking any guest code.
+        subprocess.run(["/usr/bin/python3", "-I", "-c", "pass"], env={"HOME": str(self.home)},
+                       check=True, timeout=10)
+        initial = set(self.home.iterdir())
         success = self.guest()
         self.assertEqual(success.returncode, 0, success.stderr)
         self.assertTrue(json.loads(success.stdout)["ok"])
@@ -66,7 +71,7 @@ platform.freedesktop_os_release = lambda: {
                 rejected = self.guest(**{field: bad})
                 self.assertNotEqual(rejected.returncode, 0)
                 self.assertEqual(json.loads(rejected.stdout), {"ok": False, "stage": "guest_preflight"})
-                self.assertEqual(list(self.home.iterdir()), [])
+                self.assertEqual(set(self.home.iterdir()), initial)
 
     def test_preserves_user_data_even_under_cleanup_path(self):
         work = self.home / f".accord-wsl-check-{RUN_ID}"
