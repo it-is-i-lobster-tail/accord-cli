@@ -140,7 +140,7 @@ pub(crate) fn specs() -> Vec<Spec> {
             "accord_preview_plan",
             "Preview a resolved plan",
             READ,
-            "Show how a plan would run at each difficulty (trivial, small, medium, large): the phases that run after skips, each agent's concrete profile (or the candidates of a pick, or ask), checks with rounds and provider independence, human approvals, handoff and acceptance. Give `yaml` to preview an unsaved plan (as if saved under its name), or `plan` for a saved one, or `project` to preview what that project would use (its default plan and selector overrides). Show the result to the user before saving and ask whether each difficulty is right.",
+            "Show how a plan would run at each difficulty (trivial, small, medium, large): the phases that run after skips, each agent's concrete profile (or the candidates of a pick, or ask), checks with rounds and provider independence, typed outputs and inputs, who each phase may talk to, the effective no-accord chain of each phase after skips (`effective_no_accord`), when the user must approve, the manager's role and acceptance. Give `yaml` to preview an unsaved plan (as if saved under its name), or `plan` for a saved one, or `project` to preview what that project would use (its default plan and selector overrides). Show the result to the user before saving and ask whether each difficulty is right.",
             || object(
                 vec![
                     (
@@ -641,7 +641,35 @@ fn preview_plan(ctx: &Ctx<'_>, args: &Args) -> Result<Value, ToolError> {
         .into_iter()
         .filter(|e| difficulty.is_none_or(|d| e.difficulty == d))
         .collect();
-    Ok(json!({ "plan": plan, "problems": problems, "entries": to_json(&entries)? }))
+    let mut out = Vec::with_capacity(entries.len());
+    for e in &entries {
+        let mut v = to_json(e)?;
+        if let (Some(r), Some(obj)) = (e.resolved.as_ref(), v.as_object_mut()) {
+            obj.insert("effective_no_accord".to_owned(), effective_chains(r)?);
+        }
+        out.push(v);
+    }
+    Ok(json!({ "plan": plan, "problems": problems, "entries": out }))
+}
+
+/// What each phase does when there is no accord, as the objective would run
+/// it (steps naming absent phases, or a manager that cannot rule, passed
+/// over): `{phase: {check?, corrections?}}`.
+fn effective_chains(r: &accord_plan::ResolvedPlan) -> Result<Value, ToolError> {
+    let mut map = Map::new();
+    for p in &r.phases {
+        let mut m = Map::new();
+        if let Some(c) = r.effective_no_accord(&p.id, false) {
+            m.insert("check".to_owned(), to_json(&c)?);
+        }
+        if let Some(c) = r.effective_no_accord(&p.id, true) {
+            m.insert("corrections".to_owned(), to_json(&c)?);
+        }
+        if !m.is_empty() {
+            map.insert(p.id.clone(), Value::Object(m));
+        }
+    }
+    Ok(Value::Object(map))
 }
 
 fn save_plan(ctx: &Ctx<'_>, args: &Args) -> Result<Value, ToolError> {

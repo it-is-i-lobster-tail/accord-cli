@@ -11,24 +11,175 @@ fn difficulty() -> Value {
     json!({ "enum": ["trivial", "small", "medium", "large"] })
 }
 
+/// One step or an ordered list of steps.
 fn on_no_accord() -> Value {
-    json!({ "enum": ["ask_human", "fail", "accept"] })
+    let step = json!({
+        "oneOf": [
+            { "enum": ["ask_human", "fail", "accept"] },
+            {
+                "type": "object",
+                "required": ["consult"],
+                "additionalProperties": false,
+                "properties": { "consult": { "type": "string", "description": "An earlier phase id, or `manager` (needs rule_disputes)." } }
+            }
+        ]
+    });
+    json!({ "oneOf": [step.clone(), { "type": "array", "minItems": 1, "items": step }] })
+}
+
+/// A field declaration (nesting is checked by the server).
+fn field() -> Value {
+    json!({
+        "type": "object",
+        "required": ["type"],
+        "additionalProperties": false,
+        "properties": {
+            "type": { "enum": crate::fields::FIELD_TYPES },
+            "required": { "type": "boolean" },
+            "description": { "type": "string" },
+            "values": str_list(),
+            "min": { "type": "number" },
+            "max": { "type": "number" },
+            "max_len": { "type": "integer", "minimum": 1 },
+            "pattern": { "type": "string", "maxLength": 512 },
+            "exists": { "type": "boolean" },
+            "of": { "description": "A type name or a field declaration." },
+            "min_items": { "type": "integer", "minimum": 0 },
+            "max_items": { "type": "integer", "minimum": 0 },
+            "fields": { "type": "object" }
+        }
+    })
+}
+
+fn talk_to() -> Value {
+    json!({
+        "type": "array",
+        "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "phase": { "type": "string", "description": "An earlier phase." },
+                "human": { "const": true },
+                "when": { "enum": ["anytime", "no_accord"] },
+                "max": { "type": "integer", "minimum": 1 }
+            }
+        }
+    })
+}
+
+fn human() -> Value {
+    json!({
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+            "approve": { "oneOf": [{ "type": "boolean" }, { "enum": ["never", "always", "when"] }] },
+            "when": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "minProperties": 1,
+                    "maxProperties": 1,
+                    "additionalProperties": false,
+                    "properties": {
+                        "difficulty": { "type": "array", "items": difficulty() },
+                        "output": { "type": "object", "description": "Declared scalar outputs of this phase -> a value or a list of values." },
+                        "rounds_over": { "type": "integer", "minimum": 0 },
+                        "consulted": { "const": true }
+                    }
+                }
+            }
+        }
+    })
+}
+
+fn manager() -> Value {
+    json!({
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+            "enabled": { "type": "boolean" },
+            "agent": { "type": "string" },
+            "can": {
+                "type": "array",
+                "items": {
+                    "oneOf": [
+                        { "enum": crate::validate::ABILITIES },
+                        {
+                            "type": "object",
+                            "required": ["approve_phases"],
+                            "additionalProperties": false,
+                            "properties": { "approve_phases": str_list() }
+                        }
+                    ]
+                }
+            },
+            "max_turns": { "type": "integer", "minimum": 1 }
+        }
+    })
 }
 
 fn builtin_kinds() -> Value {
     json!(crate::validate::KINDS)
 }
 
-/// Built-in handoff items, or the id of an earlier phase of a custom
-/// `document` kind.
+/// Built-in items, earlier phase ids or `<phase id>.<field>`.
 fn handoff() -> Value {
     json!({
         "type": "array",
         "items": {
             "anyOf": [
                 { "enum": crate::validate::HANDOFF },
-                { "type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$" }
+                { "type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{0,63}(\\.[a-z0-9][a-z0-9_-]{0,63})?$" }
             ]
+        }
+    })
+}
+
+/// One entry of `phases`.
+fn phase() -> Value {
+    json!({
+        "type": "object",
+        "required": ["id", "kind", "agent"],
+        "additionalProperties": false,
+        "properties": {
+            "id": { "type": "string" },
+            "kind": {
+                "description": "A built-in kind or a kind defined under `kinds`.",
+                "anyOf": [
+                    { "enum": builtin_kinds() },
+                    { "type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$" }
+                ]
+            },
+            "agent": { "type": "string" },
+            "optional": { "type": "boolean" },
+            "handoff": handoff(),
+            "inputs": handoff(),
+            "outputs": { "type": "object", "additionalProperties": field() },
+            "talk_to": talk_to(),
+            "questions": { "enum": ["allowed", "forbidden"] },
+            "on_attempts_exhausted": { "enum": ["ask_human", "fail"] },
+            "max_interface_requests": { "type": "integer", "minimum": 0 },
+            "check": {
+                "type": "object",
+                "required": ["agent"],
+                "additionalProperties": false,
+                "properties": {
+                    "agent": { "type": "string" },
+                    "independent_provider": { "type": "boolean" },
+                    "max_rounds": { "type": "integer", "minimum": 1 },
+                    "on_no_accord": on_no_accord(),
+                    "tools": str_list(),
+                    "tools_deny": str_list(),
+                    "handoff": handoff(),
+                    "inputs": handoff()
+                }
+            },
+            "human": human(),
+            "tools": str_list(),
+            "tools_deny": str_list(),
+            "skills": str_list(),
+            "max_correction_rounds": { "type": "integer", "minimum": 1 },
+            "on_no_accord": on_no_accord()
         }
     })
 }
@@ -71,9 +222,11 @@ pub fn plan() -> Value {
                 "additionalProperties": false,
                 "properties": {
                     "questions": { "enum": ["allowed", "forbidden"] },
-                    "on_attempts_exhausted": { "enum": ["ask_human", "fail"] }
+                    "on_attempts_exhausted": { "enum": ["ask_human", "fail"] },
+                    "max_interface_requests": { "type": "integer", "minimum": 0 }
                 }
             },
+            "manager": manager(),
             "kinds": {
                 "type": "object",
                 "description": "Custom phase kinds: name -> definition. Phases use them like built-in kinds.",
@@ -111,48 +264,7 @@ pub fn plan() -> Value {
             "phases": {
                 "type": "array",
                 "minItems": 1,
-                "items": {
-                    "type": "object",
-                    "required": ["id", "kind", "agent"],
-                    "additionalProperties": false,
-                    "properties": {
-                        "id": { "type": "string" },
-                        "kind": {
-                            "description": "A built-in kind or a kind defined under `kinds`.",
-                            "anyOf": [
-                                { "enum": builtin_kinds() },
-                                { "type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$" }
-                            ]
-                        },
-                        "agent": { "type": "string" },
-                        "optional": { "type": "boolean" },
-                        "handoff": handoff(),
-                        "check": {
-                            "type": "object",
-                            "required": ["agent"],
-                            "additionalProperties": false,
-                            "properties": {
-                                "agent": { "type": "string" },
-                                "independent_provider": { "type": "boolean" },
-                                "max_rounds": { "type": "integer", "minimum": 1 },
-                                "on_no_accord": on_no_accord(),
-                                "tools": str_list(),
-                                "tools_deny": str_list(),
-                                "handoff": handoff()
-                            }
-                        },
-                        "human": {
-                            "type": "object",
-                            "additionalProperties": false,
-                            "properties": { "approve": { "type": "boolean" } }
-                        },
-                        "tools": str_list(),
-                        "tools_deny": str_list(),
-                        "skills": str_list(),
-                        "max_correction_rounds": { "type": "integer", "minimum": 1 },
-                        "on_no_accord": on_no_accord()
-                    }
-                }
+                "items": phase()
             }
         }
     })

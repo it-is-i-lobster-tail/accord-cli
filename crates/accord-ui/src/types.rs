@@ -175,6 +175,9 @@ pub struct ResolvedPlan {
     pub phases: Vec<ResolvedPhase>,
     /// Phase ids removed by the skips.
     pub skipped: Vec<String>,
+    /// The objective's manager.
+    #[serde(default)]
+    pub manager: ResolvedManager,
 }
 
 /// One phase of a [`ResolvedPlan`].
@@ -188,8 +191,168 @@ pub struct ResolvedPhase {
     pub produces: Option<String>,
     pub agent: ResolvedAgent,
     pub check: Option<ResolvedCheck>,
+    /// The user approves the accepted result every time (`approve:
+    /// always`); see [`ResolvedPhase::human`] for the full rule.
     pub human_approve: bool,
+    /// What the author receives, for display: the normalised `inputs`, or
+    /// one entry `(default for the kind)`.
     pub handoff: Vec<String>,
+    /// The normalised `inputs` (entries naming skipped phases dropped);
+    /// `None` = the default set for the kind.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inputs: Option<Vec<String>>,
+    /// The typed fields the phase publishes.
+    #[serde(default)]
+    pub outputs: PhaseOutputs,
+    /// Who its agents may consult (present phases only), and the user when
+    /// written.
+    #[serde(default)]
+    pub talk_to: Vec<TalkTo>,
+    /// Whether agents may ask the user while they work (`allowed` or
+    /// `forbidden`, after `talk_to` and `questions`).
+    #[serde(default)]
+    pub questions: String,
+    /// When the user must approve.
+    #[serde(default)]
+    pub human: HumanRule,
+    /// Phases with a correction loop (verify): its round limit and what
+    /// happens when corrections run out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub corrections: Option<Corrections>,
+    /// Interface requests per objective (0 = off).
+    #[serde(default)]
+    pub max_interface_requests: u32,
+}
+
+/// The typed fields a resolved phase publishes. Field declarations are
+/// JSON in the plan's own shape (`{type, required?, values?, of?, …}`).
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct PhaseOutputs {
+    /// What one set of declared values belongs to: `phase` or `task`.
+    #[serde(default)]
+    pub scope: String,
+    /// The declared `outputs` (the author submits them).
+    #[serde(default)]
+    pub declared: serde_json::Map<String, Value>,
+    /// What one set of built-in values belongs to: `phase`, `task` or
+    /// `criterion`.
+    #[serde(default)]
+    pub builtin_scope: String,
+    /// The fields the service fills in itself.
+    #[serde(default)]
+    pub builtin: serde_json::Map<String, Value>,
+}
+
+/// A resolved `talk_to` entry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TalkTo {
+    /// The phase id, or `None` for the user.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phase: Option<String>,
+    /// `true`: the user.
+    #[serde(default)]
+    pub human: bool,
+    /// `anytime` or `no_accord`.
+    pub when: String,
+    /// Consultations per objective; `None` = no bound from the plan.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max: Option<u32>,
+}
+
+/// One step of an `on_no_accord` chain.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NoAccordStep {
+    /// `consult`, `ask_human`, `accept` or `fail`.
+    pub step: String,
+    /// For `consult`: a phase id or `manager`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+}
+
+impl NoAccordStep {
+    /// A terminal step (`ask_human`, `accept`, `fail`).
+    pub fn terminal(step: &str) -> Self {
+        Self {
+            step: step.to_owned(),
+            target: None,
+        }
+    }
+
+    /// A consult step.
+    pub fn consult(target: &str) -> Self {
+        Self {
+            step: "consult".to_owned(),
+            target: Some(target.to_owned()),
+        }
+    }
+
+    /// `consult design`, `ask_human`.
+    pub fn label(&self) -> String {
+        match &self.target {
+            Some(t) => format!("{} {t}", self.step),
+            None => self.step.clone(),
+        }
+    }
+}
+
+/// What happens when there is no accord, as the objective would run it.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct NoAccord {
+    /// The effective chain: steps naming skipped phases (or a manager that
+    /// cannot rule) passed over, ending in a terminal step.
+    pub steps: Vec<NoAccordStep>,
+    /// The steps of the written chain that were passed over.
+    #[serde(default)]
+    pub passed_over: Vec<NoAccordStep>,
+}
+
+/// A correction loop (verify).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Corrections {
+    pub max_rounds: u32,
+    pub no_accord: NoAccord,
+}
+
+/// The `human` rule of a resolved phase.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct HumanRule {
+    /// `never`, `always` or `when`.
+    pub approve: String,
+    /// The conditions (`approve: when`), in the plan's own shape.
+    #[serde(default)]
+    pub when: Vec<Value>,
+    /// The manager may give this approval (`approve_phases`).
+    #[serde(default)]
+    pub manager_approves: bool,
+}
+
+/// The objective's manager.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ResolvedManager {
+    pub enabled: bool,
+    /// The agent it runs as (`None` when disabled).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<ResolvedAgent>,
+    /// Whether `agent` is the built-in default.
+    #[serde(default)]
+    pub default_agent: bool,
+    /// Abilities beyond the thin default, in the plan's own shape
+    /// (`"digest"`, `{"approve_phases": ["design"]}`).
+    #[serde(default)]
+    pub can: Vec<Value>,
+    pub max_turns: u32,
+}
+
+impl Default for ResolvedManager {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            agent: None,
+            default_agent: true,
+            can: Vec::new(),
+            max_turns: 200,
+        }
+    }
 }
 
 /// An agent with its profile chosen for the difficulty.
@@ -212,7 +375,11 @@ pub struct ResolvedCheck {
     pub agent: ResolvedAgent,
     pub independent_provider: bool,
     pub max_rounds: u32,
+    /// The effective chain, for display (`consult design, ask_human`).
     pub on_no_accord: String,
+    /// The effective chain and what was passed over.
+    #[serde(default)]
+    pub no_accord: NoAccord,
 }
 
 /// The result of a save, delete or rollback: the commit it made.
@@ -268,6 +435,12 @@ pub struct Schemas {
     pub projects: Value,
     /// Markdown.
     pub guide: String,
+    /// The fields each kind publishes itself (filled in by the service):
+    /// `{"kinds": {"<built-in kind>": {"scope", "fields"}}, "produces":
+    /// {"document"|"changes": {"scope", "fields"}}}`, field declarations
+    /// in the plan's own shape.
+    #[serde(default)]
+    pub builtin_outputs: Value,
 }
 
 /// One commit of the configuration repository.

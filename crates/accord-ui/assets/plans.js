@@ -2,9 +2,12 @@
 
 import { api } from './api.js';
 import { h, clear, button, badge, toast, dialog, emptyState, errorState, shortId, icon, debounce } from './dom.js';
-import { docEditor, chipToggles } from './docedit.js';
+import { docEditor, chipToggles, segmented } from './docedit.js';
 import { planForm, DIFFICULTIES } from './planform.js';
 import { emit } from './yaml.js';
+import { flowTab } from './flow.js';
+import { typeLabel } from './fields.js';
+import { NEVER, ABILITIES } from './manager.js';
 import { navigate, pageHead, saveFlow, loading } from './app.js';
 
 const SOURCE = {
@@ -55,6 +58,104 @@ export async function plansList(main) {
 }
 
 // ------------------------------------------------------------------ preview
+
+// -------------------------------------------------------- preview details
+
+const STEP_LABEL = { ask_human: 'ask you', accept: 'accept the latest', fail: 'fail the objective' };
+function stepText(st) { return st.step === 'consult' ? `consult ${st.target === 'manager' ? 'the manager' : st.target}` : (STEP_LABEL[st.step] || st.step); }
+function chainLabel(na) { return na && na.steps ? na.steps.map(stepText).join(' → ') : '—'; }
+function chainNode(na) {
+  if (!na || !na.steps) return h('span', { class: 'muted', text: '—' });
+  return h('span', { class: 'pv-chain' },
+    na.steps.map((st, k) => [k ? h('span', { class: 'pv-arrow', text: ' → ', 'aria-hidden': 'true' }) : null, h('span', { class: ['pv-step', st.step === 'consult' && 'pv-step-consult'], text: stepText(st) })]),
+    na.passed_over && na.passed_over.length ? h('span', { class: 'pv-passed', text: ` (passed over: ${na.passed_over.map(stepText).join(', ')})` }) : null);
+}
+function row(label, value) {
+  return [h('dt', { text: label }), h('dd', {}, value)];
+}
+function detailMeta(ph, r) {
+  const parts = [ph.kind, ph.agent.name];
+  const outs = Object.keys(ph.outputs.declared || {}).length;
+  if (outs) parts.push(`${outs} output${outs === 1 ? '' : 's'}`);
+  if (ph.talk_to.length) parts.push(`talks to ${ph.talk_to.map((t) => (t.human ? 'you' : t.phase)).join(', ')}`);
+  const need = neededText(ph, r);
+  if (need !== 'not for approval') parts.push(`you: ${need}`);
+  return parts.join(' · ');
+}
+function receives(ph) {
+  if (!ph.inputs) return h('span', { class: 'muted', text: 'the default for its kind' });
+  if (!ph.inputs.length) return h('span', { class: 'muted', text: 'nothing' });
+  return h('span', { class: 'pv-chips' }, ph.inputs.map((x) => h('code', { class: 'pv-chip', text: x.replace('.', ' → ') })));
+}
+function fieldList(map) {
+  return Object.entries(map).map(([n, d]) => h('code', { class: 'pv-chip', title: (d && d.description) || undefined },
+    `${n}: ${typeLabel(d)}${d && d.required === false ? '?' : ''}`));
+}
+function publishes(ph) {
+  const o = ph.outputs || {};
+  const declared = fieldList(o.declared || {});
+  const builtin = fieldList(o.builtin || {});
+  if (!declared.length && !builtin.length) return h('span', { class: 'muted', text: 'no typed fields' });
+  return h('div', { class: 'pv-pub' },
+    declared.length ? h('div', {}, h('span', { class: 'pv-sub', text: `declared, per ${o.scope || 'phase'}: ` }), h('span', { class: 'pv-chips' }, declared)) : null,
+    builtin.length ? h('div', {}, h('span', { class: 'pv-sub', text: `built-in, per ${o.builtin_scope || 'phase'}: ` }), h('span', { class: 'pv-chips' }, builtin)) : null);
+}
+function talks(ph) {
+  const items = ph.talk_to.map((t) => `${t.human ? 'you' : t.phase} (${t.when === 'no_accord' ? 'on no accord' : 'anytime'}${t.max ? `, at most ${t.max}` : ''})`);
+  const q = ph.questions === 'forbidden' ? 'may not ask you questions' : 'may ask you questions';
+  const hasHuman = ph.talk_to.some((t) => t.human);
+  return h('span', { text: [items.length ? items.join(', ') : 'no other phase', hasHuman ? null : q, `interface requests: ${ph.max_interface_requests || 'off'}`].filter(Boolean).join(' · ') });
+}
+/** Whether a condition can match at this difficulty; `null` = not decided by difficulty. */
+function condText(c, level) {
+  if (c.difficulty) return c.difficulty.includes(level) ? 'always at this difficulty' : null;
+  if (c.output) return `output ${Object.entries(c.output).map(([k, v]) => `${k} = ${Array.isArray(v) ? v.join(' | ') : v}`).join(' and ')}`;
+  if (c.rounds_over !== undefined) return `more than ${c.rounds_over} round${c.rounds_over === 1 ? '' : 's'}`;
+  if (c.consulted) return 'a consultation was needed';
+  return JSON.stringify(c);
+}
+function neededText(ph, r) {
+  const hm = ph.human || {};
+  if (hm.approve === 'always' || ph.human_approve) return 'approve every result';
+  if (hm.approve === 'when') {
+    const texts = (hm.when || []).map((c) => condText(c, r.difficulty)).filter(Boolean);
+    if (texts.includes('always at this difficulty')) return 'approve every result at this difficulty';
+    return texts.length ? `approve when ${texts.join(', or ')}` : 'not for approval at this difficulty';
+  }
+  return 'not for approval';
+}
+function needed(ph, r) {
+  const parts = [neededText(ph, r)];
+  const chains = [ph.check && ph.check.no_accord, ph.corrections && ph.corrections.no_accord].filter(Boolean);
+  if (chains.some((na) => na.steps.some((st) => st.step === 'ask_human'))) parts.push('decide when there is no accord');
+  if (ph.talk_to.some((t) => t.human)) parts.push('answer questions');
+  return h('span', { text: parts.join(' · ') });
+}
+function managerRole(ph, r) {
+  const m = r.manager;
+  if (!m || !m.enabled) return h('span', { class: 'muted', text: 'off — requests go straight to you' });
+  const parts = ['passes your questions and answers on'];
+  const chains = [ph.check && ph.check.no_accord, ph.corrections && ph.corrections.no_accord].filter(Boolean);
+  if (chains.some((na) => na.steps.some((st) => st.target === 'manager'))) parts.push('rules disputes');
+  if (ph.human && ph.human.manager_approves) parts.push('may approve for you');
+  return h('span', { text: parts.join(' · ') });
+}
+function managerSummary(m) {
+  if (!m) return null;
+  const abilityName = (a) => {
+    if (typeof a === 'string') return (ABILITIES.find((x) => x.value === a) || { label: a }).label.toLowerCase();
+    if (a && a.approve_phases) return `approve phases (${a.approve_phases.join(', ')})`;
+    return JSON.stringify(a);
+  };
+  return h('section', { class: 'pv-manager', 'aria-label': 'Manager' },
+    h('h3', { class: 'pv-section-title', text: 'Manager' }),
+    m.enabled
+      ? h('p', {}, h('span', { text: `${m.default_agent ? 'Built-in manager' : `Agent ${m.agent ? m.agent.name : '?'}`}${m.agent && m.agent.profiles.length ? ` (${m.agent.profiles.join(' | ')})` : ''} · ` }),
+        h('span', { text: m.can.length ? `can ${m.can.map(abilityName).join(', ')}` : 'thin: passes items to you and routes answers' }),
+        h('span', { text: ` · at most ${m.max_turns} turns` }))
+      : h('p', { text: 'Off: requests go straight to you.' }),
+    m.enabled ? h('p', { class: 'hint', text: NEVER }) : null);
+}
 
 function previewTab() {
   let getYaml = () => '';
@@ -126,10 +227,11 @@ function previewTab() {
       if (ph.check) {
         meta.push(`checked by ${ph.check.agent.name}`);
         meta.push(`${ph.check.max_rounds} round${ph.check.max_rounds === 1 ? '' : 's'}${ph.check.independent_provider ? ', other provider' : ''}`);
-        meta.push(`no accord: ${ph.check.on_no_accord.replace('_', ' ')}`);
+        meta.push(`no accord: ${chainLabel(ph.check.no_accord)}`);
       }
       if (ph.produces) meta.push(ph.produces === 'changes' ? 'produces a commit' : 'produces a document');
-      if (ph.human_approve) meta.push('you approve');
+      if (ph.human && ph.human.approve === 'when') meta.push('you approve when…');
+      else if (ph.human_approve) meta.push('you approve');
       tbody.append(h('tr', { class: 'pv-author' },
         h('th', { scope: 'row', rowspan: ph.check ? 2 : 1 },
           h('div', { class: 'pv-phase' }, h('span', { text: ph.id }), ph.kind !== ph.id ? h('span', { class: ['kind-chip', ph.produces && 'kind-chip-custom'], text: ph.kind }) : null),
@@ -153,6 +255,43 @@ function previewTab() {
     table.append(tbody);
     out.append(h('div', { class: 'table-wrap' }, table),
       h('p', { class: 'hint', text: 'Each cell is the author’s profile; ticked rows are the checker’s. Highlighted cells change from the level before. “Pick one” is decided per objective.' }));
+    out.append(managerSummary(first.manager), detailsSection(pv));
+  }
+
+  let detailLevel = null;
+  const openDetails = new Set();
+  function detailsSection(pv) {
+    const levels = pv.resolved.map((r) => r.difficulty);
+    if (!levels.includes(detailLevel)) detailLevel = levels.includes('medium') ? 'medium' : levels[0];
+    const host = h('div', { class: 'pv-details-host' });
+    const draw = () => {
+      clear(host);
+      const r = pv.resolved.find((x) => x.difficulty === detailLevel);
+      host.append(h('ul', { class: 'pv-details' }, r.phases.map((ph) => phaseDetail(ph, r))));
+    };
+    draw();
+    return h('section', { class: 'pv-section', 'aria-label': 'Phase details' },
+      h('div', { class: 'pv-section-head' },
+        h('h3', { class: 'pv-section-title', text: 'Phase details' }),
+        segmented('pvlevel', detailLevel, levels, (v) => { detailLevel = v; draw(); }, { label: 'Difficulty of the details' })),
+      host);
+  }
+
+  function phaseDetail(ph, r) {
+    const d = h('details', { class: 'pv-detail', open: openDetails.has(ph.id) },
+      h('summary', { class: 'pv-detail-sum' },
+        h('span', { class: 'pv-detail-id mono', text: ph.id }),
+        h('span', { class: 'pv-detail-meta', text: detailMeta(ph, r) })),
+      h('dl', { class: 'pv-dl' },
+        row('Receives', receives(ph)),
+        row('Publishes', publishes(ph)),
+        row('Talks to', talks(ph)),
+        ph.check ? row('No accord', chainNode(ph.check.no_accord)) : null,
+        ph.corrections ? row('Corrections run out', [h('span', { text: `after ${ph.corrections.max_rounds} round${ph.corrections.max_rounds === 1 ? '' : 's'}: ` }), chainNode(ph.corrections.no_accord)]) : null,
+        row('You are needed', needed(ph, r)),
+        row('Manager', managerRole(ph, r))));
+    d.addEventListener('toggle', () => { if (d.open) openDetails.add(ph.id); else openDetails.delete(ph.id); });
+    return h('li', {}, d);
   }
 
   return (apiArg) => {
@@ -222,10 +361,11 @@ export async function planEditor(main, name, params) {
   let doc;
   let profiles;
   let skills;
+  let schemaData = null;
   let summary = null;
   const isNew = name === 'new';
   try {
-    [profiles, skills] = await Promise.all([api.profiles(), api.skills()]);
+    [profiles, skills, schemaData] = await Promise.all([api.profiles(), api.skills(), api.schema().catch(() => null)]);
     if (isNew) {
       let model;
       if (params.get('from')) {
@@ -266,7 +406,7 @@ export async function planEditor(main, name, params) {
   head.querySelector('.page-title').append(badge(srcLabel, srcKind, srcTitle));
   head.prepend(h('a', { class: 'crumb', href: '#/plans' }, icon('back', 14), h('span', { text: 'Plans' })));
 
-  const env = { profiles, skills: skills.map((s) => s.name) };
+  const env = { profiles, skills: skills.map((s) => s.name), builtins: schemaData && schemaData.builtin_outputs };
   let lastCommit = null;
   const editor = docEditor({
     doc: 'plan',
@@ -278,7 +418,7 @@ export async function planEditor(main, name, params) {
     validate: (y) => api.validatePlan(y),
     normalize: keepAgentOrder,
     renderForm: planForm(env),
-    tabs: [{ id: 'preview', label: 'Preview', render: previewTab() }],
+    tabs: [{ id: 'preview', label: 'Preview', render: previewTab() }, { id: 'flow', label: 'Flow', render: flowTab() }],
     onChange: (st) => {
       saveBtn.disabled = !st.dirty || !st.valid || st.validating;
       saveBtn.title = !st.valid ? 'Fix the problems first' : (!st.dirty ? 'No changes' : '');

@@ -34,13 +34,15 @@ phases:
   - id: implement
     kind: implement
     agent: implementer
+    talk_to:
+      - {phase: design, when: anytime, max: 3}
     check:
       agent: reviewer
       independent_provider: true
       max_rounds: 3
-      on_no_accord: ask_human
+      on_no_accord: [{consult: design}, ask_human]
   - id: verify
     kind: verify
     agent: tester
     max_correction_rounds: 2
-    on_no_accord: ask_human
+    on_no_accord: [{consult: design}, ask_human]

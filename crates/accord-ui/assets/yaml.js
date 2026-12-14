@@ -8,14 +8,18 @@
 const DIFFS = ['default', 'trivial', 'small', 'medium', 'large'];
 
 const ORDERS = {
-  plan: ['version', 'name', 'description', 'use_when', 'acceptance', 'defaults', 'kinds', 'agents', 'phases'],
+  plan: ['version', 'name', 'description', 'use_when', 'acceptance', 'defaults', 'kinds', 'agents', 'phases', 'manager'],
   kind: ['description', 'produces', 'instructions', 'check_instructions', 'network'],
-  defaults: ['questions', 'on_attempts_exhausted'],
+  defaults: ['questions', 'on_attempts_exhausted', 'max_interface_requests'],
   agent: ['description', 'instructions', 'profile', 'tools', 'tools_deny', 'skills', 'network'],
   profile: DIFFS,
-  phase: ['id', 'kind', 'agent', 'optional', 'handoff', 'tools', 'tools_deny', 'skills', 'check', 'human', 'max_correction_rounds', 'on_no_accord'],
-  check: ['agent', 'independent_provider', 'max_rounds', 'on_no_accord', 'tools', 'tools_deny', 'handoff'],
-  human: ['approve'],
+  phase: ['id', 'kind', 'agent', 'optional', 'handoff', 'inputs', 'outputs', 'tools', 'tools_deny', 'skills', 'talk_to', 'questions',
+    'check', 'human', 'max_correction_rounds', 'on_no_accord', 'on_attempts_exhausted', 'max_interface_requests'],
+  check: ['agent', 'independent_provider', 'max_rounds', 'on_no_accord', 'tools', 'tools_deny', 'handoff', 'inputs'],
+  human: ['approve', 'when'],
+  field: ['type', 'required', 'description', 'values', 'min', 'max', 'max_len', 'pattern', 'exists', 'of', 'min_items', 'max_items', 'fields'],
+  talk: ['phase', 'human', 'when', 'max'],
+  manager: ['enabled', 'agent', 'can', 'max_turns'],
   selector: ['version', 'mode', 'default_plan', 'default_difficulty', 'agent', 'confirm', 'agent_levels', 'may_skip_optional', 'rules'],
   selectorAgent: ['profile', 'instructions'],
   rules: DIFFS.slice(1),
@@ -24,12 +28,31 @@ const ORDERS = {
   project: ['name', 'repo', 'plan', 'difficulty', 'skip_phases', 'selector', 'notes'],
 };
 
+/** Whether the rest of a path below `outputs.<name>` is still a field declaration (`of`, `fields.<name>`). */
+function isFieldPath(rest) {
+  let i = 0;
+  while (i < rest.length) {
+    if (rest[i] === 'of') i += 1;
+    else if (rest[i] === 'fields' && i + 1 < rest.length) i += 2;
+    else return false;
+  }
+  return true;
+}
+
 /** What a path is, for key order and style. `path` mixes keys and indexes. */
 function shapeOf(doc, path) {
   const p = path.map((s) => (typeof s === 'number' ? '#' : s));
   const at = (...xs) => p.length === xs.length && xs.every((x, i) => x === '*' || x === p[i]);
   if (doc === 'plan') {
-    if (p.length === 0) return { order: ORDERS.plan, blankBefore: ['acceptance', 'defaults', 'kinds', 'agents', 'phases'] };
+    if (p.length === 0) return { order: ORDERS.plan, blankBefore: ['acceptance', 'defaults', 'kinds', 'agents', 'phases', 'manager'] };
+    if (p[0] === 'phases' && p[1] === '#' && p[2] === 'outputs' && p.length >= 4 && isFieldPath(p.slice(4))) return { order: ORDERS.field, flow: true };
+    if (at('phases', '#', 'talk_to', '#')) return { order: ORDERS.talk, flow: true };
+    if (at('phases', '#', 'on_no_accord') || at('phases', '#', 'check', 'on_no_accord')) return { flowSeq: true };
+    if (at('phases', '#', 'on_no_accord', '#') || at('phases', '#', 'check', 'on_no_accord', '#')) return { flow: true };
+    if (at('phases', '#', 'human', 'when', '#', 'output')) return { flow: true };
+    if (at('manager')) return { order: ORDERS.manager };
+    if (at('manager', 'can')) return { flowSeq: true };
+    if (at('manager', 'can', '#')) return { flow: true };
     if (at('kinds', '*')) return { order: ORDERS.kind };
     if (at('kinds')) return { blankBetween: true };
     if (at('defaults')) return { order: ORDERS.defaults };
@@ -106,6 +129,21 @@ function flowList(arr) {
   return `[${arr.map((v) => scalar(v, true)).join(', ')}]`;
 }
 
+/** A flow sequence of scalars and flat maps (`[{consult: design}, ask_human]`), or null. */
+function flowSeq(doc, path, arr) {
+  const parts = [];
+  for (let i = 0; i < arr.length; i += 1) {
+    const v = arr[i];
+    if (isScalar(v) && !String(v).includes('\n')) parts.push(scalar(v, true));
+    else if (isPlainObject(v)) {
+      const f = flowMap(v, shapeOf(doc, path.concat(i)).order);
+      if (!f) return null;
+      parts.push(f);
+    } else return null;
+  }
+  return `[${parts.join(', ')}]`;
+}
+
 function flowMap(obj, order) {
   const parts = [];
   for (const k of orderedKeys(obj, order)) {
@@ -155,6 +193,12 @@ function emitValueAfterKey(doc, path, v, indent, out, prefix) {
         out.push(`${prefix} ${flow}`);
         return;
       }
+    } else if (shapeOf(doc, path).flowSeq) {
+      const flow = flowSeq(doc, path, v);
+      if (flow && prefix.length + flow.length < 88) {
+        out.push(`${prefix} ${flow}`);
+        return;
+      }
     }
     out.push(prefix);
     emitSeq(doc, path, v, indent + 2, out);
@@ -193,7 +237,11 @@ function emitSeq(doc, path, arr, indent, out) {
   const pad = ' '.repeat(indent);
   arr.forEach((item, i) => {
     const p = path.concat(i);
-    if (isPlainObject(item) && Object.keys(item).length) {
+    const itemShape = isPlainObject(item) && Object.keys(item).length ? shapeOf(doc, p) : null;
+    const itemFlow = itemShape && itemShape.flow ? flowMap(item, itemShape.order) : null;
+    if (itemFlow && pad.length + 2 + itemFlow.length < 88) {
+      out.push(`${pad}- ${itemFlow}`);
+    } else if (isPlainObject(item) && Object.keys(item).length) {
       const lines = [];
       emitMap(doc, p, item, indent + 2, lines);
       // Put the first entry on the dash line.

@@ -809,6 +809,7 @@ impl ConfigBackend for MemoryBackend {
             selector: schema::selector(),
             projects: schema::projects(),
             guide: self.guide.clone(),
+            builtin_outputs: crate::fields::builtin_outputs(),
         })
     }
 
