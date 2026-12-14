@@ -455,6 +455,9 @@ mod manager {
     }
 }
 
+#[cfg(target_os = "linux")]
+pub use manager::{install, status, uninstall};
+
 #[cfg(test)]
 mod render_tests {
     use super::*;
@@ -475,6 +478,3 @@ mod render_tests {
         assert!(unit("x", Path::new("/a\nb"), Path::new("/tmp/data")).is_err());
     }
 }
-
-#[cfg(target_os = "linux")]
-pub use manager::{install, status, uninstall};
