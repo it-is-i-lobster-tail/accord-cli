@@ -979,7 +979,20 @@ pub mod http {
         if let Some(b) = body {
             req.push_str(b);
         }
-        s.write_all(req.as_bytes()).await.expect("write");
+        // A size-limit refusal can arrive before the upload completes. A
+        // broken pipe alone is never proof of rejection. Read the reply.
+        let interrupted = match s.write_all(req.as_bytes()).await {
+            Ok(()) => false,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset
+                ) =>
+            {
+                true
+            }
+            Err(e) => panic!("write request: {e}"),
+        };
         let mut raw = Vec::new();
         let read = tokio::time::timeout(Duration::from_secs(20), s.read_to_end(&mut raw))
             .await
@@ -989,7 +1002,12 @@ pub mod http {
             Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => true,
             Err(e) => panic!("read response: {e}"),
         };
-        parse_response(method, &raw, reset)
+        let response = parse_response(method, &raw, reset || interrupted);
+        assert!(
+            !interrupted || response.status >= 400,
+            "successful reply to a partial request"
+        );
+        response
     }
 
     fn parse_response(method: &str, mut raw: &[u8], reset: bool) -> Resp {
@@ -1100,6 +1118,29 @@ pub mod http {
     #[cfg(test)]
     mod tests {
         use super::parse_response;
+
+        #[tokio::test]
+        async fn early_refusal_while_uploading_requires_a_real_response() {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap().to_string();
+            let server = tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                socket.read_exact(&mut [0; 16]).await.unwrap();
+                socket
+                    .write_all(
+                        b"HTTP/1.1 413 Payload Too Large\r\nContent-Length: 7\r\n\r\nrefused",
+                    )
+                    .await
+                    .unwrap();
+                socket.shutdown().await.unwrap();
+            });
+            let body = "x".repeat(5 * 1024 * 1024);
+            let reply = super::request(&addr, "POST", "/", None, &[], Some(&body)).await;
+            server.await.unwrap();
+            assert_eq!(reply.status, 413);
+            assert_eq!(reply.body, "refused");
+        }
 
         #[test]
         fn a_complete_rejection_after_continue_survives_a_reset() {
