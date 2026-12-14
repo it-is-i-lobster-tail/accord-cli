@@ -590,10 +590,13 @@ fn operational_surface() {
 /// failed and the job is retried.
 #[test]
 fn job_timeout() {
+    // The limit also applies to the ungated implementation and verification
+    // workers, which can take several seconds under CPU emulation.
+    const LIMIT_SECS: u64 = 10;
     let mut sc = kv_scenario();
     sc.gates = vec![gate(job::RESEARCH, "", "slow")];
     let mut e = Env::new(sc, |c: &mut Config| {
-        c.limits.job_timeout = Duration::from_secs(2).into()
+        c.limits.job_timeout = Duration::from_secs(LIMIT_SECS).into()
     });
     let crits = kv_criteria();
     e.start_objective("kv toolkit", &crit_args(&crits));
@@ -617,14 +620,17 @@ fn job_timeout() {
         ats.len() >= 2 && ats.last().is_some_and(|a| a.state.as_str() == "succeeded"),
         "attempts: {ats:?}"
     );
-    if let Some(a) = ats.first() {
-        let d = a.ended_at.map(|t| t - a.started_at).unwrap_or_default();
-        chk!(
-            s,
-            d >= time::Duration::seconds(1) && d <= time::Duration::seconds(20),
-            "the timed-out attempt ran {d} with job_timeout 2s"
-        );
-    }
+    let first = ats.first().expect("research attempt");
+    let elapsed = first.ended_at.expect("timeout recorded") - first.started_at;
+    let limit = time::Duration::seconds(LIMIT_SECS as i64);
+    chk!(
+        s,
+        first.state.as_str() == "failed"
+            && first.error.contains("timed out")
+            && elapsed >= limit - time::Duration::seconds(1)
+            && elapsed <= time::Duration::seconds(20),
+        "first attempt ran {elapsed} with job_timeout {LIMIT_SECS}s: {first:?}"
+    );
     s.finish(&e);
 }
 
