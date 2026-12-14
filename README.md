@@ -23,6 +23,8 @@ Clone the repository, check out the version you reviewed and use its pinned
 Rust toolchain. For direct installers, Homebrew and APT, see the
 [packaging guide](packaging/README.md). The packaging recipes produce local
 test artifacts. Public downloads and channels are pending qualification.
+On Apple Silicon, use the [private Homebrew formula](packaging/HOMEBREW.md)
+to install a local build and verify both commands with `brew test`.
 
 ```sh
 cargo build --release --locked -p accord -p accordd --bins
