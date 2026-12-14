@@ -665,21 +665,38 @@ impl Wtx<'_, '_> {
         if pending.is_empty() {
             return Ok(changed);
         }
+        // A run in progress (it may be the last one max_turns allows:
+        // its attempt already counts) answers its own requests; the rest
+        // wait for it to end.
+        let out_of_turns = turns_used(&jobs) >= i64::from(m.max_turns);
+        let mut live = false;
+        for j in jobs.iter().filter(|j| j.kind == JobKind::Manage) {
+            match j.state {
+                JobState::Running | JobState::Waiting => live = true,
+                // A retry past max_turns never starts.
+                JobState::Queued if out_of_turns => {
+                    self.set_job_state(
+                        j.clone(),
+                        JobState::Cancelled,
+                        "the manager is out of turns (max_turns)",
+                    )?;
+                    changed = true;
+                }
+                JobState::Queued => live = true,
+                _ => {}
+            }
+        }
+        let ended = crate::workflow::sticky(b.objective_state())
+            || b.objective_state() == accord_core::record::ObjectiveState::Completed;
+        if live && !ended {
+            return Ok(changed);
+        }
+        let jobs = self.tx.list_jobs(&self.obj_id)?;
         if let Some(why) = unavailable(&b, &jobs) {
             for rid in &pending {
                 self.fail_request(&b, rid, &why)?;
             }
             return Ok(true);
-        }
-        let live = jobs.iter().any(|j| {
-            j.kind == JobKind::Manage
-                && matches!(
-                    j.state,
-                    JobState::Queued | JobState::Running | JobState::Waiting
-                )
-        });
-        if live {
-            return Ok(changed);
         }
         let key = format!("manage:{}", pending[0]);
         if let Ok(j) = self.tx.get_job_by_dedupe_key(&key) {

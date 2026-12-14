@@ -2,7 +2,10 @@
 
 Everything here is unproven or missing in the Rust build, not merely untidy.
 Everything else in [ARCHITECTURE.md](ARCHITECTURE.md) is exercised by
-`cargo test --workspace` on Linux with fake script workers.
+`cargo test --workspace` on Linux with fake script workers (in-process
+engine tests, plus black-box suites `accord-e2e` and `accord-systest` that
+drive real `accordd`/`accord` processes over HTTP, stdio and the CLI).
+"Exercised" means behaviour with fake workers, not that a model can use it.
 
 ## Platform
 
@@ -30,10 +33,12 @@ Everything else in [ARCHITECTURE.md](ARCHITECTURE.md) is exercised by
 | `accord-plan-author` skill | **Never loaded in the Claude app or Claude Code.** `accord skill install` writes the file and `accord skill export` writes a stored zip that passes `unzip -t`; whether the Claude app accepts that zip, and whether the skill triggers, is unverified. |
 | Cross-process locking | `ConfigRepo` serialises with a process mutex plus a file lock in `.git`; two processes on one repository (e.g. `accordd` and a test opening the same home) are untested. Hand edits racing a save are committed by whichever operation syncs next. |
 | Comments | Saving a plan, selector or the skills keeps the YAML as written. Per-project saves (`accord_save_project`, `accord project set`, the per-project form) rewrite `projects.yaml` from its parsed form, dropping comments in that file. |
-| Web editor | Tested in headless Chromium (Playwright) against `accord-ui-dev` and against a real `accordd`; not in Safari or Firefox, and never on a Mac. `accord ui --open` (`open` / `xdg-open`) is not tested. |
+| Web editor | Tested only in headless Chromium (Playwright) against `accord-ui-dev` and against a real `accordd`; not in Safari or Firefox, and never on a Mac. It edits configuration only: no tickets, consultations or manager activity. `accord ui --open` (`open` / `xdg-open`) is not tested. |
 | Custom phase kinds | Exercised with fake workers only (engine, scheduler, e2e and both browser tests). **No real model has written or checked a custom document or changes phase.** Output `data` is free-form JSON unless the phase declares `outputs`. The web editor keeps the YAML order of `kinds` by scanning block-style YAML in the browser (the server returns `agent_order` only for agents), so flow-style `kinds: {…}` may be reordered alphabetically by a form edit. The editor has no field for `check.handoff` (YAML only). |
-| Typed data and interface requests | Exercised with fake workers only (engine, scheduler, MCP and one e2e test). **No real model has filled declared outputs, asked for an interface or answered a supply job.** File and commit checks are skipped when the inspector cannot tell (no worktree yet). Neither the web editor nor the CLI has a dedicated view of interface questions (the board JSON carries the diff); the CLI answers a typed value through `--text` (JSON for non-string types). Saving with comments lost is decided by `accord-plan`, not shown before the user picks. |
-| Tickets, consultations and the manager | Exercised with fake workers only (engine, scheduler, MCP and e2e `communication.rs`). **No real model has parked, consulted, ruled on a dispute or acted as the manager.** A contradiction between a later answer and a submitted result is not detected: the user or the manager (`guide` with `finding`) has to raise it. The manager's prompt carries a digest of the board, not the whole record; it reads the rest with its tools. The web editor has no view of tickets, consultations or manager activity (the board JSON carries them). |
+| Typed data and interface requests | Exercised with fake workers only (engine, scheduler, MCP, e2e and black-box systest over HTTP, stdio and the CLI, including every answer option and idempotent retries). **No real model has filled declared outputs, asked for an interface or answered a supply job.** File and commit checks are skipped when the inspector cannot tell (no worktree yet). Neither the web editor nor the CLI has a dedicated view of interface questions (the board JSON carries the diff); the CLI answers with `--value <json>` or `--text`. Whether saving would lose plan-file comments is stated in the `add_and_save` option's consequences before the user picks. |
+| Tickets, consultations and the manager | Exercised with fake workers only (engine, scheduler, MCP, e2e and black-box systest: inbox ordering and merging, every answer kind, retries, `max_turns`, a manager that cannot run). **No real model has run a full objective, parked, consulted, ruled on a dispute or acted as the manager.** Whether a model understands an inbox item from the tool descriptions alone is untested. A contradiction between a late answer and already submitted work is not detected automatically: the user or the manager (`guide` with `finding`) has to raise it. The manager's prompt carries a digest of the board, not the whole record; it reads the rest with its tools. The web editor shows no tickets, consultations or manager activity (the board JSON carries them). |
+| Artifact scoping | An agent reads only artifacts its objective's records, revisions or attempt logs refer to; the check is a text search of those rows, so an artifact an agent stored but has not attached yet is not readable by it. Artifacts themselves are global (content-addressed); the user reads any. |
+| Idempotent retries after a revision moved | A retried worker report whose subject's revision has since moved is replayed by searching up to four earlier revisions per pinned change (at most 256 combinations); a retry pinned further back gets a `conflict` instead of its stored result. |
 | Project form | Covers `name`, `repo`, `plan`, `notes` and selector overrides; `projects.yaml` has no per-project difficulty or skip fields, so neither does the form. |
 
 ## Workers
@@ -57,7 +62,7 @@ Everything else in [ARCHITECTURE.md](ARCHITECTURE.md) is exercised by
   automatic backups.
 - **Artifacts** travel base64 inside one MCP message; no streaming and no
   explicit size cap in Accord.
-- **`config.json`** can add or replace providers, profiles, roles and
+- **`config.json`** can add or replace providers, profiles and
   verification environments but cannot delete a single default entry (`null`
   clears a whole map).
 - **Reviewers** get write access to a disposable checkout so they can build

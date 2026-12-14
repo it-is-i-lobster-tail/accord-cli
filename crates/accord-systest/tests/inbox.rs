@@ -877,7 +877,13 @@ async fn inbox_across_objectives_puts_result_blocking_items_first() {
             )
         })
         .collect();
-    assert_eq!(all.len(), 6, "{ranks:?}");
+    // A `blocks: nothing` question holds no completion step, so objectives A
+    // also ask for acceptance (blocks: objective) meanwhile.
+    let asked = ranks
+        .iter()
+        .filter(|(_, t)| t == "FYI" || t == "Needed")
+        .count();
+    assert_eq!(asked, 6, "{ranks:?}");
     let sorted = ranks.windows(2).all(|w| w[0].0 <= w[1].0);
     assert!(
         sorted,

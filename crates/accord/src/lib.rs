@@ -175,9 +175,17 @@ pub enum Cmd {
         /// Chosen option key.
         #[arg(long)]
         option: Option<String>,
-        /// Free-text answer.
+        /// Free-text answer, or guidance for the agents. For an
+        /// interface_request answered with --option answer and no --value,
+        /// the text is the value: as is for text-like field types, parsed
+        /// as JSON for the others (int, bool, list, object, ...).
         #[arg(long)]
         text: Option<String>,
+        /// interface_request, --option answer: the value as JSON of the
+        /// requested field type (e.g. 3, true, "a b", ["x"]); checked
+        /// against the field.
+        #[arg(long, value_name = "JSON")]
+        value: Option<String>,
         /// Expected question revision (default: current).
         #[arg(long)]
         expected_rev: Option<i64>,
@@ -553,6 +561,10 @@ pub enum FindingCmd {
         /// Task ID.
         #[arg(long)]
         task: Option<String>,
+        /// The id of a phase of the plan (a custom phase) whose result is
+        /// wrong: a blocking finding reopens it.
+        #[arg(long)]
+        phase: Option<String>,
         /// Affected criterion ID (repeatable).
         #[arg(long = "criterion")]
         criteria: Vec<String>,
@@ -941,15 +953,22 @@ impl App {
                 question,
                 option,
                 text,
+                value,
                 expected_rev,
                 request_id,
             } => {
-                if option.is_none() && text.is_none() {
+                if option.is_none() && text.is_none() && value.is_none() {
                     return Err(CliError::Usage(
-                        "answer: give --option, --text, or both".into(),
+                        "answer: give --option, --text or --value".into(),
                     ));
                 }
                 let mut a = json!({"question_id": question});
+                if let Some(v) = value {
+                    let v: Value = serde_json::from_str(&v).map_err(|e| {
+                        CliError::Usage(format!("answer: --value is not JSON: {e}"))
+                    })?;
+                    a["value"] = v;
+                }
                 opt(&mut a, "option_key", option);
                 opt(&mut a, "text", text);
                 opt(&mut a, "expected_rev", expected_rev);
@@ -1279,11 +1298,13 @@ impl App {
                 route,
                 severity,
                 task,
+                phase,
                 criteria,
                 request_id,
             } => {
                 let mut a = json!({"objective_id": objective, "title": title, "detail": detail, "route": route, "severity": severity});
                 opt(&mut a, "task_id", task);
+                opt(&mut a, "phase", phase);
                 if !criteria.is_empty() {
                     a["criteria"] = json!(criteria);
                 }
@@ -1620,6 +1641,29 @@ fn render_questions(qs: &[Value]) -> String {
             plain(&q["objective_title"]),
             plain(&q["title"])
         ));
+        let blocks = plain(&q["blocking"]["what"]);
+        if !blocks.is_empty() {
+            let mut line = format!("  blocks: {blocks}");
+            let part = plain(&q["blocking"]["part"]);
+            if !part.is_empty() {
+                line.push_str(&format!(" ({part})"));
+            }
+            let agent = plain(&q["from"]["agent"]);
+            if !agent.is_empty() {
+                line.push_str(&format!(
+                    "; asked by {agent} in phase {}",
+                    plain(&q["from"]["phase"])
+                ));
+            }
+            out.push_str(&line);
+            out.push('\n');
+        }
+        if !plain(&q["inbox"]["manager_summary"]).is_empty() {
+            out.push_str(&format!(
+                "  manager: {}\n",
+                plain(&q["inbox"]["manager_summary"])
+            ));
+        }
         if !plain(&q["context"]).is_empty() {
             out.push_str(&format!("  context: {}\n", plain(&q["context"])));
         }

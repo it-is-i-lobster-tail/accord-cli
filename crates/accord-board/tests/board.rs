@@ -655,6 +655,20 @@ fn acceptance_blocked() {
         r == Readiness::NotReady && count(&gap_kinds(&gaps), GapKind::Question) == 1,
         "{r} {gaps:?}"
     );
+    // a ticket that blocks nothing is neither a readiness gap nor
+    // waiting input
+    let mut f = ready();
+    f.question("q_n", &[]);
+    f.mutate::<model::Question>("q_n", |d| {
+        d.ticket = Some(accord_core::record::Ticket {
+            blocks: accord_core::record::TicketBlocks::Nothing,
+            ..Default::default()
+        })
+    });
+    let b = f.board();
+    let (r, gaps) = b.readiness();
+    assert!(r == Readiness::Ready && gaps.is_empty(), "{r} {gaps:?}");
+    assert!(accord_board::blocks_nothing(b.open_questions()[0]));
     // answered questions don't block
     let mut f = ready();
     f.question("q_4", &["task_2"]);
@@ -1416,4 +1430,37 @@ fn concurrent_reads() {
             });
         }
     });
+}
+
+/// The overview's `plan_decisions` lists plan selections only; rulings
+/// (decisions with another subject) belong to the decisions view.
+#[test]
+fn overview_plan_decisions_lists_plan_selections_only() {
+    let mut f = ready();
+    f.put(
+        Kind::Decision,
+        "dec_plan",
+        "plan",
+        "recorded",
+        model::Decision {
+            subject: "plan".into(),
+            plan: "full".into(),
+            difficulty: "medium".into(),
+            ..Default::default()
+        },
+    );
+    f.put(
+        Kind::Decision,
+        "dec_ruling",
+        "ruling",
+        "recorded",
+        model::Decision {
+            subject: "ruling".into(),
+            rationale: "side with the reviewer".into(),
+            ..Default::default()
+        },
+    );
+    let ov = f.board().overview();
+    let ids: Vec<&str> = ov.plan_decisions.iter().map(|d| d.id.as_str()).collect();
+    assert_eq!(ids, vec!["dec_plan"]);
 }

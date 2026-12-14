@@ -69,11 +69,16 @@ agents:                     # named agents; phases refer to them by name
       default: claude-high
       large: claude-max
     tools: [WebSearch]      # provider tools added to what the phase role already gets
-    skills: [house-style]   # names under config/skills
+    skills: [house-style]   # names under config/skills (each must exist)
     network: false
   challenger:
     profile: [codex-high, claude-high]
-  ...
+  researcher: {profile: claude-high, network: true}
+  planner: {profile: claude-high}
+  implementer: {profile: [codex-high, claude-high]}
+  reviewer: {profile: [codex-high, claude-high]}
+  integrator: {profile: claude-high}
+  tester: {profile: [codex-high, claude-high]}
 
 phases:                     # ordered; ids unique; each built-in kind at most once
   - id: research
@@ -155,6 +160,7 @@ Accord ships the six kinds above. A plan can define more under `kinds` and
 use them in `phases` like any other kind:
 
 ```yaml
+# Fragment: the kinds and phases of a plan (agents, name and the rest omitted).
 kinds:
   threat-model:
     description: Threat model for the change.
@@ -223,6 +229,7 @@ service validates them when the result is submitted, and a result that does
 not match is refused with the path of each problem.
 
 ```yaml
+# Fragment: two phases of a plan (the other fields omitted).
 phases:
   - id: threats
     kind: threat-model
@@ -311,6 +318,7 @@ that phase's author agent, answered in that agent's own session, and the
 answer is recorded and handed back as typed data.
 
 ```yaml
+# Fragment: the phases of a plan (agents, name and the rest omitted).
 phases:
   - id: design
     kind: design
@@ -355,7 +363,9 @@ phases:
 - **The consulted agent has its own rules.** While answering it may consult
   onward or ask the user, exactly as its own phase's `talk_to` allows; the
   original asker keeps waiting. A chain cannot revisit a phase already on it
-  and is at most three deep; past that, the user is asked.
+  and is at most three consultations deep (`MAX_CONSULT_DEPTH`): a fourth
+  consultation in the same chain is not made; its question goes to the user
+  instead (the consultation reads `redirected`).
 - **No accord.** `on_no_accord` is an ordered list of steps: `{consult:
   <phase>}`, `ask_human`, `accept`, `fail`. A single value is a one-step
   list. On `consult`, the consulted agent rules: *side with the author*,
@@ -391,14 +401,17 @@ agree.
   phase, a later phase supplying an earlier one, a name already taken with
   another type) is refused back to the agent with the reason, and the user
   is not asked.
-- The user answers one of:
-  - *Add for this objective* — the resolved plan of this objective is
-    amended; the plan file is untouched.
-  - *Add and save to the plan* — as above, and the plan file is changed and
-    committed in the configuration repository, so later objectives have the
-    interface too.
-  - *Answer directly* — the user supplies the value once; no plan change.
-  - *Decline*, with optional text handed to the agent.
+- The user answers one of these options (the question's option keys):
+  - `add` — *Add for this objective*: the resolved plan of this objective
+    is amended; the plan file is untouched.
+  - `add_and_save` — *Add and save to the plan*: as above, and the plan
+    file is changed and committed in the configuration repository, so later
+    objectives have the interface too. Offered only when the file can be
+    amended.
+  - `answer` — *Answer directly*: the user supplies the value once
+    (`value`, JSON of the requested type, or the answer text); no plan
+    change.
+  - `decline` — *Decline*, with optional text handed to the agent.
 - When the supplying phase has already finished, its agent gets a short
   `supply` job in its own session to publish just the new field, validated
   like any output; the phase is not redone and its approvals stand. When it
@@ -413,9 +426,13 @@ agree.
   descriptions aside), and an `inputs` entry on the asker only when the
   asker lists its inputs explicitly (the default set already carries every
   earlier typed field). A `talk_to` request for a target the asker can
-  already reach with `when: anytime` or the same `when` changes nothing;
-  one with a different `when` is refused. A request that changes nothing
-  is answered "already available" without asking the user.
+  already reach changes nothing when the existing entry has `when:
+  anytime` (whatever `when` and `max` the request asks for) or the same
+  `when`; asking for `when: anytime` where the plan has only `when:
+  no_accord` is refused (that is a change to make in the plan). A request
+  that changes nothing is answered "already available" without asking the
+  user. A `talk_to` request may give `max` (≥ 1), the bound the new entry
+  gets.
 - "Save to the plan" edits the file in place (comments and layout kept)
   when its layout allows, else rewrites it from the amended plan, which
   loses comments; the user sees which. If the file has changed so that the
@@ -441,9 +458,12 @@ Decisions the engine made where the above is silent:
 - "Save to the plan" commits as the user, with a message naming the
   objective, the asking phase and its agent.
 - A `talk_to` request without `target` asks to reach `from_phase`.
-- A value answered directly is checked against the requested field. Without
-  `value`, the answer text is the value for string-like types and is parsed
-  as JSON for the others (so the CLI's `--text` works for both).
+- A value answered directly is checked against the requested field (a
+  mismatch is refused with code `validation` and nothing is recorded).
+  Without `value`, the answer text is the value for string-like types and
+  is parsed as JSON for the others; `value` alone implies `answer`. The CLI
+  takes `accord answer <q> --option answer --value <json>` (or `--text`).
+  The asking agent reads the value as `inputs.<supplying phase>.<field>`.
 - The bound counts requests that reached the user (not refusals or
   "already available" answers); only the user, the coordinator and the
   asking phase's own jobs see the outcomes.
@@ -453,6 +473,7 @@ Decisions the engine made where the above is silent:
 Any phase can say when the user must be involved:
 
 ```yaml
+# Fragment: the human block of one phase.
 human:
   approve: when                 # never | always | when
   when:                         # any match
@@ -482,8 +503,9 @@ and the working agents. By default it is a thin layer whose job is
 human-in-the-loop communication. A plan can widen its role.
 
 ```yaml
-manager:                        # optional; this is what a plan gets when it says nothing
-  agent: manager                # an entry of `agents`; a built-in default agent when omitted
+# Fragment: the manager block of a plan; this is what a plan gets when it says nothing.
+manager:                        # optional
+  # agent: <name>               # an entry of `agents`; omitted = the built-in default agent
   can: []                       # thin. Widen with any of the abilities below
   max_turns: 200                # bound on manager model runs per objective
 ```
@@ -548,10 +570,15 @@ the checker, or the service. A plan that asks for more is invalid.
 - `manager: {enabled: false}` turns it off: requests go straight to the
   user and there is nobody to ask for a report. A disabled manager takes no
   other settings.
-- The built-in default manager agent runs on profile `claude` (not checked
-  against `config.json`: a manager that cannot run blocks nothing);
-  `max_turns` defaults to 200. `approve_phases` must name phases of the
-  plan; an ability may be listed once.
+- The built-in default manager agent runs on profile `claude` when
+  `config.json` has it, else on the profile of the plan's first phase
+  author, so it can always run; `max_turns` defaults to 200.
+  `approve_phases` must name phases of the plan; an ability may be listed
+  once. A refused ability is named in the problem
+  (`manager ability "replan" is refused: …`).
+- A manager tool whose ability the plan does not grant is not offered:
+  calling it is `unknown_tool`, as for any tool outside an identity's
+  set.
 - Everything the manager says, forwards, merges, answers or approves is
   recorded with the ability it used.
 
@@ -560,6 +587,9 @@ consultations and the manager were built):
 
 - `blocks` defaults to `result`. `accord_ask_question` still accepts the
   older `blocks: [record ids]` list, read as `result`.
+- `blocks: nothing` holds nothing: the item stays in the inbox, but it
+  is not a readiness gap, does not keep the objective in `waiting_input`
+  and does not delay the acceptance question or completion.
 - A consultation chain counts the phases that asked: a request whose chain
   would hold more than `MAX_CONSULT_DEPTH` (3) phases goes to the user as a
   question instead (the consultation reads `redirected`), and its ticket is
@@ -571,7 +601,9 @@ consultations and the manager were built):
   is out of turns) is marked `redirected` and the next step runs.
 - One `manage` job runs at a time per objective; its `accord_manager_reply`
   answers the requests the job was created for, and requests that arrive
-  meanwhile go to the next run. `max_turns` counts the manager's attempts.
+  meanwhile go to the next run. `max_turns` counts the manager's attempts;
+  the run that uses the last turn still answers its own requests, and a
+  retry past `max_turns` never starts.
   The manager does not run for a completed, cancelled, failed or paused
   objective: `accord_ask_manager` then fails at once with the board status.
 - An inbox item starts a manager run only when an ability lets it act on
@@ -588,9 +620,18 @@ consultations and the manager were built):
   subjects.
 - `guide` with `finding` opens a blocking finding: routed to the phase
   (interface route) or, for a task, as a code finding.
-- `accord_questions` keeps every existing field and adds `inbox`
-  (`blocks`: result, objective, phase, part or nothing; `original`;
-  `manager_summary`; `merged`; `order`), ordered result first.
+- `accord_questions` keeps every existing field (the question record's
+  data, `objective_id`, `objective_title`) and adds `blocking` (`what`:
+  result, objective, phase, part or nothing; `part`; `job`), `from` (for
+  agents' requests: the plan's `agent` name, `phase`, `job`, `job_kind`)
+  and `inbox` (`blocks` = `blocking.what`; `original`; `manager_summary`;
+  `merged`; `order`). It is ordered by `blocking.what` (result first)
+  across objectives too, then by objective and inbox order. The record's
+  own `blocks` (record ids) is the older field, kept for compatibility.
+- A question merged into another (`add_context` with `merges`) is not an
+  inbox item of its own while that item is open: answering the item
+  answers each merged question the same answer fits (interface requests
+  keep their own answer), and their agents resume with it.
 
 ### Acceptance
 
@@ -762,7 +803,7 @@ records itself.
 
 | CLI | tools |
 |---|---|
-| `accord plan init\|list\|show\|validate\|preview\|save\|delete` | the plan tools above |
+| `accord plan init\|list\|show\|validate\|preview\|save\|delete` | the plan tools above (`preview [name] [--file F]`: a saved plan, or an unsaved file) |
 | `accord plan history\|diff\|rollback` | `accord_config_history`, `accord_config_rollback` |
 | `accord selector show\|save` | `accord_get_selector`, `accord_save_selector` |
 | `accord project list\|show\|set\|delete` | the project tools (`set` reads, merges and saves one entry) |

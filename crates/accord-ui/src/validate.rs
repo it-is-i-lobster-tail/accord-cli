@@ -1205,7 +1205,7 @@ impl Checker {
                 Value::String(s) => {
                     let msg = match HARD_LIMITS.iter().find(|(n, _)| n == s) {
                         Some((_, what)) => format!(
-                            "the manager can never {what}, whatever the plan says (hard limit)"
+                            "manager ability `{s}` is refused: the manager can never {what}, whatever the plan says (hard limit)"
                         ),
                         None => format!(
                             "unknown manager ability `{s}`; use one of {}, or {{approve_phases: [ids]}}",

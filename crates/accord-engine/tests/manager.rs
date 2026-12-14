@@ -195,6 +195,23 @@ fn the_manager_is_bounded_by_max_turns() {
     assert!(live_manage(&h).is_empty());
 }
 
+/// The built-in manager runs on profile `claude`; without that profile it
+/// runs on the profile of the plan's first phase author.
+#[test]
+fn the_default_manager_falls_back_to_a_configured_profile() {
+    let mut cfg = test_config();
+    let claude = cfg.profiles.remove("claude").expect("claude profile");
+    cfg.profiles.insert("big".into(), claude);
+    let mut h = Harness::with_config("manager_default_profile", cfg);
+    h.add_full_variant("no-claude", |y| y.replace("claude", "big"));
+    h.create_with(vec![], Some("no-claude"), None, None)
+        .expect("create");
+    ask(&mut h, "How far along?");
+    let m = live_manage(&h);
+    assert_eq!(m.len(), 1, "the manager runs");
+    assert_eq!(h.asg(&m[0].assignment_id).profile, "big");
+}
+
 #[test]
 fn a_failing_manager_blocks_nothing() {
     let mut h = Harness::new("manager_fails");

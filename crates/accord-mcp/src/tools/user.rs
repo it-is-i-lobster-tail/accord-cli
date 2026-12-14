@@ -80,6 +80,7 @@ macro_rules! spec {
             title: $title,
             audience: Audience::User,
             needs: $needs,
+            not_with: &[],
             flags: $flags,
             description: $desc,
             schema: $schema,
@@ -117,7 +118,7 @@ pub(crate) fn specs() -> Vec<Spec> {
             "View the board",
             &[],
             READ,
-            "Render one view of an objective's board as JSON. Views: overview (state, phase, readiness, open questions, what is happening now), design (research brief, design sections and the current baseline), decisions (approvals and challenges bound to exact revisions), work (plan and tasks with their review state), findings (problems found and where they were routed), acceptance (per-criterion status and evidence; the authority on whether the objective is done). Records include id and rev — pass those to accord_decide and other tools.",
+            "Render one view of an objective's board as JSON. Views: overview (state, phase, readiness, open questions, what is happening now, the resolved plan, published typed data, plan_decisions: how the plan was chosen), design (research brief, design sections, the current baseline, custom document phases), decisions (approvals and challenges bound to exact revisions, answered questions, consultations with who asked, who answered and the ruling, rulings, the manager's requests, notes, digests and guidance with the ability used), work (plan and tasks with their review state, custom changes phases, tickets: every agent request with what it blocks and its answer, parked jobs), findings (problems found and where they were routed), acceptance (per-criterion status and evidence; the authority on whether the objective is done). Records include id and rev — pass those to accord_decide and other tools.",
             || object(
                 vec![
                     ("objective_id", string("Objective ID (obj_...).")),
@@ -156,7 +157,7 @@ pub(crate) fn specs() -> Vec<Spec> {
             "Open questions",
             &[],
             READ,
-            "List questions the agents or the coordinator are waiting on the user to answer — for one objective, or across all active objectives when objective_id is omitted. Each has options with consequences and a recommendation. Present them to the user and answer with accord_answer_question; dependent work waits until then.",
+            "The inbox: every item waiting on the user, for one objective or across all active objectives (objective_id omitted), ordered by what each item holds up (result, objective, phase, part, nothing), then objective, then the manager's order. Item kinds (field escalation): absent = an agent's question; interface_request = an agent asks for data or a consultation the plan does not give it (interface carries the request, why, without_it and the plan change as a YAML diff); phase_approval = approve a phase's accepted result (options approve / reject); acceptance = accept the objective's result (accept / reject); plan_selection = choose or confirm the plan (answer with plan, difficulty, skip_phases or option accept); design_rounds, plan_rounds, review_cycles, output_rounds, correction_rounds = author and checker found no accord (accept the latest result, allow more rounds, stop, or text as guidance); job_failed, no_progress, task_blocked, product_finding, manual_model = the service needs a decision. Every item: id, rev, state, objective_id, objective_title, title, context, options [{key, label, consequences}] (exactly the keys you may answer with; empty = free text only), recommendation, subject_id; from {agent (the plan's agent name), phase, job, job_kind, subject} on agents' requests; blocking {what, part?, job?}: what = result (the asking agent cannot submit its result; it parks and resumes in its own session when you answer), objective (the objective waits), phase (a phase waits: an approval or a no-accord step), part (only the named part of the agent's work waits), nothing (no work waits; answer when convenient); inbox {blocks (same as blocking.what), original (the request exactly as asked, unedited), manager_summary (the manager's rewrite, add_context only: show it beside the original), merged (ids of duplicates merged into this item: answering this item answers them, and they are not listed separately), order (1-based place)}. interface_request options are among add, add_and_save (absent when the plan file cannot be amended; the interface data says when saving loses comments), answer and decline. The top-level blocks (record ids) and blocked_work fields are older and kept for compatibility; read blocking instead. Answer with accord_answer_question, only with the user's decision.",
             || object(
                 vec![
                     ("objective_id", string("Limit to one objective (optional).")),
@@ -174,7 +175,7 @@ pub(crate) fn specs() -> Vec<Spec> {
             "Read events",
             &[],
             READ,
-            "Read the ordered event log after a named consumer's cursor (or after an explicit seq), in pages. Reading never moves the cursor and never schedules work: after you have processed the events (e.g. told the user), call accord_ack with next_seq to advance the cursor explicitly; unacknowledged events are returned again next time. Use one stable consumer name per app/purpose (e.g. \"claude-app\"); a consumer's objective scope is fixed when first used. With wait_seconds, an empty page waits (long-polls) up to that long for new events.",
+            "Read the ordered event log after a named consumer's cursor (or after an explicit seq), in pages. Reading never moves the cursor and never schedules work: after you have processed the events (e.g. told the user), call accord_ack with next_seq to advance the cursor explicitly; unacknowledged events are returned again next time. Use one stable consumer name per app/purpose (e.g. \"claude-app\"); a consumer's objective scope is fixed when first used. With wait_seconds, an empty page waits (long-polls) up to that long for new events. New inbox items are announced: type record.created (or escalated, for items the service raises) with a question record_id (q_...); fetch them with accord_questions. Answers to them are record.updated on that question, the manager's replies record.updated on its manager_request record; every other record, job (job.queued, job.waiting for a parked agent, ...) and objective change (objective.status, objective.phase) is there too.",
             || object(
                 vec![
                     ("consumer", string("Cursor name, e.g. \"claude-app\".")),
@@ -325,7 +326,7 @@ pub(crate) fn specs() -> Vec<Spec> {
             "Ask the objective's manager",
             &[Op::ManagerAsk],
             WRITE,
-            "Put a question or a status request to the objective's manager. It reads the board and replies, stating what the reply is based on; no working agent is interrupted. Waits up to wait_seconds (default 30) for the reply; otherwise returns the ticket (a manager_request record): call again with ticket to fetch the reply, or watch accord_events. If the manager cannot run (turned off, failed, out of turns) the reply says so and carries the plain board status instead.",
+            "Put a question or a status request to the objective's manager, the single point of contact between you and the working agents. It reads the board and replies with answer and based_on (the record ids its reply rests on); no working agent is interrupted. The reply may come from a thin manager (the default: it only reports and passes items on) or from one whose plan widens its role; either way it cannot approve, accept, change criteria or plans for you. Waits up to wait_seconds (default 30, max 50) for the reply; otherwise returns status pending and the ticket (a manager_request record id): call again with ticket to fetch the reply, or watch accord_events. Result: {ticket, objective_id, status: pending | answered | failed, question, answer?, based_on?, board?}. status failed means the manager cannot answer (turned off, its run failed, out of turns, no profile): answer then says why and board carries the plain overview, and items for you are still in accord_questions unedited. For a completed, cancelled, failed or paused objective it fails at once that way.",
             || object(
                 mutation(
                     vec![
@@ -359,7 +360,7 @@ pub(crate) fn specs() -> Vec<Spec> {
             "Answer a question",
             &[Op::QuestionAnswer],
             IDEMPOTENT,
-            "Answer an open question on the user's behalf with the option the user chose (option_key) and/or free text. Only answer with the user's actual decision; if they have not decided, show them the options and recommendation first. interface_request questions (an agent asks for data the plan does not give it; the question carries the YAML diff) take one of four option keys: add (add the field or consultation to this objective's plan only), add_and_save (also save the change to the plan file in the configuration repository; offered only when the file can be amended, and the question says when comments would be lost), answer (give the value directly instead: text, or value as JSON of the requested field type — it is validated — and the plan is not changed), decline (refuse; text optionally says why, and the same request is not asked again).",
+            "Answer an open inbox item (accord_questions) on the user's behalf with the option the user chose (option_key: one of the item's options keys) and/or free text (for agents' questions the text reaches the asking agent with the answer; on approvals, acceptance and no-accord items it is guidance, and text alone rejects an approval or acceptance). Only answer with the user's actual decision; if they have not decided, show them the options and recommendation first. interface_request items take one of these option keys: add (add the field or consultation to this objective's plan only), add_and_save (also save the change to the plan file in the configuration repository and commit it; offered only when the file can be amended), answer (give the value directly instead; the plan is not changed), decline (refuse; text optionally says why, and the same request is not asked again). With answer, value is JSON of the requested field type (a number for int, true/false for bool, an array for list, ...); without value the text is the value for text-like types and is parsed as JSON for the others; value alone implies answer. The value is checked against the field: a wrong type is refused with code validation and the path of every problem, and nothing is recorded. It lands in the asking agent's inputs as inputs.<supplying phase>.<field> (and in its ticket's answer, with path). An answer to an item that merged duplicates answers them too. Failures: invalid_arguments (unknown option_key, nothing given), validation (a value that does not fit), conflict (expected_rev is not the current revision), gate (the item is no longer open), request_id_reuse (the request_id was used for a different answer; retrying the identical call replays its result). Returns {request_id, receipt}.",
             || object(
                 mutation(
                     vec![
@@ -575,7 +576,7 @@ pub(crate) fn specs() -> Vec<Spec> {
             "Report a finding",
             &[Op::FindingOpen],
             IDEMPOTENT,
-            "Report a problem the user found. route sends it to the earliest affected stage: code (a bug → corrective task), interface (design problem → design reopens), assumption (wrong premise → research again), product (ambiguity → a question to the user).",
+            "Report a problem the user found. route sends it to the earliest affected stage: code (a bug → corrective task), interface (design problem → design reopens), assumption (wrong premise → research again), product (ambiguity → a question to the user). phase sends a blocking finding to a custom phase of the plan instead (that phase reopens).",
             || object(
                 mutation(
                     vec![
@@ -598,6 +599,12 @@ pub(crate) fn specs() -> Vec<Spec> {
                         ),
                         ("criteria", strings("Criterion IDs affected.")),
                         ("task_id", string("Task the finding concerns, if any.")),
+                        (
+                            "phase",
+                            string(
+                                "The id of a custom phase of the objective's plan whose result is wrong (a blocking finding reopens that phase); empty otherwise."
+                            )
+                        ),
                     ],
                     false,
                 ),
@@ -871,14 +878,14 @@ fn snapshot(ctx: &Ctx<'_>, a: &Args) -> Result<Value, ToolError> {
 
 pub(crate) fn questions(ctx: &Ctx<'_>, a: &Args) -> Result<Value, ToolError> {
     let include_closed = a.bool("include_closed").unwrap_or(false);
-    let mut objs: Vec<(String, String)> = Vec::new();
+    let mut objs: Vec<String> = Vec::new();
     // The manager sees its own objective's inbox only.
     let only = match ctx.who.objective_id() {
         Some(o) => o.to_owned(),
         None => a.trimmed("objective_id"),
     };
     if !only.is_empty() {
-        objs.push((only, String::new()));
+        objs.push(only);
     } else {
         for r in ctx.engine.list_objectives(ctx.who).map_err(engine_err)? {
             if r.state == ObjectiveState::Completed.as_str()
@@ -886,20 +893,11 @@ pub(crate) fn questions(ctx: &Ctx<'_>, a: &Args) -> Result<Value, ToolError> {
             {
                 continue;
             }
-            let title = r.decode::<Objective>().map(|o| o.title).unwrap_or_default();
-            objs.push((r.id, title));
+            objs.push(r.id);
         }
     }
-    let mut out = Vec::new();
-    for (id, title) in objs {
-        let board = ctx.engine.board(&id).map_err(engine_err)?;
-        let inbox: std::collections::HashMap<String, (usize, accord_board::InboxItem)> = board
-            .inbox()
-            .into_iter()
-            .enumerate()
-            .map(|(i, (q, item))| (q.rec.id.clone(), (i, item)))
-            .collect();
-        let mut part = Vec::new();
+    let mut out: Vec<(usize, usize, Value)> = Vec::new();
+    for id in objs {
         // Read access as for a snapshot; the questions come from the same
         // board as the inbox, so every open question carries its entry.
         ctx.engine
@@ -911,34 +909,95 @@ pub(crate) fn questions(ctx: &Ctx<'_>, a: &Args) -> Result<Value, ToolError> {
                 },
             )
             .map_err(engine_err)?;
+        let board = ctx.engine.board(&id).map_err(engine_err)?;
+        let title = board.objective_data().title.clone();
+        let inbox: std::collections::HashMap<String, (usize, accord_board::InboxItem)> = board
+            .inbox()
+            .into_iter()
+            .enumerate()
+            .map(|(i, (q, item))| (q.rec.id.clone(), (i, item)))
+            .collect();
         for q in board.questions() {
             let r = &q.rec;
             if r.kind != Kind::Question
                 || (!include_closed && r.state != QuestionState::Open.as_str())
+                || board.merged_away(q)
             {
                 continue;
             }
             let mut info = question_info(r, &title);
-            let rank = match inbox.get(&r.id) {
+            let from = asker(&board, q);
+            if !from.is_null() {
+                info["from"] = from.clone();
+            }
+            let (rank, order) = match inbox.get(&r.id) {
                 Some((i, item)) => {
-                    info["inbox"] = json!({
+                    let mut blocking = json!({"what": item.blocks});
+                    if let Some(t) = &q.data.ticket {
+                        if !t.part.is_empty() {
+                            blocking["part"] = json!(t.part);
+                        }
+                        if !t.job_id.is_empty() {
+                            blocking["job"] = json!(t.job_id);
+                        }
+                    }
+                    info["blocking"] = blocking;
+                    let mut entry = json!({
                         "blocks": item.blocks,
                         "original": r.data,
                         "manager_summary": item.manager_summary,
                         "merged": item.merged,
                         "order": i + 1,
                     });
-                    *i
+                    if !from.is_null() {
+                        entry["from"] = from;
+                    }
+                    info["inbox"] = entry;
+                    (accord_board::inbox_rank(&item.blocks), *i)
                 }
-                None => usize::MAX,
+                None => (usize::MAX, usize::MAX),
             };
-            part.push((rank, info));
+            out.push((rank, order, info));
         }
-        part.sort_by_key(|(rank, _)| *rank);
-        out.extend(part.into_iter().map(|(_, v)| v));
     }
-    out.sort_by(|x, y| x["objective_id"].as_str().cmp(&y["objective_id"].as_str()));
-    Ok(json!({ "questions": out }))
+    // Across objectives too: what each item blocks first (result,
+    // objective, phase, part, nothing), then the objective, then its
+    // inbox order.
+    out.sort_by(|x, y| {
+        x.0.cmp(&y.0)
+            .then_with(|| {
+                x.2["objective_id"]
+                    .as_str()
+                    .cmp(&y.2["objective_id"].as_str())
+            })
+            .then(x.1.cmp(&y.1))
+    });
+    Ok(json!({ "questions": out.into_iter().map(|(_, _, v)| v).collect::<Vec<_>>() }))
+}
+
+/// Who asked: the plan's agent name, the phase id and the role of the job
+/// behind an agent's request (null for the service's own questions).
+fn asker(board: &accord_board::Board, q: &accord_board::Question) -> Value {
+    let Some(t) = &q.data.ticket else {
+        return Value::Null;
+    };
+    let Some(job) = board.jobs().iter().find(|j| j.id == t.job_id) else {
+        return Value::Null;
+    };
+    let phase_input = accord_engine::plan::job_phase_id(job.input.as_ref());
+    let mut v = json!({"job": job.id, "job_kind": job.kind});
+    if let Some(plan) = board.plan() {
+        if let Some(ph) = accord_engine::plan::job_phase(plan, job.kind, phase_input) {
+            v["phase"] = json!(ph.id);
+        }
+        if let Some(ag) = accord_engine::plan::job_agent(plan, job.kind, phase_input) {
+            v["agent"] = json!(ag.name);
+        }
+    }
+    if !job.subject_id.is_empty() {
+        v["subject"] = json!(job.subject_id);
+    }
+    v
 }
 
 fn question_info(r: &accord_core::Record, objective_title: &str) -> Value {
@@ -1237,11 +1296,12 @@ fn answer(ctx: &Ctx<'_>, a: &Args) -> Result<Value, ToolError> {
     };
     if ans.option_key.is_empty()
         && ans.text.trim().is_empty()
+        && ans.value.is_none()
         && ans.plan.is_empty()
         && ans.difficulty.is_empty()
         && ans.skip_phases.is_none()
     {
-        return Err(bad_args("give option_key, text, or both"));
+        return Err(bad_args("give option_key, text or value"));
     }
     let rec = current(ctx, &a.s("question_id"))?;
     expect_kind(&rec, Kind::Question)?;
@@ -1251,6 +1311,11 @@ fn answer(ctx: &Ctx<'_>, a: &Args) -> Result<Value, ToolError> {
         .flatten()
         .filter_map(|o| o["key"].as_str().map(str::to_owned))
         .collect();
+    // A value with no option answers an interface request directly.
+    let mut ans = ans;
+    if ans.option_key.is_empty() && ans.value.is_some() && keys.iter().any(|k| k == "answer") {
+        "answer".clone_into(&mut ans.option_key);
+    }
     if !ans.option_key.is_empty() && !keys.is_empty() && !keys.contains(&ans.option_key) {
         return Err(bad_args(format!(
             "option_key {:?} is not one of the question's options: {}",
@@ -1513,7 +1578,7 @@ fn report_finding(ctx: &Ctx<'_>, a: &Args) -> Result<Value, ToolError> {
         },
         criteria: a.list("criteria"),
         task_id: a.trimmed("task_id"),
-        phase: String::new(),
+        phase: a.trimmed("phase"),
     };
     let req = ReportRequest {
         objective_id: a.trimmed("objective_id"),

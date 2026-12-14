@@ -606,7 +606,7 @@ impl Board {
             }
         }
         for qn in self.open_questions() {
-            if is_gate_question(qn) {
+            if is_gate_question(qn) || blocks_nothing(qn) {
                 continue;
             }
             gaps.push(Gap::new(
@@ -712,6 +712,15 @@ pub(crate) fn is_gate_question(q: &Question) -> bool {
         q.data.escalation,
         Some(Escalation::PlanSelection | Escalation::PhaseApproval | Escalation::Acceptance)
     )
+}
+
+/// Whether `q` is an agent's request whose answer blocks nothing: it is in
+/// the inbox but holds no readiness, completion step or objective state.
+pub fn blocks_nothing(q: &Question) -> bool {
+    q.data
+        .ticket
+        .as_ref()
+        .is_some_and(|t| t.blocks == accord_core::record::TicketBlocks::Nothing)
 }
 
 fn question_blocks_criterion(q: &Question, crit_id: &str, linked: &[&Task]) -> bool {

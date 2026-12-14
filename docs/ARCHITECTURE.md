@@ -81,7 +81,7 @@ push/publish/deploy.
 | scheduler / executor | `accord-sched` | claim, leases, budgets, recovery, sleep; workspace prep, prompts, launch, outcome; `WorkspaceInspector` |
 | providers | `accord-provider` | launch `claude -p`, `codex exec`, script workers with MCP config, sandbox and tool rules |
 | worktrees | `accord-worktree` | git worktrees/branches, merges, commits; never pushes; user checkout untouched |
-| configuration repository | `accord-config` (`ConfigRepo`), opened once in `accordd/src/config_repo.rs` | `<data>/config` Git repo: plans, selector, projects, skills; validate-then-commit, history, rollback, outside-edit sync; one instance shared (clone) by the MCP tools, the web editor and (planned) the engine's plan source |
+| configuration repository | `accord-config` (`ConfigRepo`), opened once in `accordd/src/config_repo.rs` | `<data>/config` Git repo: plans, selector, projects, skills; validate-then-commit, history, rollback, outside-edit sync; one instance shared (clone) by the MCP tools, the web editor and the engine's plan source |
 | configuration tools | `accord-mcp/src/tools/config.rs` | the plan-authoring tools and the `build_plan` prompt over `ConfigRepo` (below) |
 | web editor | `accord-ui` (assets + axum router), backend `accordd/src/ui.rs` | `/ui` on the MCP listener: static app + `/ui/api/*` over `ConfigRepo` |
 
@@ -93,8 +93,6 @@ push/publish/deploy.
 | `accord-store` | lib | SQLite (rusqlite, bundled): one writer connection (`BEGIN IMMEDIATE`) + read pool, triggers, artifacts, backup |
 | `accord-board` | lib | currency, acceptance, readiness, phase, views; plan-aware judgments (round limits, approval subjects, user gates) |
 | `accord-engine` | lib | the `Engine` façade and the modules above; `PlanSource` (plan configuration: built-in or the `accord-config` repository) |
-| `accord-plan` | lib | plan/selector/project schema, validation, built-in plans, `decide` and resolution |
-| `accord-config` | lib | the `<data>/config` Git repository of plans, selector, projects and skills |
 | `accord-worktree` | lib | git operations |
 | `accord-provider` | lib | provider adapters, process handling (scrubbed env, process group kill, redacted log tee) |
 | `accord-sched` | lib | `Scheduler` |
@@ -240,7 +238,7 @@ agent's consumer is always its assignment ID, scoped to its objective.
 | `accord_list_objectives` | — | `accord objective list` |
 | `accord_board` (view: overview, design, decisions, work, findings, acceptance) | — | `accord board <obj> [view]` |
 | `accord_snapshot` | — | `accord snapshot` |
-| `accord_questions` | — | `accord questions [obj] [--all]` |
+| `accord_questions` (each item: record data, `objective_title`, `blocking {what, part, job}`, `from {agent, phase, job, job_kind}`, `inbox`; ordered by `blocking.what` across objectives; merged items folded into their target) | — | `accord questions [obj] [--all]` |
 | `accord_events` / `accord_ack` | — | `accord events --consumer C [--wait N] [--ack]` / `accord ack` |
 | `accord_record` | — | `accord record`, `accord objective show` |
 | `accord_activity` | — | `accord activity` |
@@ -250,11 +248,11 @@ agent's consumer is always its assignment ID, scoped to its objective.
 | `accord_start_objective` (optional `plan`, `difficulty`, `skip_phases`) | `objective.create` | `accord objective create\|start [--plan] [--difficulty] [--skip]` |
 | `accord_set_plan` | `objective.set_plan` | `accord objective plan <obj> [--plan] [--difficulty] [--skip\|--no-skip] [--reason]` |
 | `accord_ask_manager` (`objective_id`, `question`, or `ticket` to fetch a reply; `wait_seconds`) | `manager.ask` | `accord ask <obj> "<question>" [--wait N]` |
-| `accord_answer_question` (plan choice: `plan`, `difficulty`, `skip_phases` for `plan_selection`) | `question.answer` | `accord answer` |
+| `accord_answer_question` (`option_key`, `text`, typed `value`; plan choice: `plan`, `difficulty`, `skip_phases` for `plan_selection`) | `question.answer` | `accord answer <q> [--option] [--text] [--value <json>]` |
 | `accord_add_criterion` / `_update_` / `_remove_` | `criterion.*` | `accord criterion add/update/remove` |
 | `accord_decide` | `approval.submit` | `accord decide` |
 | `accord_accept_exception` / `accord_revoke_exception` | `exception.accept` / `.revoke` | `accord exception accept/revoke` |
-| `accord_report_finding` / `_dismiss_` / `_resolve_finding` | `finding.open` / `.dismiss` / `.resolve` | `accord finding open/dismiss/resolve` |
+| `accord_report_finding` (optional `phase`) / `_dismiss_` / `_resolve_finding` | `finding.open` / `.dismiss` / `.resolve` | `accord finding open [--phase]/dismiss/resolve` |
 | `accord_control` (pause, resume, cancel, retry_job) | `objective.pause/resume/cancel`, `job.retry` | `accord objective pause/resume/cancel`, `accord retry` |
 | `accord_report` (raw report, e.g. `objective.update`) | per change | `accord report --file <file\|->` |
 
@@ -272,7 +270,7 @@ recorded as the commit's actor.
 |---|---|
 | `accord_plan_guide` (skill text, guide, profiles, built-ins, schemas) | `accord skill show` (skill only) |
 | `accord_list_plans` / `accord_get_plan` | `accord plan list` / `show` |
-| `accord_validate_plan` / `accord_preview_plan` | `accord plan validate` / `preview` |
+| `accord_validate_plan` / `accord_preview_plan` | `accord plan validate` / `preview [name] [--file F\|-]` |
 | `accord_save_plan` / `accord_delete_plan` / `accord_init_plans` | `accord plan save` / `delete` / `init` |
 | `accord_get_selector` / `accord_save_selector` | `accord selector show` / `save` |
 | `accord_list_projects` / `_get_` / `_save_` / `_delete_project` | `accord project list` / `show` / `set` / `delete` |
@@ -308,7 +306,8 @@ Every worker sees `accord_checkin` (call first: assignment, job
 `{id, kind, subject_id, round, input}`, objective, the record kinds its role
 needs, cursor, instructions, `terminal_tools`), `accord_board`,
 `accord_record`, `accord_events`, `accord_ack`, `accord_evidence`,
-`accord_put_artifact`, `accord_report_finding`, `accord_ask_question`,
+`accord_put_artifact` (not the manager), `accord_report_finding`,
+`accord_ask_question`,
 `accord_request_interface` (`interface.request`; withheld when the phase's
 `max_interface_requests` is 0, and for select and supply jobs),
 `accord_park` (`job.park`), `accord_consult` (`consult.request`; only when
@@ -354,7 +353,14 @@ implementer and checked by its check agent as reviewer. Custom jobs carry
 a finding back to that phase.
 
 `accord_ask_question` is withheld (MCP list, engine, provider deny list
-and prompt) when the job's phase has `questions: forbidden`.
+and prompt) when the job's phase has `questions: forbidden`; the check-in
+instructions name only the finding, question and park tools the identity
+has. Agents' free text may not contain control characters other than tab
+and newline (`invalid`, except artifact content). `accord_evidence` by an
+agent reads only artifacts its own objective's records, revisions or
+attempt logs refer to (`not_found` otherwise). A worker retry with the
+same request ID replays the stored result, including after the subject's
+revision moved.
 
 Worker tools take no record IDs, commits or request IDs: the target is the
 job's subject (verdicts pin its current rev; review verdicts its
@@ -382,7 +388,10 @@ docs/PLANS.md "Who a phase may talk to" and "Manager". Engine:
   so it resumes in the same assignment (provider session) with "Where you
   left off" and the answers in its prompt. Other jobs run on. A ticket
   question never holds the objective (`objective_wide_question_open`
-  ignores it) and is never revisited by `revisit_asker`.
+  ignores it) and is never revisited by `revisit_asker`. A `nothing`
+  ticket adds no task to the question's `blocks`, shows no `blocked_work`,
+  is not a readiness gap and does not keep the objective in
+  `waiting_input` or delay the acceptance question.
 - **Consultations.** `consult.request {phase, question, context, blocks}`
   is allowed for the phase's `talk_to` targets with `when: anytime`
   present in the objective (per-target `max` per objective; an accepted
@@ -405,7 +414,11 @@ docs/PLANS.md "Who a phase may talk to" and "Manager". Engine:
   `ask_human`. A ruling never overrides failing evidence: readiness still
   needs passing checks.
 - **Manager.** Items for the user are its inbox: `accord_questions` adds
-  `inbox` per question (`Board::inbox`, result first). `manager.ask`
+  `inbox` per question (`Board::inbox`, ordered by `inbox_rank`: result,
+  objective, phase, part, nothing). A question merged by `add_context`
+  into an open one is left out (`Board::merged_away`); answering the
+  target answers each merged question the same answer validates for
+  (not interface requests). `manager.ask`
   creates a `manager_request` (`trigger: ask`); the manager step
   (`Wtx::manager_step`, every settle, never held by open questions) also
   raises requests for inbox items its abilities cover, finished phases
@@ -413,13 +426,18 @@ docs/PLANS.md "Who a phase may talk to" and "Manager". Engine:
   objective (`manage:<first pending request>`, input `requests`), and fails
   pending requests with the reason when the manager cannot run (disabled,
   no agent, out of `max_turns`, objective finished or paused) or its job
-  failed (no question is raised). Ability-gated ops check the plan's `can`
+  failed (no question is raised). A running or waiting manage job counts
+  as live even at `max_turns`; a queued retry past `max_turns` is
+  cancelled. The default agent runs on profile `claude`, or the first
+  phase author's profile when `claude` is not configured (`apply_plan`).
+  Ungranted manager tools are not listed (`unknown_tool`). Ability-gated ops check the plan's `can`
   and record a `manager_note` naming the ability; manager answers and
   approvals mark the question `manager: {ability, based_on, job_id}`. The
   manager persona's allowed ops are only `manager.*` and `consult.answer`,
   so evidence, approvals as a checker, exceptions, criteria, acceptance,
   plan ops and repository writes are refused by the permission layer.
-- **Views.** `decisions` adds `consultations`, `rulings` and `manager`
+- **Views.** `overview.plan_decisions` lists plan selections and re-plans
+  only (decision subject `plan`), not rulings. `decisions` adds `consultations`, `rulings` and `manager`
   (requests and notes); `work` adds `tickets` and `waiting_jobs`.
 
 ## Gate rules (per op)
@@ -454,8 +472,8 @@ docs/PLANS.md "Who a phase may talk to" and "Manager". Engine:
 | `verify.complete` | tester | every required active criterion lacking current evidence on the job's candidate before this attempt has evidence from this attempt, or is named by a finding or question of this attempt (an objective-wide question covers all) |
 | `finding.open` | anyone | title; criteria active; task exists; `phase`, if given, names a custom phase of the plan. Candidate = the verify job's subject for a tester, else the current candidate |
 | `finding.resolve` / `finding.dismiss` | user | finding open or routed; its unapproved corrective task is cancelled and its open product question withdrawn |
-| `question.ask` | agents | title; no options (free-text question) or ≥ 2, keys/labels unique and non-blank; `blocks` name tasks or criteria of the objective (empty = objective-wide; for implement/review jobs the tool fills in the job's task) |
-| `question.answer` | user | question open; an existing option key or text; escalations with options need a key (except `task_blocked`, `product_finding`). `interface_request`: `add`, `add_and_save` (only when offered), `answer` (text, or `value` = JSON of the field type, validated) or `decline` (optional text) |
+| `question.ask` | agents | title; no options (free-text question) or ≥ 2, keys/labels unique and non-blank; `blocks` name tasks or criteria of the objective (empty = objective-wide; for implement/review jobs the tool fills in the job's task unless the ticket blocks `nothing`) |
+| `question.answer` | user | question open; an existing option key or text; escalations with options need a key (except `task_blocked`, `product_finding`). `interface_request`: `add`, `add_and_save` (only when offered), `answer` (text, or `value` = JSON of the field type, validated; `value` alone implies `answer`) or `decline` (optional text). Merged duplicates (`add_context`) get the same answer |
 | `exception.accept` | user | rationale; names ≥ 1 active criterion or existing finding; covered routed findings' corrective tasks are cancelled |
 | `exception.revoke` | user | exception accepted → revoked; covered routed findings whose corrective task was cancelled return to open |
 | `job.retry` | user | a failed or cancelled job of the objective: re-queued with a fresh attempt budget; open `job_failed`/`no_progress` questions on it answered `retry`; a failed objective → active |
@@ -575,8 +593,9 @@ the `accord-config` repository; default: built-in plans, no selector, i.e.
     scheduler renders an `## Inputs` section with the JSON object
     `{"inputs": …}`; checkin returns the same object.
   - *Interface requests*: `interface.request` raises an `interface_request`
-    question (subject `<asking phase>:<n>`, source = the asking agent, blocks
-    the task for implement/review jobs, else objective-wide) carrying the
+    question (subject `<asking phase>:<n>`, source = the asking agent, a
+    ticket of the asking job; `blocks` names the task for implement/review
+    jobs unless the ticket blocks `nothing`) carrying the
     request, the amended `ResolvedPlan`, the YAML diff (the plan file's when
     it can be amended, else the affected phases'), whether saving is offered
     (and whether comments would be lost) and whether the supplier had
@@ -586,12 +605,14 @@ the `accord-config` repository; default: built-in plans, no selector, i.e.
     the user, message naming the objective, phase and agent; the engine never
     writes files); `answer` → the value (validated against the field) is
     delivered to the asker as input `<from>.<name>`, no plan change; `decline`
-    → refusal (+ text). Then the asker is revisited like any question's asker
-    and its job runs again (`answered_since`). If the supplier had finished
+    → refusal (+ text). The answer reaches the asking job through its
+    ticket (a parked job is queued again; it is not revisited). If the
+    supplier had finished
     when the user answered `add`/`add_and_save`, a `supply` job (key
     `supply:<question>`) runs first and the asker's phase waits for it; an
     unfinished supplier publishes the field as part of its (now required)
-    outputs. `talk_to` requests only amend the plan.
+    outputs. `talk_to` requests only amend the plan (with the request's
+    `max`, if given).
 
 ## Workflow (`advance`)
 
@@ -697,11 +718,11 @@ kind and subject):
 | `product_finding` | none (text) | finding resolved with the answer |
 | `manual_model` | one per eligible profile | assignment created on the chosen profile |
 
-**Worker questions** (no `escalation`): answering one asked by persona P
-re-runs P's stage while its artifact is not approved — a baseline (architect)
-or plan (planner) proposed in the same run is superseded, a task the
-implementer submitted returns to implementing; reconcile then re-queues the
-job because an answer arrived after its last attempt. Prompts carry answered
+**Worker questions** (no `escalation`): an agent's question is a ticket of
+the asking job (see "Communication"): the answer is delivered to that job
+(a parked job is queued again and resumes in its session); the asker's
+stage is not re-run. A question without a ticket (older records) asked by
+persona P re-runs P's stage while its artifact is not approved. Prompts carry answered
 questions that are objective-wide or name the job's task or criteria (title,
 chosen option and consequences, free text); the tester gets only
 objective-wide worker/`product_finding` answers; process escalations reach no
@@ -768,7 +789,7 @@ Current evidence = for the criterion's current rev and the current candidate
 
 **Readiness** = list of gaps: no approved baseline; no approved plan; a live
 task not approved at its current commit; no current candidate; any open
-question; a required active criterion not satisfied; an open/routed blocking
+question (except agents' tickets that block `nothing`); a required active criterion not satisfied; an open/routed blocking
 finding. `ready` ⇔ no gaps. `ready_with_accepted_exceptions` ⇔ every gap is a
 criterion or finding gap named by an accepted exception. Else `not_ready`.
 
@@ -913,6 +934,8 @@ limits positive; a `default` verification environment.
 | `limits.job_timeout` / `lease_duration` | 45m / 2m |
 | `limits.retry_backoff_base` / `retry_backoff_max` | 15s / 5m |
 | `retention.artifact_days` / `keep_backups` | 0 (keep) / 7 |
+| `verification_envs.default` | `{description, setup[], env{}}` |
+| `allow_same_provider` | false |
 
 Artifact retention: with `artifact_days` > 0, `accordd` (with or without the
 scheduler) prunes at start and then daily: blobs whose file is older than
@@ -921,8 +944,6 @@ Referenced = the sha256 appears (as any 64-hex token) in a record's current
 data, in any revision's data, or as an attempt's log, so evidence
 artifacts and worker logs of existing attempts are kept; re-storing a blob
 refreshes its age. The scan and deletion run in one write transaction.
-| `verification_envs.default` | `{description, setup[], env{}}` |
-| `allow_same_provider` | false |
 
 Per-objective overrides (`objective.create` / `objective.update`):
 non-zero `limits` (a plan's own round limits win), `verification_env` (name). `limits.max_concurrent_jobs`

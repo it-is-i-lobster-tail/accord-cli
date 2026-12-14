@@ -27,6 +27,9 @@ agents:
     tools_deny: []          # tools removed from the role's
     skills: [house-style]   # config/skills/<name>/SKILL.md
     network: false          # Codex sandbox network
+  challenger: {profile: codex}
+  implementer: {profile: claude}
+  tester: {profile: claude}
 phases:
   - id: design              # unique; used to skip the phase
     kind: design            # research | design | breakdown | implement | integrate | verify | a kind under kinds
@@ -44,6 +47,7 @@ phases:
     talk_to: []                    # who its agents may consult (below)
     questions: forbidden           # overrides defaults
     max_interface_requests: 3      # overrides defaults
+  - {id: implement, kind: implement, agent: implementer}
   - id: verify
     kind: verify
     agent: tester
@@ -95,6 +99,7 @@ Example of a `document` kind — a threat model between design and
 implementation, checked by the architect and approved by the user:
 
 ```yaml
+# Fragment: the kinds and phases of a plan (agents and the rest omitted)
 kinds:
   threat-model:
     description: Threat model for the change.
@@ -117,6 +122,7 @@ Example of a `changes` kind — user documentation after implementation,
 reviewed like a task:
 
 ```yaml
+# Fragment: the kinds and phases of a plan (agents and the rest omitted)
 kinds:
   docs:
     description: User-facing documentation for the change.
@@ -154,6 +160,7 @@ produces; a submission that does not match is refused with the path of each
 problem. Later phases name them in `inputs`.
 
 ```yaml
+# Fragment: phases of a plan that defines the threat-model kind above
 phases:
   - id: threats
     kind: threat-model
@@ -202,6 +209,7 @@ phases:
 ## Who a phase may talk to
 
 ```yaml
+# Fragment: the phases of a plan (agents and the rest omitted)
 phases:
   - id: research
     kind: research
@@ -246,11 +254,13 @@ still ends without accord, the user is asked.
   `ask_human`, `accept` or `fail`; a list that runs out ends in `ask_human`.
   A step naming a phase skipped for the objective is passed over.
 - A consultation never approves anything, and a chain is at most three
-  deep and never revisits a phase.
+  consultations deep (a fourth goes to the user instead) and never revisits
+  a phase.
 
 ## When a human is needed
 
 ```yaml
+# Fragment: the human block of a phase whose outputs declare risk_level and breaking
 human:
   approve: when                 # never | always | when (true/false still read)
   when:                         # any match
@@ -269,7 +279,8 @@ are checked against the field's type.
 Agents never edit plans, but any agent may request an interface (the
 worker tool `accord_request_interface`) when it is missing something: a typed field an earlier phase should supply
 (the field becomes an `outputs` entry there and an `inputs` entry on the
-asker) or leave to consult a phase (a `talk_to` entry). Accord turns the
+asker) or leave to consult a phase (a `talk_to` entry, with `when` and an
+optional `max`). Accord turns the
 request into a validated change, shows it to the user as a YAML diff, and the
 user adds it for this objective, adds and saves it to the plan, answers
 directly, or declines. Impossible requests (unknown phase, a later phase
@@ -286,8 +297,9 @@ is thin: it relays questions, approvals and interface requests to the user
 and answers the user's status questions from the board.
 
 ```yaml
+# Fragment: the manager block of a plan with a design phase (valid as pasted)
 manager:
-  agent: manager              # an entry of agents; a built-in agent when omitted
+  # agent: manager            # an entry of agents; the built-in manager when omitted
   can: [add_context, digest, rule_disputes, {approve_phases: [design]}]
   max_turns: 200              # manager model runs per objective
 ```
@@ -305,7 +317,50 @@ manager:
 It can never override a failing check, accept an exception or the
 objective, change criteria or plans, re-plan, record evidence, stand in for
 a checker or write to a repository; a plan that asks for that is invalid.
-`manager: {enabled: false}` turns it off.
+`manager: {enabled: false}` turns it off. The built-in manager agent runs
+on profile `claude`, or on the first phase author's profile when
+`config.json` has no `claude`. A manager tool whose ability is not granted
+is not offered at all. `max_turns` counts manager runs; the run using the
+last turn still answers its requests.
+
+What each ability changes at run time:
+
+- `add_context`: the manager's `accord_manager_reply` may rewrite an item
+  (`manager_summary`; the agent's own words stay as `original`), set its
+  `order`, and `merges` duplicates into it: the user then sees one item,
+  and one answer reaches every merged question.
+- `answer_from_record`: `accord_manager_answer` answers an agent's
+  question citing records; without it the question goes to the user.
+- `digest`: `accord_manager_note` is offered, and a digest run starts when
+  each phase finishes.
+- `guide`: `accord_manager_guide` posts guidance working agents see on
+  check-in.
+- `rule_disputes`: a check or verify may escalate to `{consult: manager}`;
+  the manager rules with `accord_answer_consult`.
+- `approve_interfaces` / `approve_phases`: `accord_manager_approve` gives
+  that approval instead of the user.
+
+## Questions, tickets and the inbox
+
+How agents and the user meet at run time (no plan field needed beyond
+`questions`, `talk_to` and `max_interface_requests`):
+
+- An agent asks with `accord_ask_question` (to the user), `accord_consult`
+  (to a phase its `talk_to` names) or `accord_request_interface`. Each
+  question is a ticket with `blocks`: `result` (default), `objective`,
+  `phase`, `part` (with `part`: a named piece of its work) or `nothing`.
+  An agent that cannot go on calls `accord_park`; it resumes with the
+  answer. `nothing` holds nothing: not readiness, not completion.
+- With a non-thin manager, agents may ask it first with
+  `accord_ask_manager`; the user's app sees every open item, ordered
+  result first, with `accord_questions` (fields `blocking`, `from`,
+  `inbox.original`, `inbox.manager_summary`, `inbox.merged`,
+  `inbox.order`) and answers with `accord_answer_question` (`option_key`,
+  `text`, or typed `value`).
+- An interface request is answered with option key `add`, `add_and_save`
+  (when offered), `answer` (with `value`, or the text parsed as JSON for
+  non-string types) or `decline`. A value answered directly reaches the
+  asker as `inputs.<supplying phase>.<field>`.
 
 ## Selector
 

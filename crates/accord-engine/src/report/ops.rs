@@ -662,13 +662,30 @@ pub(crate) fn apply(w: &mut Wtx<'_, '_>, i: usize, ch: &Change) -> Result<()> {
                 qv.state = QuestionState::Open;
             }
             validation::question_answer(&qv, &ans)?;
+            // Duplicates the manager merged into this item share its answer
+            // (an interface request keeps its own answer: its outcome is
+            // specific to the request), when the answer fits them.
+            let merged: Vec<accord_board::Question> = b
+                .merged_open(&r.id)
+                .into_iter()
+                .filter(|m| m.data.escalation != Some(Escalation::InterfaceRequest))
+                .filter(|m| validation::question_answer(m, &ans).is_ok())
+                .cloned()
+                .collect();
             let mut d = q.data.clone();
-            d.answer = Some(ans);
+            d.answer = Some(ans.clone());
             if overriding {
                 d.manager = None;
             }
             w.update(&r.id, QuestionState::Answered.as_str(), &d, &actor)?;
-            w.on_answer(&r.id, &d)
+            w.on_answer(&r.id, &d)?;
+            for m in merged {
+                let mut md = m.data.clone();
+                md.answer = Some(ans.clone());
+                w.update(&m.rec.id, QuestionState::Answered.as_str(), &md, &actor)?;
+                w.on_answer(&m.rec.id, &md)?;
+            }
+            Ok(())
         }
         Op::ExceptionAccept => {
             require_no_id(ch)?;

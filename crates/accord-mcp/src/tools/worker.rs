@@ -62,6 +62,7 @@ macro_rules! spec {
             title: $title,
             audience: Audience::Worker,
             needs: $needs,
+            not_with: &[],
             flags: $flags,
             description: $desc,
             schema: $schema,
@@ -70,7 +71,6 @@ macro_rules! spec {
     };
 }
 
-/// The `data` argument of every author terminal tool.
 /// The `blocks` argument of a request: what the answer blocks for the
 /// asking agent (`legacy`: an array of record IDs is accepted too).
 fn blocks_schema(legacy: bool) -> Value {
@@ -103,6 +103,7 @@ fn ticket_of(r: &Receipt) -> String {
     r.records.first().map(|x| x.id.clone()).unwrap_or_default()
 }
 
+/// The `data` argument of every author terminal tool.
 fn data_schema() -> Value {
     json!({
         "type": "object",
@@ -149,7 +150,7 @@ pub(crate) fn specs() -> Vec<Spec> {
             "View your objective's board",
             &[],
             READ,
-            "Render one view of your objective's board as JSON: overview, design, decisions, work, findings or acceptance (default overview).",
+            "Render one view of your objective's board as JSON (default overview): overview (state, phase, readiness, open questions, the resolved plan, published typed data), design (brief, sections, baseline, custom documents), decisions (approvals, answered questions, consultations and rulings, the manager's activity), work (plan, tasks, tickets with what each blocks and its answer, parked jobs), findings, acceptance (per-criterion status and evidence).",
             || object(
                 vec![(
                     "view",
@@ -182,7 +183,7 @@ pub(crate) fn specs() -> Vec<Spec> {
             "Read your events",
             &[],
             READ,
-            "Read events of your objective after your own cursor (your consumer is your assignment). Use wait_seconds to wait for something to happen. Acknowledge processed events with accord_ack.",
+            "Read events of your objective after your own cursor (your consumer is your assignment). Use wait_seconds to wait for something to happen. New inbox items (record.created / escalated on a q_... record) and answers (record.updated on it) are announced like every other change; your own tickets' answers also arrive in accord_checkin (tickets). Acknowledge processed events with accord_ack.",
             || object(
                 vec![
                     (
@@ -227,15 +228,20 @@ pub(crate) fn specs() -> Vec<Spec> {
             user::evidence_schema,
             user::evidence
         ),
-        spec!(
-            "accord_put_artifact",
-            "Store an artifact",
-            &[],
-            IDEMPOTENT,
-            "Store a file (test output, log, screenshot) and get its artifact reference {sha256, name, media_type, size} to attach to evidence. Give the content as UTF-8 text (content) or base64 (content_base64).",
-            user::put_artifact_schema,
-            user::put_artifact
-        ),
+        // Every agent but the manager, which attaches nothing, stores
+        // artifacts.
+        Spec {
+            not_with: &[Op::ManagerReply],
+            ..spec!(
+                "accord_put_artifact",
+                "Store an artifact",
+                &[],
+                IDEMPOTENT,
+                "Store a file (test output, log, screenshot) and get its artifact reference {sha256, name, media_type, size} to attach to evidence or a candidate's build log. Give the content as UTF-8 text (content) or base64 (content_base64). Not offered to the manager.",
+                user::put_artifact_schema,
+                user::put_artifact
+            )
+        },
         // ------------------------------------------------------------ any persona
         spec!(
             "accord_report_finding",
@@ -364,6 +370,14 @@ pub(crate) fn specs() -> Vec<Spec> {
                             &["anytime", "no_accord"]
                         )
                     ),
+                    (
+                        "max",
+                        integer_range(
+                            "talk_to with a phase target: the most consultations of it you ask for (omit: no bound).",
+                            1,
+                            1000
+                        )
+                    ),
                     ("why", string("What you need it for.")),
                     (
                         "without_it",
@@ -456,7 +470,7 @@ pub(crate) fn specs() -> Vec<Spec> {
             "The inbox",
             &[Op::ManagerReply],
             READ,
-            "The objective's inbox: open questions ordered by what each blocks (result-blocking first), each with its original request.",
+            "The objective's inbox, as the user sees it in accord_questions: open items ordered by what each holds up (result, objective, phase, part, nothing), then your order. Each item has the question (title, context, options, recommendation, escalation: absent for an agent's question, else interface_request, phase_approval, acceptance, plan_selection or a no-accord kind), from {agent, phase, job} for agents' requests, blocking {what, part?} and inbox {blocks (= blocking.what), original (the request as asked), manager_summary (your add_context rewrite), merged (duplicates you merged into it), order}. Items merged into another are listed only under its merged.",
             || object(
                 vec![(
                     "include_closed",
@@ -761,10 +775,13 @@ pub(crate) fn specs() -> Vec<Spec> {
             WRITE,
             "Implementer: submit your task for review once the work is done and tests pass. The service commits your worktree and records its HEAD; do not pass a commit and do not push. This finishes your job.",
             || object(
-                vec![(
-                    "summary",
-                    string("What you changed and how you tested it, for the reviewer."),
-                )],
+                vec![
+                    (
+                        "summary",
+                        string("What you changed and how you tested it, for the reviewer."),
+                    ),
+                    ("data", data_schema()),
+                ],
                 &["summary"],
             ),
             submit_task
@@ -1075,7 +1092,27 @@ fn instructions(kind: JobKind) -> &'static str {
     }
 }
 
-const COMMON: &str = "Use accord_report_finding for problems outside your job and accord_ask_question only for decisions that belong to the user. Requests return a ticket at once and do not stop your work; tickets lists each with its state and answer. If a ticket that blocks your result is open and you cannot go on, call accord_park and stop. Never git push, publish or deploy. Your job ends only when a terminal tool call is accepted; your final chat message is not read.";
+/// The instructions every job shares, naming only the tools the attempt
+/// actually has (`ops`: its allowed ops).
+fn common_instructions(ops: &[Op]) -> String {
+    let mut s = String::new();
+    let finding = ops.contains(&Op::FindingOpen);
+    let ask = ops.contains(&Op::QuestionAsk);
+    match (finding, ask) {
+        (true, true) => s.push_str("Use accord_report_finding for problems outside your job and accord_ask_question only for decisions that belong to the user. "),
+        (true, false) => s.push_str("Use accord_report_finding for problems outside your job. "),
+        (false, true) => s.push_str("Use accord_ask_question only for decisions that belong to the user. "),
+        (false, false) => {}
+    }
+    if ask || ops.contains(&Op::ConsultRequest) || ops.contains(&Op::InterfaceRequest) {
+        s.push_str("Requests return a ticket at once and do not stop your work; tickets lists each with its state and answer. ");
+    }
+    if ops.contains(&Op::JobPark) {
+        s.push_str("If a ticket that blocks your result is open and you cannot go on, call accord_park and stop. ");
+    }
+    s.push_str("Never git push, publish or deploy. Your job ends only when a terminal tool call is accepted; your final chat message is not read.");
+    s
+}
 
 fn checkin(ctx: &Ctx<'_>, _: &Args) -> Result<Value, ToolError> {
     let m = me(ctx.who)?;
@@ -1133,7 +1170,11 @@ fn checkin(ctx: &Ctx<'_>, _: &Args) -> Result<Value, ToolError> {
         "cursor": snap.cursor,
         "records": records,
         "terminal_tools": terminal_tools(j.kind),
-        "instructions": format!("{} {COMMON}", instructions(j.kind)),
+        "instructions": format!(
+            "{} {}",
+            instructions(j.kind),
+            common_instructions(&ctx.engine.allowed_ops(ctx.who))
+        ),
         "inputs": typed.inputs,
         "input_notes": typed.notes,
         "outputs": typed.outputs,
@@ -1431,7 +1472,10 @@ fn ask_question(ctx: &Ctx<'_>, a: &Args) -> Result<Value, ToolError> {
     let j = job(ctx)?;
     let opts: Vec<OptionArg> = a.decode("options")?;
     let (ticket_blocks, mut blocks, part) = ticket_args(a)?;
+    // An answer that blocks nothing names no work; otherwise the task the
+    // job works on is the work it concerns.
     if blocks.is_empty()
+        && ticket_blocks != Some(TicketBlocks::Nothing)
         && let Some(t) = task_subject(&j)
     {
         blocks.push(t.to_owned());
@@ -1485,7 +1529,7 @@ fn request_interface(ctx: &Ctx<'_>, a: &Args) -> Result<Value, ToolError> {
         field,
         target: a.trimmed("target"),
         when: a.trimmed("when"),
-        max: 0,
+        max: a.int("max").unwrap_or(0),
         why: a.s("why"),
         without_it: a.s("without_it"),
     };

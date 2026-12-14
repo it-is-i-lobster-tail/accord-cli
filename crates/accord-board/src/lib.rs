@@ -36,14 +36,14 @@ mod published;
 mod text;
 mod views;
 
-pub use acceptance::{CriterionAcceptance, CriterionStatus, Gap, GapKind};
+pub use acceptance::{CriterionAcceptance, CriterionStatus, Gap, GapKind, blocks_nothing};
 pub use accord_core::service::ViewName;
 pub use board::{
     Approval, Baseline, Board, Brief, Candidate, Consultation, Criterion, Decision, Evidence,
     Exception, Finding, ManagerNote, ManagerRequest, Output, Plan, Published, Question, Section,
     State, Task,
 };
-pub use comms::{InboxItem, TicketView, consultation_answer, question_answer};
+pub use comms::{InboxItem, TicketView, consultation_answer, inbox_rank, question_answer};
 pub use interface::{
     InterfaceAsk, OPT_ADD, OPT_ADD_AND_SAVE, OPT_ANSWER, OPT_DECLINE, PlanFileChange,
 };

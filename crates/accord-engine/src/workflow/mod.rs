@@ -218,7 +218,13 @@ impl Wtx<'_, '_> {
         let mut state = b.objective_state();
         let mut reason = b.objective_data().status_reason.clone();
         if !sticky(state) {
-            let open = b.open_questions();
+            // A request whose answer blocks nothing never holds the
+            // objective: it stays in the inbox while the work goes on.
+            let open: Vec<_> = b
+                .open_questions()
+                .into_iter()
+                .filter(|q| !accord_board::blocks_nothing(q))
+                .collect();
             let active = b
                 .jobs()
                 .iter()

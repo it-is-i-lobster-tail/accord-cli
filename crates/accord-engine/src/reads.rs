@@ -113,6 +113,15 @@ pub(crate) fn get_artifact(inner: &Inner, who: &Identity, sha256: &str) -> Resul
     inner.store.read(|tx| -> Result<()> {
         resolve(tx, who)?;
         tx.get_artifact_meta(sha256)?;
+        // Agents read only what their own objective references; the
+        // store is shared and content-addressed.
+        if let Some(obj) = who.objective_id()
+            && !tx.artifact_in_objective(obj, sha256)?
+        {
+            return Err(Error::not_found(format!(
+                "artifact {sha256} is not part of objective {obj}"
+            )));
+        }
         Ok(())
     })?;
     Ok(inner.store.artifacts().get(sha256)?)

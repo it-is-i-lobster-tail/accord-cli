@@ -99,7 +99,9 @@ pub struct QuestionItem {
     /// Asker's recommendation.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub recommendation: String,
-    /// Blocked record IDs, or `["whole objective"]`.
+    /// Blocked record IDs, `["whole objective"]`, `["part: <name>"]` for an
+    /// agent request that blocks a named part, or empty when it blocks
+    /// nothing.
     pub blocked_work: Vec<String>,
     /// Why the engine raised it.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -278,10 +280,13 @@ impl Board {
             context: d.context.clone(),
             options: d.options.clone(),
             recommendation: d.recommendation.clone(),
-            blocked_work: if d.blocks.is_empty() {
-                vec!["whole objective".to_owned()]
-            } else {
-                d.blocks.clone()
+            blocked_work: match &d.ticket {
+                // An agent's request holds only its own job: nothing, the
+                // named part, or its result.
+                Some(t) if t.blocks == accord_core::record::TicketBlocks::Nothing => Vec::new(),
+                Some(t) if !t.part.is_empty() => vec![format!("part: {}", t.part)],
+                _ if d.blocks.is_empty() => vec!["whole objective".to_owned()],
+                _ => d.blocks.clone(),
             },
             escalation: d.escalation,
             subject_id: d.subject_id.clone(),
@@ -548,9 +553,15 @@ impl Board {
                     all
                 }
             },
+            // Plan selections and re-plans only (rulings are decisions too;
+            // the decisions view lists them).
             plan_decisions: self
                 .decisions
                 .iter()
+                .filter(|d| {
+                    d.data.subject == "plan"
+                        || (d.data.subject.is_empty() && !d.data.plan.is_empty())
+                })
                 .map(|d| PlanDecisionItem {
                     id: d.rec.id.clone(),
                     plan: d.data.plan.clone(),

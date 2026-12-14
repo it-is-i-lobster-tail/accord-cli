@@ -74,6 +74,7 @@ macro_rules! spec {
             title: $title,
             audience: Audience::User,
             needs: &[],
+            not_with: &[],
             flags: $flags,
             description: $desc,
             schema: $schema,

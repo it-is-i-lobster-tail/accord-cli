@@ -170,7 +170,6 @@ async fn worker_manager_and_user_see_different_tools() {
             "accord_events",
             "accord_evidence",
             "accord_manager_reply",
-            "accord_put_artifact",
             "accord_questions",
             "accord_record"
         ]),

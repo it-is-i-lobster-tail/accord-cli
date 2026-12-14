@@ -72,11 +72,13 @@ agents' questions. Main tools and the same operations in the terminal:
 |---|---|
 | `accord_start_objective` | `accord objective create --title T --description D --repo ~/src/app --criterion "exports all rows" --criterion "optional: streams large files"` |
 | `accord_list_objectives`, `accord_board` | `accord objective list`, `accord board <obj> [overview\|design\|decisions\|work\|findings\|acceptance]` |
-| `accord_questions`, `accord_answer_question` | `accord questions`, `accord answer <q> --option continue [--text ...]` |
+| `accord_questions`, `accord_answer_question` | `accord questions`, `accord answer <q> --option continue [--text ...] [--value <json>]` |
 | `accord_ask_manager` | `accord ask <obj> "how far along are we?"` |
 | `accord_decide` | `accord decide <id> --rev N --verdict approve\|challenge --rationale ...` |
 | `accord_accept_exception` | `accord exception accept --objective <obj> --criterion <crit> --rationale ...` |
-| `accord_report_finding` | `accord finding open --objective <obj> --title ... --route code` |
+| `accord_report_finding` | `accord finding open --objective <obj> --title ... --route code [--phase <id>]` |
+| `accord_dismiss_finding`, `accord_resolve_finding` | `accord finding dismiss <id> --reason ...`, `accord finding resolve <id> [--reason ...]` |
+| `accord_update_criterion`, `accord_remove_criterion` | `accord criterion update <id> [--text ...] [--required false]`, `accord criterion remove <id> [--reason ...]` |
 | `accord_control` | `accord objective pause\|resume\|cancel <obj>`, `accord retry --objective <obj> <job>` |
 | `accord_activity`, `accord_events` | `accord activity <obj>`, `accord events --consumer me --wait 30` |
 | `accord_backup` | `accord backup [dir]` |
@@ -99,8 +101,8 @@ accord plan init                    # write the built-ins + a commented selector
 accord --pretty plan list           # name, source, valid, phases, use when
 accord plan show standard > my.yaml # edit my.yaml (set name: my), then:
 accord plan validate my.yaml        # problems with path, line and column; exit 1 if invalid
-accord --pretty plan preview my     # the plan resolved at each difficulty
-accord plan save my.yaml -m "why"   # validate and commit
+accord --pretty plan preview --file my.yaml   # the unsaved plan resolved at each difficulty
+accord plan save my.yaml -m "why"   # validate and commit (then: accord plan preview my)
 accord --pretty plan history        # commits; plan diff <commit>; plan rollback <commit> [--file F]
 accord project set site --repo ~/src/site --plan quick --notes "Static site"
 accord selector show                # selector.yaml (save with: accord selector save FILE)
@@ -112,6 +114,7 @@ steps the six built-in kinds do not cover. A kind produces a `document`
 `changes` (a commit, reviewed like a task and merged into the candidate):
 
 ```yaml
+# Fragment: the kinds and phases of a plan (agents and the rest omitted)
 kinds:
   threat-model:
     description: Threat model for the change.
@@ -176,6 +179,29 @@ you is in `accord_questions` (the manager's inbox), result-blocking items
 first. The objective's manager answers status questions (`accord ask`)
 without interrupting anyone; a plan can let it do more (`manager.can`).
 
+### Working with the manager and the inbox
+
+- `accord_questions` (`accord questions`) lists every open item across
+  objectives: agents' questions, approvals, interface requests, the
+  acceptance question and plan selections. Each has `options` (only those
+  that exist), `blocking.what` (`result`, `objective`, `phase`, `part`,
+  `nothing`: what waits for you), `from` (asking agent and phase) and
+  `inbox` (`original` words, the manager's `manager_summary`, `merged`
+  duplicates answered together, `order`). Result-blocking items come
+  first.
+- Answer with `accord_answer_question` (`accord answer <q> --option K
+  [--text T] [--value JSON]`). An interface request takes `add`,
+  `add_and_save`, `answer` (a typed `value`; wrong types are refused) or
+  `decline`; a value reaches the agent as `inputs.<phase>.<field>`.
+- `accord_ask_manager` (`accord ask`) asks the objective's manager; the
+  thin default replies from the board. A plan's `manager.can` lets it
+  rewrite and merge inbox items, answer from the record, write digests,
+  guide agents or rule disputes; it never accepts work for you.
+- `accord_events` announces new inbox items (`record.created` for a
+  question), escalations and answers (`record.updated`), so an app can
+  wait instead of polling. Plans bound agents' interface requests with
+  `max_interface_requests` (default 3 per phase).
+
 Workers are MCP clients of `accordd` with a per-attempt token; only their tool
 calls count, and each job ends with exactly one accepted terminal call.
 An objective is **ready** only with a current approved design and plan, every
@@ -190,11 +216,11 @@ is pushed.
 
 `config.json` in the data directory, merged over the defaults (`accord config
 show`, `accord config validate`): `providers` (`claude`, `codex`, `script`),
-`profiles` (provider + model + effort), `roles` per persona (selection
-`fixed|random|weighted|manual`), `limits` (rounds, attempts, concurrency,
-budgets, timeouts, backoff), `retention`, `verification_envs`,
-`allow_same_provider`. Objectives can override roles, limits and the
-verification environment. A `script` provider runs any executable as a worker;
+`profiles` (provider + model + effort), `limits` (rounds, attempts,
+concurrency, budgets, timeouts, backoff), `retention`, `verification_envs`,
+`allow_same_provider`. Which agent and profile does each phase comes from
+the plan (an old `roles` entry is ignored). Objectives can override only
+limits and the verification environment. A `script` provider runs any executable as a worker;
 the test suites use it.
 
 ## Test

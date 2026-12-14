@@ -88,6 +88,7 @@ kind names. A `changes` kind must come before `integrate` and `verify`.
 A document, checked by the architect, between design and implementation:
 
 ```yaml
+# Fragment: the kinds and phases of a plan (agents and the rest omitted)
 kinds:
   threat-model:
     description: Threat model for the change.
@@ -103,6 +104,7 @@ phases:
 Changes, reviewed like a task, after implementation:
 
 ```yaml
+# Fragment: the kinds and phases of a plan (agents and the rest omitted)
 kinds:
   docs:
     description: User-facing documentation for the change.
@@ -132,9 +134,10 @@ and the user decides whether the plan gains the field.
 respecting provider independence), `ask`, or a map by difficulty:
 
 ```yaml
+# Fragment: the profile of one agent
 profile:
   default: claude        # used for every level not listed
-  large: claude-max      # only if a profile with that name exists
+  large: claude-max      # must be a profile in config.json, else the plan is invalid
 ```
 
 Use only profile names returned by `accord_plan_guide`. Put stronger profiles
@@ -161,6 +164,7 @@ list inputs only to narrow. `handoff` is the older name of `inputs`; write
 `inputs` in new plans.
 
 ```yaml
+# Fragment: two entries of a plan's phases list
   - id: design
     kind: design
     agent: architect
@@ -173,12 +177,13 @@ list inputs only to narrow. `handoff` is the older name of `inputs`; write
     inputs: [objective, task, design.risk]
 ```
 
-**Who may talk to whom.** Agents talk to no one by default. `talk_to` on a
+**Who may talk to whom.** Agents consult no other phase by default. `talk_to` on a
 phase lists earlier phases its agents may consult (`{phase: design, when:
 anytime, max: 3}`; `when: no_accord` allows it only as an escalation step)
 and optionally the user (`{human: true, when: anytime}`). `questions:
 forbidden` stops questions to the user. A consulted agent answers in its own
-session from its own result; consultations never approve anything.
+session from its own result; consultations never approve anything. A chain
+of consultations is at most three deep (a fourth goes to the user).
 
 **When there is no accord.** `on_no_accord` (on a `check`, and on `verify`
 for its correction loop) is an ordered list: `{consult: <earlier phase>}`
@@ -190,6 +195,7 @@ tester, who disagree: the architect who wrote the design rules first, and
 only then is the user asked.
 
 ```yaml
+# Fragment: two entries of a plan's phases list
   - id: implement
     kind: implement
     agent: implementer
@@ -211,8 +217,22 @@ of the same phase, values checked against the type), `{rounds_over: 2}`
 
 **Interface requests.** Agents may ask the user to extend the plan with a
 missing typed field or contact while they work; the user agrees per
-objective or saves it into the plan. `max_interface_requests` (per phase,
-or in `defaults`; default 3, `0` turns it off) bounds how often.
+objective (option `add`), saves it into the plan (`add_and_save`), answers
+the value once (`answer`, with a typed `value`) or declines (`decline`).
+`max_interface_requests` (per phase, or in `defaults`; default 3, `0` turns
+it off) bounds how often.
+
+**Other agent and defaults fields.** `defaults.on_attempts_exhausted`
+(`ask_human` | `fail`) decides what happens when a job's attempts run out;
+an agent's `tools_deny` removes provider tools from its role's set (`tools`
+adds them); `network: true` opens the Codex sandbox network.
+
+**At run time** (no plan field): agents ask with `accord_ask_question`,
+`accord_consult` or `accord_request_interface`; each question is a ticket
+whose `blocks` says what waits (`result`, `objective`, `phase`, `part`,
+`nothing`; `nothing` holds nothing). The user's app lists the inbox with
+`accord_questions` and answers with `accord_answer_question`; with a
+non-thin manager, agents may ask it first with `accord_ask_manager`.
 
 **The manager.** Every objective has one; by default it is thin: it passes
 questions, approvals and requests to the user and routes answers back.
@@ -224,7 +244,9 @@ manager}` steps), `approve_interfaces` (agree interface requests for the
 current objective), `approve_phases: [ids]` (give the approval `human`
 asks for on those phases). `agent` picks a plan agent instead of the
 built-in one; `max_turns` bounds its model runs (default 200);
-`manager: {enabled: false}` sends everything straight to the user. Whatever
+`manager: {enabled: false}` sends everything straight to the user. The
+built-in manager runs on profile `claude`, or the first phase author's
+profile when there is no `claude`. Ungranted manager tools are not offered. Whatever
 the plan says, the manager can never override a failing check, accept an
 exception, change criteria, accept the objective, change or save a plan,
 re-plan, record evidence, stand in for the checker or write to a
@@ -270,8 +292,9 @@ phase), only with the user's decision.
 Pick one, and confirm with the user:
 
 - **One repository**: `accord_get_project` (by `name` or `repo` path) to
-  see its entry, then `accord_save_project` with `plan: <name>` (and,
-  optionally, a `selector` override with `rules`) and `notes`.
+  see its entry, then `accord_save_project` with
+  `{project: {name, repo, plan: <name>, notes}, message}` (the project may
+  also carry a `selector` override with `rules`).
   `accord_delete_project` removes the entry again.
 - **By difficulty, everywhere**: `accord_get_selector`, edit `rules`
   (e.g. `small: {plan: <name>}`), `accord_save_selector`. `mode: fixed` uses

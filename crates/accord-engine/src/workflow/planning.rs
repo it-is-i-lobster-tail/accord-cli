@@ -230,8 +230,10 @@ impl Wtx<'_, '_> {
             &dec,
             actor,
         )?;
+        let mut plan = plan.clone();
+        self.default_manager_profile(&mut plan)?;
         let op = ObjectivePlan {
-            resolved: to_value(plan)?,
+            resolved: to_value(&plan)?,
             config_commit: commit.to_owned(),
             decision_id: id,
         };
@@ -246,6 +248,25 @@ impl Wtx<'_, '_> {
             {
                 self.set_job_state(j, JobState::Cancelled, "the plan is chosen")?;
             }
+        }
+        Ok(())
+    }
+
+    /// The built-in default manager runs on profile `claude`; when
+    /// `config.json` has no such profile it runs on the profile of the
+    /// plan's first phase author instead, so the manager can always run.
+    fn default_manager_profile(&self, plan: &mut ResolvedPlan) -> Result<()> {
+        if !plan.manager.default_agent {
+            return Ok(());
+        }
+        let cfg = self.config()?;
+        let fallback = plan.phases.first().map(|p| p.author.profile.clone());
+        if let Some(a) = plan.manager.agent.as_mut()
+            && let accord_plan::ResolvedProfile::Fixed(name) = &a.profile
+            && !cfg.profiles.contains_key(name)
+            && let Some(f) = fallback
+        {
+            a.profile = f;
         }
         Ok(())
     }

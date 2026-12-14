@@ -534,6 +534,7 @@ impl Wtx<'_, '_> {
             consequences: "The agent continues without it (your optional text is handed to it); repeating this request is refused.".into(),
         });
         let blocks = match a.job.kind {
+            _ if ticket.blocks == accord_core::record::TicketBlocks::Nothing => Vec::new(),
             JobKind::Implement | JobKind::Review => vec![a.job.subject_id.clone()],
             _ => Vec::new(),
         };

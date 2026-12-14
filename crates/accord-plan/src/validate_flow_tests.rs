@@ -457,6 +457,11 @@ fn manager_rules() {
             "can never override a failing check",
         ),
         ("{can: [record_evidence]}", "hard limit"),
+        // The refused ability is named.
+        (
+            "{can: [record_evidence]}",
+            "manager ability \"record_evidence\" is refused",
+        ),
         ("{can: [write]}", "write to a repository"),
         ("{can: [fly]}", "unknown manager ability"),
         ("{can: [approve_phases]}", "needs the phases"),

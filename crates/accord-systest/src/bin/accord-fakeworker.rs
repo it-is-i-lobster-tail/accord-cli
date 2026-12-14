@@ -188,6 +188,14 @@ async fn main() {
         let _ = std::fs::write(ctl_dir.join(format!("token-{kind}.txt")), &token);
     }
     if hanging {
+        // An implementer hangs after doing its work and before submitting,
+        // so whoever holds its token can still submit a real commit.
+        if kind == "implement" {
+            let _ = std::fs::write(
+                inv.work_dir.join(format!("{subject}.txt")),
+                "implemented by fakeworker\n",
+            );
+        }
         hang(&ctl_dir, &kind).await;
     }
     if ctl.delay_ms > 0 {

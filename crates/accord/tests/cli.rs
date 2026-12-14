@@ -428,6 +428,46 @@ async fn main_commands_end_to_end() {
     let o = accord(h, &["answer", "q_nope", "--option", "a"]).await;
     assert_eq!(o.code, EXIT_ERROR);
     assert!(o.stderr.starts_with("accord: not_found:"), "{}", o.stderr);
+    // --value takes JSON (a typed answer); anything else is a usage error.
+    let o = accord(
+        h,
+        &[
+            "answer",
+            "q_nope",
+            "--option",
+            "answer",
+            "--value",
+            "{\"n\": 1}",
+        ],
+    )
+    .await;
+    assert_eq!(o.code, EXIT_ERROR);
+    assert!(o.stderr.starts_with("accord: not_found:"), "{}", o.stderr);
+    let o = accord(h, &["answer", "q_nope", "--value", "not json"]).await;
+    assert_eq!(o.code, EXIT_USAGE, "{}", o.stderr);
+    let o = accord(h, &["answer", "--help"]).await;
+    assert!(o.stdout.contains("--value"), "{}", o.stdout);
+    // finding open --phase reaches the engine (no such custom phase here).
+    let o = accord(
+        h,
+        &[
+            "finding",
+            "open",
+            "--objective",
+            &obj,
+            "--title",
+            "t",
+            "--route",
+            "code",
+            "--detail",
+            "d",
+            "--phase",
+            "ghost",
+        ],
+    )
+    .await;
+    assert_eq!(o.code, EXIT_ERROR);
+    assert!(o.stderr.contains("ghost"), "{}", o.stderr);
 
     // decide on something that is not a decidable record.
     let o = accord(

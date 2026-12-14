@@ -213,14 +213,11 @@ fn agent_question_blocking_nothing_does_not_hold_the_objective() {
     assert_eq!(h.queued_kinds(), vec!["design"]);
     assert_eq!(h.open_questions().len(), 1);
     h.run_all();
-    // All work is done; readiness still waits for the open question.
-    assert_eq!(h.obj_state().0, ObjectiveState::WaitingInput);
-    assert_eq!(count_kind(&h.ran, JobKind::Research), 1);
-    let qid = h.open_questions()[0].rec.id.clone();
-    h.answer(&qid, text("power users"));
-    h.run_all();
+    // A question that blocks nothing holds neither readiness nor
+    // completion: the objective completes with it still open.
     assert_eq!(h.obj_state().0, ObjectiveState::Completed);
     assert_eq!(count_kind(&h.ran, JobKind::Research), 1);
+    assert_eq!(h.open_questions().len(), 1);
 }
 
 #[test]
@@ -583,9 +580,15 @@ fn status_backup_and_artifacts() {
     let j = h.queued()[0].clone();
     let c = h.claim(&j.id);
     assert_eq!(
-        h.eng.get_artifact(&c.who, &r.sha256).expect("get"),
+        h.eng.get_artifact(&Identity::User, &r.sha256).expect("get"),
         b"hello"
     );
+    // An agent reads only artifacts its own objective refers to.
+    let e = h
+        .eng
+        .get_artifact(&c.who, &r.sha256)
+        .expect_err("not in the objective");
+    assert_eq!(e.code, accord_core::Code::NotFound);
     let mut last = String::new();
     for _ in 0..3 {
         h.clock.advance(Duration::from_secs(1));

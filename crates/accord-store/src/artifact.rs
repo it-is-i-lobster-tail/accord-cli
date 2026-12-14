@@ -363,6 +363,32 @@ impl ReadTx<'_> {
     }
 }
 
+impl ReadTx<'_> {
+    /// Whether `sha256` appears in the data of a record of objective
+    /// `objective_id` (current or any revision) or in the log of one of its
+    /// attempts: the artifacts an agent of that objective may read.
+    pub fn artifact_in_objective(&self, objective_id: &str, sha256: &str) -> Result<bool> {
+        if sha256.len() != 64 || !sha256.bytes().all(is_lower_hex) {
+            return Ok(false);
+        }
+        let pat = format!("%{sha256}%");
+        for q in [
+            "SELECT EXISTS(SELECT 1 FROM records WHERE objective_id = ?1 AND data LIKE ?2)",
+            "SELECT EXISTS(SELECT 1 FROM revisions v JOIN records r ON r.id = v.record_id WHERE r.objective_id = ?1 AND v.data LIKE ?2)",
+            "SELECT EXISTS(SELECT 1 FROM attempts a JOIN jobs j ON j.id = a.job_id WHERE j.objective_id = ?1 AND a.log LIKE ?2)",
+        ] {
+            let found: bool = self
+                .conn
+                .prepare_cached(q)?
+                .query_row(rusqlite::params![objective_id, pat], |r| r.get(0))?;
+            if found {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+}
+
 impl Store {
     /// Stores `content` in the artifact store and indexes it, in its own
     /// write transaction. Code already inside a write should call

@@ -116,7 +116,9 @@ pub const HARD_LIMITS: &[(&str, &str)] = &[
 fn unknown_ability(name: &str) -> String {
     match HARD_LIMITS.iter().find(|(n, _)| *n == name) {
         Some((_, what)) => {
-            format!("the manager can never {what}, whatever the plan says (hard limit)")
+            format!(
+                "manager ability {name:?} is refused: the manager can never {what}, whatever the plan says (hard limit)"
+            )
         }
         None => format!(
             "unknown manager ability {name:?}; expected one of {}, or {{approve_phases: [ids]}}",

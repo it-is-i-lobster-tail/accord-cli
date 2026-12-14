@@ -41,10 +41,15 @@ pub enum PlanCmd {
         /// Plan YAML file (- = stdin).
         file: String,
     },
-    /// Show the resolved plan at every difficulty.
+    /// Show the resolved plan at every difficulty: a saved plan by name, or
+    /// an unsaved plan file with --file (as if saved under its name).
     Preview {
         /// Plan name (default: the project's plan, else the selector's).
+        #[arg(conflicts_with = "file")]
         name: Option<String>,
+        /// Preview this unsaved plan YAML file instead (- = stdin).
+        #[arg(long)]
+        file: Option<String>,
         /// Apply this project's defaults and selector overrides.
         #[arg(long)]
         project: Option<String>,
@@ -281,11 +286,15 @@ impl App {
             }
             PlanCmd::Preview {
                 name,
+                file,
                 project,
                 skip,
                 difficulty,
             } => {
                 let mut a = json!({});
+                if let Some(f) = file {
+                    a["yaml"] = json!(self.read_file(&f)?);
+                }
                 opt(&mut a, "plan", name);
                 opt(&mut a, "project", project);
                 opt(&mut a, "difficulty", difficulty);

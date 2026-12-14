@@ -1136,9 +1136,29 @@ async fn ask_manager_returns_a_ticket_then_the_reply_or_the_status() {
         "accord_record_evidence",
         "accord_submit_verdict",
         "accord_report_finding",
+        "accord_put_artifact",
     ] {
         assert!(!tools.contains(t), "manager has {t}");
     }
+    // Its check-in instructions name only tools it has.
+    let ci = Env::call(&w, "accord_checkin", json!({})).await;
+    let text = ci["instructions"].as_str().expect("instructions");
+    for t in [
+        "accord_report_finding",
+        "accord_ask_question",
+        "accord_park",
+    ] {
+        assert!(!text.contains(t), "manager instructions name {t}: {text}");
+    }
+    // Control characters in an agent's free text are refused.
+    let e = w
+        .call(
+            "accord_manager_reply",
+            json!({"answer": "bad\u{1b}[31m", "based_on": [obj]}),
+        )
+        .await
+        .expect_err("control characters");
+    assert!(e.message.contains("control"), "{e:?}");
     Env::call(
         &w,
         "accord_manager_reply",

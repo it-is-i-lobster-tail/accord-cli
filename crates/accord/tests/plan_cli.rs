@@ -127,6 +127,12 @@ async fn plan_init_list_save_validate_history_rollback() {
     let good = good.display().to_string();
     let v = accord(h, &["plan", "validate", &good]).await.json();
     assert_eq!(v["valid"], true);
+    // An unsaved file previews too.
+    let p = accord(h, &["--pretty", "plan", "preview", "--file", &good]).await;
+    assert_eq!(p.code, EXIT_OK, "{}", p.stderr);
+    assert!(p.stdout.contains("write"), "{}", p.stdout);
+    let o = accord(h, &["plan", "preview", "docs"]).await;
+    assert_ne!(o.code, EXIT_OK, "not saved yet");
     let s = accord(h, &["plan", "save", &good, "-m", "docs plan"])
         .await
         .json();

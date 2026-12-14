@@ -74,6 +74,18 @@ pub struct InboxItem {
     pub order: i64,
 }
 
+/// The place of an inbox item by what it blocks: `result` first, then
+/// `objective`, `phase`, `part` and `nothing`.
+pub fn inbox_rank(blocks: &str) -> usize {
+    match blocks {
+        "result" => 0,
+        "objective" => 1,
+        "phase" => 2,
+        "part" => 3,
+        _ => 4,
+    }
+}
+
 fn is_zero(n: &i64) -> bool {
     *n == 0
 }
@@ -324,6 +336,26 @@ impl Board {
             .next_back()
     }
 
+    /// Whether open question `q` was merged by the manager into another
+    /// question that is still open: it is then not an inbox item of its
+    /// own (it is listed under that item's `merged`, and answering that
+    /// item answers it).
+    pub fn merged_away(&self, q: &Question) -> bool {
+        q.state == QuestionState::Open
+            && self
+                .merged_into(&q.rec.id)
+                .and_then(|p| self.question_by_id(&p))
+                .is_some_and(|p| p.state == QuestionState::Open)
+    }
+
+    /// The open questions merged into `qid` (they share its answer).
+    pub fn merged_open(&self, qid: &str) -> Vec<&Question> {
+        self.open_questions()
+            .into_iter()
+            .filter(|q| self.merged_into(&q.rec.id).as_deref() == Some(qid))
+            .collect()
+    }
+
     /// What an open question blocks, for the inbox.
     pub fn question_blocks(&self, q: &Question) -> String {
         if let Some(t) = &q.data.ticket {
@@ -352,16 +384,11 @@ impl Board {
     /// keeps its question (the original request); with `add_context` the
     /// manager's rewrite is attached.
     pub fn inbox(&self) -> Vec<(&Question, InboxItem)> {
-        let rank = |b: &str| match b {
-            "result" => 0,
-            "objective" => 1,
-            "phase" => 2,
-            "part" => 3,
-            _ => 4,
-        };
+        let rank = inbox_rank;
         let mut items: Vec<(&Question, InboxItem)> = self
             .open_questions()
             .into_iter()
+            .filter(|q| !self.merged_away(q))
             .map(|q| {
                 let note = self.context_for(&q.rec.id);
                 let item = InboxItem {

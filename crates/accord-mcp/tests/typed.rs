@@ -299,4 +299,22 @@ async fn typed_data_through_the_tools() {
             .iter()
             .any(|j| j.kind == JobKind::Custom)
     );
+
+    // ---- a talk_to request carries its `max` into the proposed change.
+    let c = next_job(&env, &obj, JobKind::Custom);
+    let w = env.client(&c.token).await;
+    let r = Env::call(
+        &w,
+        "accord_request_interface",
+        json!({"kind": "talk_to", "target": "threats", "max": 2, "why": "ask about threats"}),
+    )
+    .await;
+    assert_eq!(r["accepted"], true, "{r}");
+    let qid = interface_question(&env, &obj)["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let rec = Env::call(&user, "accord_record", json!({"id": qid})).await;
+    let req = &rec["record"]["data"]["interface"]["request"];
+    assert_eq!(req["max"], 2, "{rec}");
 }

@@ -109,6 +109,9 @@ pub(crate) struct Spec {
     pub audience: Audience,
     /// Ops the caller must be allowed (all of them); empty = a read tool.
     pub needs: &'static [Op],
+    /// Ops the caller must NOT be allowed: the tool is hidden from an
+    /// identity allowed any of them (empty = no such condition).
+    pub not_with: &'static [Op],
     pub flags: Flags,
     pub description: &'static str,
     pub schema: fn() -> Value,
@@ -385,7 +388,9 @@ impl EngineBackend {
         };
         let ops = self.allowed(who);
         self.entries.iter().filter(move |e| {
-            e.spec.audience == audience && e.spec.needs.iter().all(|op| ops.contains(op))
+            e.spec.audience == audience
+                && e.spec.needs.iter().all(|op| ops.contains(op))
+                && !e.spec.not_with.iter().any(|op| ops.contains(op))
         })
     }
 
@@ -452,6 +457,12 @@ impl ToolBackend for EngineBackend {
         };
         schema::validate(&entry.def.input_schema, &Value::Object(args.clone()))
             .map_err(bad_args)?;
+        // An artifact's content is a file, not text that reaches a record.
+        if !who.is_user() && entry.spec.name != "accord_put_artifact" {
+            for (k, v) in &args {
+                control_chars(k, v)?;
+            }
+        }
         let handler = entry.spec.handler;
         let engine = self.engine.clone();
         let repo = self.config.clone();
@@ -553,14 +564,70 @@ fn replay_with_original_pins(
         .ok()
         .flatten()?;
     let first: accord_core::Receipt = serde_json::from_str(&stored.receipt).ok()?;
-    for c in &mut req.changes {
+    // One report can move a record by more than one revision (an interface
+    // answer writes the question twice), so the pin the first call saw is
+    // searched for: the revisions just below the one it produced, matched
+    // against the stored content hash before anything is resubmitted.
+    let mut pinned: Vec<(usize, i64)> = Vec::new();
+    for (i, c) in req.changes.iter().enumerate() {
         if c.id.is_empty() || c.expected_rev.is_none() {
             continue;
         }
         let made = first.records.iter().find(|r| r.id == c.id)?;
-        c.expected_rev = Some(made.rev - 1);
+        pinned.push((i, made.rev));
     }
-    ctx.engine.report(ctx.who, req).ok()
+    let actor = ctx.who.actor().to_string();
+    let combos = PIN_SEARCH.checked_pow(u32::try_from(pinned.len()).ok()?)?;
+    for n in 0..combos.min(MAX_PIN_COMBOS) {
+        let mut k = n;
+        for &(i, rev) in &pinned {
+            let back = i64::try_from(k % PIN_SEARCH).ok()? + 1;
+            k /= PIN_SEARCH;
+            req.changes[i].expected_rev = Some((rev - back).max(0));
+        }
+        if accord_engine::report::content_hash(&actor, &req) == stored.content_hash {
+            return ctx.engine.report(ctx.who, req).ok();
+        }
+    }
+    None
+}
+
+/// How many revisions below the produced one a replayed pin may lie.
+const PIN_SEARCH: usize = 4;
+/// Upper bound on pin combinations tried for one replay.
+const MAX_PIN_COMBOS: usize = 256;
+
+/// Refuses agent-supplied text (any string anywhere in an argument, keys
+/// included) that holds control characters other than tab, line feed and
+/// carriage return: they would end up in records, prompts and the board.
+fn control_chars(path: &str, v: &Value) -> Result<(), ToolError> {
+    let bad = |s: &str| {
+        s.chars()
+            .any(|c| c.is_control() && !matches!(c, '\t' | '\n' | '\r'))
+    };
+    match v {
+        Value::String(s) if bad(s) => Err(bad_args(format!(
+            "argument {path} contains control characters (only tab and line breaks are allowed)"
+        ))),
+        Value::Array(xs) => {
+            for (i, x) in xs.iter().enumerate() {
+                control_chars(&format!("{path}[{i}]"), x)?;
+            }
+            Ok(())
+        }
+        Value::Object(m) => {
+            for (k, x) in m {
+                if bad(k) {
+                    return Err(bad_args(format!(
+                        "argument {path} has a key with control characters"
+                    )));
+                }
+                control_chars(&format!("{path}.{k}"), x)?;
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
 }
 
 /// Wraps an error's details as `{request_id, details?}`.

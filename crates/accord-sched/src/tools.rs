@@ -133,8 +133,8 @@ pub const SUBMIT_OUTPUT: ToolSpec = ToolSpec {
 /// Asks for data the plan does not give this phase (`interface.request`).
 pub const REQUEST_INTERFACE: ToolSpec = ToolSpec {
     name: "accord_request_interface",
-    args: "{kind: field|talk_to, from_phase, name, field{type, required, description, ...}, target, when: anytime|no_accord, why, without_it, blocks: nothing|part|result, part}",
-    purpose: "returns a ticket at once (blocks: what the outcome blocks for you — nothing, part or result, the default); asks for an input your phase does not receive: kind field asks earlier phase from_phase to publish field name (field: its type spec); kind talk_to asks to consult target (a phase id or human; from_phase may name the phase instead); why: what you need it for; without_it: what you would do without it. It is refused at once when the plan cannot take it; if the value is already available the result names the input path to read; otherwise the user decides and you receive the outcome in your next prompt or checkin",
+    args: "{kind: field|talk_to, from_phase, name, field{type, required, description, ...}, target, when: anytime|no_accord, max, why, without_it, blocks: nothing|part|result, part}",
+    purpose: "returns a ticket at once (blocks: what the outcome blocks for you — nothing, part or result, the default); asks for an input your phase does not receive: kind field asks earlier phase from_phase to publish field name (field: its type spec); kind talk_to asks to consult target (a phase id or human; from_phase may name the phase instead; max: how many consultations you need at most, omit for no bound); why: what you need it for; without_it: what you would do without it. It is refused at once when the plan cannot take it; if the value is already available the result names the input path to read; otherwise the user decides and you receive the outcome in your next prompt or checkin",
 };
 
 /// supply → `field.supply`.
