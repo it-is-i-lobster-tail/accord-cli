@@ -183,7 +183,7 @@ impl Wtx<'_, '_> {
         let checker = crate::plan::is_checker(kind);
         let agent = crate::plan::phase_agent(ph, checker)?;
         Some(Role {
-            per: kind.persona(),
+            per: crate::plan::job_persona(kind, ph)?,
             agent: agent.name.clone(),
             profile: agent.profile.clone(),
             phase: Some((ph.id.clone(), checker)),

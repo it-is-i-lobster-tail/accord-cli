@@ -1,0 +1,1162 @@
+//! Typed data (docs/PLANS.md "Typed inputs and outputs", "When a human is
+//! needed", "Interface requests"): declared outputs validated on submit,
+//! built-in published fields filled by the service, inputs resolved per
+//! phase, `human.when`, and interface requests with their four answers and
+//! supply jobs.
+
+mod common;
+
+use accord_core::ops::{FieldSupply, InterfaceRequest, OutputSubmit, TaskSubmit};
+use accord_core::record::{Answer, Escalation, ObjectiveState, QuestionState};
+use accord_core::{Code, Error, Job, JobKind, Op, Persona};
+use common::*;
+use serde_json::{Value, json};
+
+// ---------------------------------------------------------------- plans
+
+const AGENTS: &str = "agents:
+  architect: {profile: claude}
+  challenger: {profile: [claude, codex]}
+  implementer: {profile: [claude, codex]}
+  reviewer: {profile: [claude, codex]}
+  tester: {profile: [claude, codex]}
+  security: {profile: claude}
+  writer: {profile: claude}
+  checker: {profile: [claude, codex]}
+";
+
+const KINDS: &str = "kinds:
+  threat-model:
+    description: Threat model for the change.
+    produces: document
+    instructions: List assets, entry points and trust boundaries.
+  notes:
+    produces: document
+    instructions: Write release notes.
+";
+
+fn plan(name: &str, phases: &str) -> String {
+    format!(
+        "version: 1\nname: {name}\ndescription: typed data test\nacceptance: evidence\n{AGENTS}{KINDS}phases:\n{phases}"
+    )
+}
+
+const THREATS: &str = "  - id: threats
+    kind: threat-model
+    agent: security
+    outputs:
+      risk_level: {type: enum, values: [low, medium, high]}
+      breaking: {type: bool}
+      tracker: {type: url, required: false}
+";
+
+const IMPLEMENT: &str = "  - id: implement
+    kind: implement
+    agent: implementer
+    check: {agent: reviewer}
+    outputs:
+      migration_needed: {type: bool}
+";
+
+const VERIFY: &str = "  - id: verify
+    kind: verify
+    agent: tester
+";
+
+const NOTES: &str = "  - id: notes
+    kind: notes
+    agent: writer
+";
+
+fn typed_plan(h: &mut Harness, name: &str, phases: &str) {
+    h.add_plan(name, &plan(name, phases));
+}
+
+// ---------------------------------------------------------------- helpers
+
+fn phase_of(j: &Job) -> String {
+    job_input(j)["phase"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned()
+}
+
+fn output(phase: &str, data: Option<Value>) -> accord_core::Change {
+    ch(
+        Op::OutputSubmit,
+        &OutputSubmit {
+            phase: String::new(),
+            title: format!("{phase} document"),
+            summary: "s".into(),
+            body: "b".into(),
+            data,
+        },
+    )
+}
+
+/// The author of a document phase submits `data` (per phase id).
+fn author_data(data: impl Fn(&str) -> Value + 'static) -> Behavior {
+    Box::new(move |_h: &mut Harness, j: &Job| {
+        let phase = phase_of(j);
+        vec![output(&phase, Some(data(&phase)))]
+    })
+}
+
+/// The implementer submits `data` with its task.
+fn implement_data(data: Value) -> Behavior {
+    Box::new(move |h: &mut Harness, j: &Job| {
+        h.commits += 1;
+        vec![ch_id(
+            Op::TaskSubmit,
+            &j.subject_id,
+            &TaskSubmit {
+                data: Some(data.clone()),
+                candidate_commit: format!("c{:04}", h.commits),
+                summary: "done".into(),
+                base_commit: "base0".into(),
+                branch: format!("accord/{}", j.subject_id),
+            },
+        )]
+    })
+}
+
+fn validation_problems(e: &Error) -> Vec<String> {
+    let d = e.details.clone().unwrap_or_default();
+    assert_eq!(d["kind"], "validation", "{e:?}");
+    d["problems"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .iter()
+        .map(|p| p["path"].as_str().unwrap_or_default().to_owned())
+        .collect()
+}
+
+/// Claims `j` and reports `changes` as its agent; the attempt stays open.
+fn report_in(
+    h: &mut Harness,
+    j: &Job,
+    changes: Vec<accord_core::Change>,
+) -> (Claimed, Result<accord_core::Receipt, Error>) {
+    let c = h.claim(&j.id);
+    let r = h.report_as(&c.who, changes);
+    (c, r)
+}
+
+fn request(kind: &str, from: &str, name: &str, field: Value) -> accord_core::Change {
+    ch(
+        Op::InterfaceRequest,
+        &InterfaceRequest {
+            kind: kind.into(),
+            from_phase: from.into(),
+            name: name.into(),
+            field: if field.is_null() { None } else { Some(field) },
+            why: "I need it to pick the endpoint".into(),
+            without_it: "guess the default".into(),
+            ..Default::default()
+        },
+    )
+}
+
+fn interface_questions(h: &Harness) -> Vec<accord_board::Question> {
+    h.board()
+        .questions()
+        .iter()
+        .filter(|q| q.data.escalation == Some(Escalation::InterfaceRequest))
+        .cloned()
+        .collect()
+}
+
+fn answer_key(key: &str) -> Answer {
+    Answer {
+        option_key: key.into(),
+        ..Default::default()
+    }
+}
+
+fn kinds_of(h: &Harness) -> Vec<JobKind> {
+    h.jobs_in(None).iter().map(|j| j.kind).collect()
+}
+
+fn good_threats(_: &str) -> Value {
+    json!({"risk_level": "low", "breaking": false})
+}
+
+// ---------------------------------------------------------------- outputs
+
+#[test]
+fn invalid_data_is_refused_with_every_problem_then_accepted() {
+    let mut h = Harness::new("typed_invalid_data");
+    typed_plan(&mut h, "typed", &format!("{THREATS}{IMPLEMENT}{VERIFY}"));
+    h.create_with(vec![], Some("typed"), None, None)
+        .expect("create");
+    let j = h.run_until(JobKind::Custom);
+    let (c, r) = report_in(
+        &mut h,
+        &j,
+        vec![output(
+            "threats",
+            Some(json!({"breaking": "yes", "tracker": "ftp://x", "extra": 1})),
+        )],
+    );
+    let e = want_code(r, Code::Invalid);
+    let paths = validation_problems(&e);
+    for p in [
+        "data.risk_level",
+        "data.breaking",
+        "data.tracker",
+        "data.extra",
+    ] {
+        assert!(paths.iter().any(|x| x == p), "{p} in {paths:?}");
+    }
+    // Nothing changed: no document, no published data.
+    assert!(h.board().output_for_phase("threats").is_none());
+    assert!(h.board().published_for("threats").is_none());
+    // A corrected call in the same attempt is accepted.
+    h.report_as(
+        &c.who,
+        vec![output(
+            "threats",
+            Some(json!({"risk_level": "medium", "breaking": true})),
+        )],
+    )
+    .expect("corrected");
+    h.finish(&c, accord_engine::OutcomeKind::Succeeded, "", "");
+    let b = h.board();
+    let phase = b
+        .plan()
+        .and_then(|p| p.phase_by_id("threats"))
+        .cloned()
+        .expect("phase");
+    let published = b.phase_published(&phase);
+    assert_eq!(published["risk_level"], "medium");
+    assert_eq!(published["breaking"], true);
+    assert_eq!(published["title"], "threats document");
+    assert!(
+        published.get("tracker").is_none(),
+        "optional missing omitted"
+    );
+}
+
+#[test]
+fn required_outputs_without_data_are_refused() {
+    let mut h = Harness::new("typed_missing_data");
+    typed_plan(&mut h, "typed", &format!("{THREATS}{IMPLEMENT}{VERIFY}"));
+    h.create_with(vec![], Some("typed"), None, None)
+        .expect("create");
+    let j = h.run_until(JobKind::Custom);
+    let (_c, r) = report_in(&mut h, &j, vec![output("threats", None)]);
+    let e = want_code(r, Code::Invalid);
+    let paths = validation_problems(&e);
+    assert!(paths.iter().any(|p| p == "data.risk_level"), "{paths:?}");
+    assert!(paths.iter().any(|p| p == "data.breaking"), "{paths:?}");
+}
+
+#[test]
+fn service_fields_cannot_be_forged() {
+    let mut h = Harness::new("typed_forged");
+    typed_plan(&mut h, "typed", &format!("{IMPLEMENT}{VERIFY}"));
+    h.create_with(vec![], Some("typed"), None, None)
+        .expect("create");
+    let j = h.run_until(JobKind::Implement);
+    h.inspector.set_task(
+        &h.obj.clone(),
+        &j.subject_id,
+        accord_core::ObservedCommit {
+            base: "base0".into(),
+            head: "c0001".into(),
+            branch: "accord/t".into(),
+        },
+    );
+    let forged = ch_id(
+        Op::TaskSubmit,
+        &j.subject_id,
+        &TaskSubmit {
+            data: Some(json!({"migration_needed": true, "branch": "main", "head": "abcdef1"})),
+            summary: "done".into(),
+            ..Default::default()
+        },
+    );
+    let (_c, r) = report_in(&mut h, &j, vec![forged]);
+    let e = want_code(r, Code::Invalid);
+    let paths = validation_problems(&e);
+    assert!(paths.iter().any(|p| p == "data.branch"), "{paths:?}");
+    assert!(paths.iter().any(|p| p == "data.head"), "{paths:?}");
+}
+
+#[test]
+fn per_task_outputs_and_builtin_fields_for_a_full_run() {
+    let mut h = Harness::new("typed_full_run");
+    h.add_full_variant("typedfull", |y| {
+        y.replace(
+            "  - id: implement\n    kind: implement\n",
+            "  - id: implement\n    kind: implement\n    outputs:\n      migration_needed: {type: bool}\n",
+        )
+    });
+    h.plan_fn = Some(|_h| {
+        vec![
+            accord_core::ops::PlanTask {
+                key: "a".into(),
+                title: "Task A".into(),
+                description: "d".into(),
+                criteria: Vec::new(),
+                deps: Vec::new(),
+                tests: String::new(),
+            },
+            accord_core::ops::PlanTask {
+                key: "b".into(),
+                title: "Task B".into(),
+                description: "d".into(),
+                criteria: Vec::new(),
+                deps: Vec::new(),
+                tests: String::new(),
+            },
+        ]
+    });
+    h.on.insert(
+        JobKind::Implement,
+        implement_data(json!({"migration_needed": true})),
+    );
+    h.inspector.set_changed_files("c0001", &["src/a.rs"]);
+    h.inspector
+        .set_changed_files("c0002", &["src/b.rs", "README.md"]);
+    let crits = vec![crit("exports CSV", true)];
+    h.create_with(crits, Some("typedfull"), None, None)
+        .expect("create");
+    // Every criterion needs a task: cover it with task a.
+    let ids = h.crit_ids();
+    h.plan_fn = None;
+    let ids2 = ids.clone();
+    h.on.insert(
+        JobKind::Plan,
+        Box::new(move |_h: &mut Harness, _j: &Job| {
+            vec![ch(
+                Op::PlanPropose,
+                &accord_core::ops::PlanPropose {
+                    data: None,
+                    tasks: vec![
+                        accord_core::ops::PlanTask {
+                            key: "a".into(),
+                            title: "Task A".into(),
+                            description: "d".into(),
+                            criteria: ids2.clone(),
+                            deps: Vec::new(),
+                            tests: String::new(),
+                        },
+                        accord_core::ops::PlanTask {
+                            key: "b".into(),
+                            title: "Task B".into(),
+                            description: "d".into(),
+                            criteria: Vec::new(),
+                            deps: vec!["a".into()],
+                            tests: String::new(),
+                        },
+                    ],
+                },
+            )]
+        }),
+    );
+    h.run_all();
+    assert_eq!(
+        h.obj_state().0,
+        ObjectiveState::Completed,
+        "{:?}",
+        h.open_questions()
+    );
+    let b = h.board();
+    let plan = b.plan().cloned().expect("plan");
+    let imp = plan.phase_by_id("implement").expect("implement");
+    let p = b.phase_published(imp);
+    let tasks = p["tasks"].as_object().expect("tasks map");
+    assert_eq!(tasks.len(), 2, "{p}");
+    let mut files: Vec<Value> = Vec::new();
+    for (id, t) in tasks {
+        let task = b.task_by_id(id).expect("task");
+        assert_eq!(t["migration_needed"], true, "{t}");
+        assert_eq!(t["head"], task.data.candidate_commit.as_str(), "{t}");
+        assert_eq!(t["branch"], format!("accord/{id}"), "{t}");
+        assert_eq!(t["base"], "base0", "{t}");
+        assert!(t["worktree"].as_str().is_some_and(|w| !w.is_empty()), "{t}");
+        files.push(t["files"].clone());
+    }
+    assert!(files.contains(&json!(["src/a.rs"])), "{files:?}");
+    assert!(
+        files.contains(&json!(["src/b.rs", "README.md"])),
+        "{files:?}"
+    );
+    // The field of one task: {task id: value}.
+    let f = b.published_field(imp, "migration_needed").expect("field");
+    assert_eq!(f.as_object().map(|m| m.len()), Some(2));
+    // Integrate: branch, head, merged.
+    let int = plan
+        .phases
+        .iter()
+        .find(|p| p.kind.builtin() == Some(accord_plan::PhaseKind::Integrate));
+    if let Some(int) = int {
+        let ip = b.phase_published(int);
+        let cand = b.current_candidate().expect("candidate");
+        assert_eq!(ip["head"], cand.data.commit.as_str(), "{ip}");
+        assert_eq!(ip["merged"].as_array().map(Vec::len), Some(2), "{ip}");
+    }
+    // Verify: per criterion result / command / exit_code.
+    let ver = plan.phase_by_id("verify").expect("verify");
+    let vp = b.phase_published(ver);
+    let cr = &vp["criteria"][&ids[0]];
+    assert_eq!(cr["result"], "pass", "{vp}");
+    assert_eq!(cr["exit_code"], 0, "{vp}");
+    assert!(
+        cr["command"].as_str().is_some_and(|c| !c.is_empty()),
+        "{vp}"
+    );
+    // Research / design / breakdown publish their records.
+    let all = b.all_published();
+    assert!(all["research"]["brief"]["summary"].is_string(), "{all}");
+    assert!(all["design"]["baseline"]["sections"].is_array(), "{all}");
+    assert_eq!(all["breakdown"]["tasks"].as_array().map(Vec::len), Some(2));
+}
+
+#[test]
+fn deferred_checks_refuse_missing_files_and_unknown_commits() {
+    let mut h = Harness::new("typed_deferred");
+    typed_plan(
+        &mut h,
+        "deferred",
+        &format!(
+            "  - id: threats
+    kind: threat-model
+    agent: security
+    outputs:
+      entry: {{type: file-path, exists: true}}
+      fixed_in: {{type: commit}}
+{IMPLEMENT}{VERIFY}"
+        ),
+    );
+    h.inspector.add_file("src/main.rs");
+    h.inspector.add_commit("abcdef1");
+    h.create_with(vec![], Some("deferred"), None, None)
+        .expect("create");
+    let j = h.run_until(JobKind::Custom);
+    let (c, r) = report_in(
+        &mut h,
+        &j,
+        vec![output(
+            "threats",
+            Some(json!({"entry": "src/missing.rs", "fixed_in": "1234567"})),
+        )],
+    );
+    let e = want_code(r, Code::Invalid);
+    let paths = validation_problems(&e);
+    assert!(paths.iter().any(|p| p == "data.entry"), "{paths:?}");
+    assert!(paths.iter().any(|p| p == "data.fixed_in"), "{paths:?}");
+    // Malformed values are refused before the repository is consulted.
+    let r = h.report_as(
+        &c.who,
+        vec![output(
+            "threats",
+            Some(json!({"entry": "../etc/passwd", "fixed_in": "xyz"})),
+        )],
+    );
+    let paths = validation_problems(&want_code(r, Code::Invalid));
+    assert_eq!(paths.len(), 2, "{paths:?}");
+    h.report_as(
+        &c.who,
+        vec![output(
+            "threats",
+            Some(json!({"entry": "src/main.rs", "fixed_in": "abcdef1"})),
+        )],
+    )
+    .expect("existing file and commit");
+}
+
+// ---------------------------------------------------------------- inputs
+
+#[test]
+fn inputs_resolve_phase_field_skipped_and_optional() {
+    let mut h = Harness::new("typed_inputs");
+    typed_plan(
+        &mut h,
+        "inputs",
+        &format!(
+            "{THREATS}  - id: notes
+    kind: notes
+    agent: writer
+    optional: true
+  - id: implement
+    kind: implement
+    agent: implementer
+    check: {{agent: reviewer}}
+    inputs: [objective, criteria, threats.risk_level, notes]
+{VERIFY}"
+        ),
+    );
+    h.on.insert(JobKind::Custom, author_data(good_threats));
+    h.create_with(vec![], Some("inputs"), None, Some(vec!["notes".into()]))
+        .expect("create");
+    let j = h.run_until(JobKind::Implement);
+    let b = h.board();
+    let plan = b.plan().cloned().expect("plan");
+    let imp = plan.phase_by_id("implement").expect("implement");
+    let inputs = b.job_inputs(Some(imp), false);
+    assert_eq!(
+        inputs.value,
+        json!({"threats": {"risk_level": "low"}}),
+        "{inputs:?}"
+    );
+    assert!(
+        inputs
+            .notes
+            .iter()
+            .any(|n| n.contains("notes") && n.contains("skipped")),
+        "{inputs:?}"
+    );
+    // The checker of implement has no explicit inputs: everything earlier.
+    let rev = b.job_inputs(Some(imp), true);
+    assert_eq!(rev.value["threats"]["risk_level"], "low", "{rev:?}");
+    assert_eq!(rev.value["threats"]["breaking"], false, "{rev:?}");
+    assert!(
+        rev.value["threats"].get("tracker").is_none(),
+        "optional missing omitted"
+    );
+    assert_eq!(rev.value["threats"]["title"], "threats document");
+    assert_eq!(phase_of(&j), "");
+}
+
+// ---------------------------------------------------------------- human.when
+
+fn when_plan(cond: &str) -> String {
+    format!(
+        "  - id: threats
+    kind: threat-model
+    agent: security
+    outputs:
+      risk_level: {{type: enum, values: [low, medium, high]}}
+      breaking: {{type: bool}}
+    human:
+      approve: when
+      when:
+        - {cond}
+{IMPLEMENT}{VERIFY}"
+    )
+}
+
+fn approval_questions(h: &Harness) -> usize {
+    h.open_questions()
+        .iter()
+        .filter(|q| q.data.escalation == Some(Escalation::PhaseApproval))
+        .count()
+}
+
+#[test]
+fn human_when_by_output_value() {
+    for (risk, gated) in [("high", true), ("low", false)] {
+        let mut h = Harness::new(&format!("typed_when_output_{risk}"));
+        typed_plan(&mut h, "when", &when_plan("output: {risk_level: [high]}"));
+        let r = risk.to_owned();
+        h.on.insert(
+            JobKind::Custom,
+            author_data(move |_| json!({"risk_level": r, "breaking": false})),
+        );
+        h.on.insert(
+            JobKind::Implement,
+            implement_data(json!({"migration_needed": false})),
+        );
+        h.create_with(vec![], Some("when"), None, None)
+            .expect("create");
+        h.run_all();
+        assert_eq!(approval_questions(&h), usize::from(gated), "{risk}");
+        if gated {
+            assert_eq!(h.obj_state().0, ObjectiveState::WaitingInput);
+            let qid = h.open_questions()[0].rec.id.clone();
+            h.answer(&qid, answer_key(accord_board::OPT_APPROVE));
+            h.run_all();
+        }
+        assert_eq!(h.obj_state().0, ObjectiveState::Completed, "{risk}");
+    }
+}
+
+#[test]
+fn human_when_by_difficulty() {
+    for (difficulty, gated) in [("large", true), ("small", false)] {
+        let mut h = Harness::new(&format!("typed_when_difficulty_{difficulty}"));
+        typed_plan(&mut h, "when", &when_plan("difficulty: [large]"));
+        h.on.insert(JobKind::Custom, author_data(good_threats));
+        h.on.insert(
+            JobKind::Implement,
+            implement_data(json!({"migration_needed": false})),
+        );
+        h.create_with(vec![], Some("when"), Some(difficulty), None)
+            .expect("create");
+        h.run_all();
+        assert_eq!(approval_questions(&h), usize::from(gated), "{difficulty}");
+    }
+}
+
+#[test]
+fn human_when_by_rounds_over() {
+    for (challenges, gated) in [(2usize, true), (0, false)] {
+        let mut h = Harness::new(&format!("typed_when_rounds_{challenges}"));
+        let phases = format!(
+            "  - id: threats
+    kind: threat-model
+    agent: security
+    check: {{agent: checker, max_rounds: 5}}
+    human:
+      approve: when
+      when:
+        - rounds_over: 2
+{IMPLEMENT}{VERIFY}"
+        );
+        typed_plan(&mut h, "rounds", &phases);
+        let mut n = 0;
+        h.on.insert(
+            JobKind::CustomCheck,
+            Box::new(move |h: &mut Harness, j: &Job| {
+                n += 1;
+                if n <= challenges {
+                    vec![challenge_change(h, &j.subject_id, "", "not yet")]
+                } else {
+                    vec![approve_change(h, &j.subject_id, "")]
+                }
+            }),
+        );
+        h.on.insert(
+            JobKind::Implement,
+            implement_data(json!({"migration_needed": false})),
+        );
+        h.create_with(vec![], Some("rounds"), None, None)
+            .expect("create");
+        h.run_all();
+        assert_eq!(approval_questions(&h), usize::from(gated), "{challenges}");
+    }
+}
+
+#[test]
+fn old_human_approve_true_still_gates() {
+    let mut h = Harness::new("typed_old_approve");
+    typed_plan(
+        &mut h,
+        "old",
+        &format!(
+            "  - id: notes
+    kind: notes
+    agent: writer
+    human: {{approve: true}}
+{IMPLEMENT}{VERIFY}"
+        ),
+    );
+    h.on.insert(
+        JobKind::Implement,
+        implement_data(json!({"migration_needed": false})),
+    );
+    h.create_with(vec![], Some("old"), None, None)
+        .expect("create");
+    h.run_all();
+    assert_eq!(approval_questions(&h), 1);
+}
+
+// ---------------------------------------------------------------- interface requests
+
+/// threats (finished, no `api_url`) → notes (the asker) → implement → verify.
+fn ask_setup(name: &str, max: Option<u32>) -> (Harness, Job) {
+    let mut h = Harness::new(name);
+    let limit = max
+        .map(|m| format!("    max_interface_requests: {m}\n"))
+        .unwrap_or_default();
+    typed_plan(
+        &mut h,
+        "asks",
+        &format!("{THREATS}{NOTES}{limit}{IMPLEMENT}{VERIFY}"),
+    );
+    h.on.insert(
+        JobKind::Custom,
+        author_data(|p| {
+            if p == "threats" {
+                good_threats(p)
+            } else {
+                json!({"text": "release notes"})
+            }
+        }),
+    );
+    h.on.insert(
+        JobKind::Implement,
+        implement_data(json!({"migration_needed": false})),
+    );
+    h.create_with(vec![], Some("asks"), None, None)
+        .expect("create");
+    // Run threats; stop at the notes author.
+    loop {
+        let q = h.queued();
+        let j = q.first().cloned().expect("a job");
+        if j.kind == JobKind::Custom && phase_of(&j) == "notes" {
+            return (h, j);
+        }
+        h.run_job(&j).expect("run");
+    }
+}
+
+fn url_field() -> Value {
+    json!({"type": "url", "description": "where the API lives"})
+}
+
+#[test]
+fn interface_requests_the_plan_cannot_take_are_refused_without_asking() {
+    let (mut h, j) = ask_setup("typed_refused", None);
+    let (c, r) = report_in(
+        &mut h,
+        &j,
+        vec![request("field", "nope", "api_url", url_field())],
+    );
+    let paths = validation_problems(&want_code(r, Code::Invalid));
+    assert!(!paths.is_empty());
+    // A later phase cannot supply the asker.
+    let who = c.who.clone();
+    let r = h.report_as(
+        &who,
+        vec![request("field", "implement", "api_url", url_field())],
+    );
+    want_code(r, Code::Invalid);
+    // A type clash with a field the supplier already publishes.
+    let r = h.report_as(
+        &who,
+        vec![request(
+            "field",
+            "threats",
+            "risk_level",
+            json!({"type": "int"}),
+        )],
+    );
+    want_code(r, Code::Invalid);
+    assert!(interface_questions(&h).is_empty(), "the user is not asked");
+}
+
+#[test]
+fn already_available_returns_the_path() {
+    let (mut h, j) = ask_setup("typed_available", None);
+    let (_c, r) = report_in(
+        &mut h,
+        &j,
+        vec![request(
+            "field",
+            "threats",
+            "risk_level",
+            json!({"type": "enum", "values": ["low", "medium", "high"]}),
+        )],
+    );
+    let e = want_code(r, Code::Invalid);
+    let d = e.details.expect("details");
+    assert_eq!(d["kind"], "already_available");
+    assert_eq!(d["path"], "inputs.threats.risk_level");
+    assert!(interface_questions(&h).is_empty());
+}
+
+/// Raises the `api_url` request from the notes author and finishes the
+/// attempt (the job waits for the outcome).
+fn raise(h: &mut Harness, j: &Job) -> String {
+    let (c, r) = report_in(
+        h,
+        j,
+        vec![request("field", "threats", "api_url", url_field())],
+    );
+    r.expect("request accepted");
+    h.finish(&c, accord_engine::OutcomeKind::Succeeded, "", "");
+    let qs = interface_questions(h);
+    assert_eq!(qs.len(), 1);
+    let q = &qs[0];
+    assert_eq!(q.state, QuestionState::Open);
+    assert!(q.data.context.contains("api_url"), "{}", q.data.context);
+    assert!(q.data.context.contains("```diff"), "{}", q.data.context);
+    let keys: Vec<&str> = q.data.options.iter().map(|o| o.key.as_str()).collect();
+    assert!(keys.contains(&"add") && keys.contains(&"answer") && keys.contains(&"decline"));
+    assert_eq!(h.obj_state().0, ObjectiveState::WaitingInput);
+    q.rec.id.clone()
+}
+
+#[test]
+fn add_for_this_objective_runs_a_supply_job_without_reopening() {
+    let (mut h, j) = ask_setup("typed_add_supply", None);
+    let threats_out = h
+        .board()
+        .output_for_phase("threats")
+        .cloned()
+        .expect("threats output");
+    let qid = raise(&mut h, &j);
+    let plans_before = h.board().decisions().len();
+    h.answer(&qid, answer_key("add"));
+    // The objective's plan has a new revision with the field.
+    let b = h.board();
+    assert!(b.decisions().len() > plans_before);
+    let plan = b.plan().cloned().expect("plan");
+    let threats = plan.phase_by_id("threats").expect("threats");
+    assert!(threats.outputs.declared.contains_key("api_url"));
+    assert_eq!(plan.amendments.len(), 1, "{:?}", plan.amendments);
+    // A supply job for the finished phase; the asker waits.
+    let q = h.queued();
+    assert_eq!(q.len(), 1, "{q:?}");
+    assert_eq!(q[0].kind, JobKind::Supply);
+    assert_eq!(job_input(&q[0])["name"], "api_url");
+    let asg = h.asg(&q[0].assignment_id);
+    assert_eq!(asg.persona, Persona::Author);
+    h.run_job(&q[0]).expect("supply");
+    // The phase was not reopened: same document revision, still approved.
+    let b = h.board();
+    let o = b.output_for_phase("threats").expect("output");
+    assert_eq!(o.rec.rev, threats_out.rec.rev);
+    assert!(b.output_approved(o));
+    let plan = b.plan().cloned().expect("plan");
+    let pubd = b.phase_published(plan.phase_by_id("threats").expect("threats"));
+    assert_eq!(pubd["api_url"], "https://example.com/x");
+    // The asker resumes and sees the field.
+    let q = h.queued();
+    assert_eq!(q.len(), 1, "{q:?}");
+    assert_eq!(phase_of(&q[0]), "notes");
+    let notes = plan.phase_by_id("notes").expect("notes");
+    assert_eq!(
+        b.job_inputs(Some(notes), false).value["threats"]["api_url"],
+        "https://example.com/x"
+    );
+    h.run_all();
+    assert_eq!(h.obj_state().0, ObjectiveState::Completed);
+    assert_eq!(
+        kinds_of(&h)
+            .iter()
+            .filter(|k| **k == JobKind::Supply)
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn supply_is_validated_against_the_field() {
+    let (mut h, j) = ask_setup("typed_supply_invalid", None);
+    let qid = raise(&mut h, &j);
+    h.answer(&qid, answer_key("add"));
+    let sj = h.queued()[0].clone();
+    assert_eq!(sj.kind, JobKind::Supply);
+    let (c, r) = report_in(
+        &mut h,
+        &sj,
+        vec![ch(
+            Op::FieldSupply,
+            &FieldSupply {
+                name: "api_url".into(),
+                value: json!("not a url"),
+            },
+        )],
+    );
+    want_code(r, Code::Invalid);
+    let r = h.report_as(
+        &c.who,
+        vec![ch(
+            Op::FieldSupply,
+            &FieldSupply {
+                name: "other".into(),
+                value: json!("https://a.example"),
+            },
+        )],
+    );
+    assert!(r.is_err());
+    h.report_as(
+        &c.who,
+        vec![ch(
+            Op::FieldSupply,
+            &FieldSupply {
+                name: "api_url".into(),
+                value: json!("https://a.example"),
+            },
+        )],
+    )
+    .expect("valid supply");
+}
+
+#[test]
+fn answer_directly_delivers_the_value_without_a_plan_change() {
+    let (mut h, j) = ask_setup("typed_answer", None);
+    let qid = raise(&mut h, &j);
+    // A value of the wrong type is refused.
+    let bad = h.user(vec![ch_id(
+        Op::QuestionAnswer,
+        &qid,
+        &Answer {
+            option_key: "answer".into(),
+            value: Some(json!(42)),
+            ..Default::default()
+        },
+    )]);
+    assert!(bad.is_err());
+    h.answer(
+        &qid,
+        Answer {
+            option_key: "answer".into(),
+            text: "https://api.example.com".into(),
+            ..Default::default()
+        },
+    );
+    let b = h.board();
+    let plan = b.plan().cloned().expect("plan");
+    assert!(plan.amendments.is_empty());
+    assert!(
+        !plan
+            .phase_by_id("threats")
+            .expect("t")
+            .outputs
+            .declared
+            .contains_key("api_url")
+    );
+    let notes = plan.phase_by_id("notes").expect("notes");
+    assert_eq!(
+        b.job_inputs(Some(notes), false).value["threats"]["api_url"],
+        "https://api.example.com"
+    );
+    let q = h.queued();
+    assert_eq!(q.len(), 1);
+    assert_eq!(phase_of(&q[0]), "notes");
+    assert!(kinds_of(&h).iter().all(|k| *k != JobKind::Supply));
+}
+
+#[test]
+fn decline_is_final_and_a_repeat_is_refused_without_asking() {
+    let (mut h, j) = ask_setup("typed_decline", None);
+    let qid = raise(&mut h, &j);
+    h.answer(
+        &qid,
+        Answer {
+            option_key: "decline".into(),
+            text: "use the default endpoint".into(),
+            ..Default::default()
+        },
+    );
+    assert!(h.board().plan().expect("plan").amendments.is_empty());
+    let q = h.queued();
+    assert_eq!(q.len(), 1);
+    let (_c, r) = report_in(
+        &mut h,
+        &q[0],
+        vec![request("field", "threats", "api_url", url_field())],
+    );
+    let e = want_code(r, Code::Invalid);
+    assert!(e.message.contains("declined"), "{e}");
+    assert_eq!(interface_questions(&h).len(), 1, "not asked again");
+}
+
+#[test]
+fn add_and_save_goes_through_the_plan_source_and_new_objectives_see_it() {
+    let (mut h, j) = ask_setup("typed_save", None);
+    let qid = raise(&mut h, &j);
+    let q = h
+        .open_questions()
+        .into_iter()
+        .find(|q| q.rec.id == qid)
+        .expect("q");
+    assert!(q.data.options.iter().any(|o| o.key == "add_and_save"));
+    h.answer(&qid, answer_key("add_and_save"));
+    let src = h.plan_source();
+    let saved = src.saved();
+    assert_eq!(saved.len(), 1);
+    assert_eq!(saved[0].1.name, "asks");
+    assert!(saved[0].1.yaml.contains("api_url"));
+    assert!(
+        saved[0].1.message.contains(&h.obj),
+        "{}",
+        saved[0].1.message
+    );
+    assert_eq!(saved[0].1.actor, "user");
+    let ask = h
+        .board()
+        .interface_asks()
+        .into_iter()
+        .find(|(q, _)| q.rec.id == qid)
+        .map(|(_, a)| a)
+        .expect("ask");
+    assert_eq!(ask.outcome, "saved");
+    assert_eq!(ask.commit, saved[0].0);
+    // A new objective on the same plan has the field from the start.
+    let first = h.obj.clone();
+    h.create_with(vec![], Some("asks"), None, None)
+        .expect("second objective");
+    assert_ne!(h.obj, first);
+    let plan = h.board().plan().cloned().expect("plan");
+    assert!(
+        plan.phase_by_id("threats")
+            .expect("t")
+            .outputs
+            .declared
+            .contains_key("api_url")
+    );
+    assert!(plan.amendments.is_empty());
+}
+
+#[test]
+fn a_phase_cannot_ask_itself() {
+    let mut h = Harness::new("typed_self_ask");
+    typed_plan(
+        &mut h,
+        "selfask",
+        &format!(
+            "  - id: threats
+    kind: threat-model
+    agent: security
+    check: {{agent: checker, max_rounds: 3}}
+{IMPLEMENT}{VERIFY}"
+        ),
+    );
+    h.create_with(vec![], Some("selfask"), None, None)
+        .expect("create");
+    let j = h.run_until(JobKind::Custom);
+    h.run_job(&j).expect("threats author");
+    let cj = h.queued()[0].clone();
+    assert_eq!(cj.kind, JobKind::CustomCheck);
+    let (_c, r) = report_in(
+        &mut h,
+        &cj,
+        vec![request("field", "threats", "owner", json!({"type": "str"}))],
+    );
+    want_code(r, Code::Invalid);
+    assert!(interface_questions(&h).is_empty());
+}
+
+#[test]
+fn unfinished_supplier_publishes_the_field_as_a_required_output() {
+    let (mut h, j) = ask_setup("typed_unfinished", None);
+    let qid = raise(&mut h, &j);
+    // Before the user answers, a blocking finding reopens threats.
+    let f = accord_core::ops::FindingOpen {
+        title: "threat model misses the API".into(),
+        detail: "d".into(),
+        route: accord_core::record::Route::Interface,
+        severity: accord_core::record::Severity::Blocking,
+        criteria: Vec::new(),
+        task_id: String::new(),
+        phase: "threats".into(),
+    };
+    h.must_user(vec![ch(Op::FindingOpen, &f)]);
+    h.answer(&qid, answer_key("add"));
+    // No supply job: threats runs again and must publish api_url.
+    assert!(kinds_of(&h).iter().all(|k| *k != JobKind::Supply));
+    let plan = h.board().plan().cloned().expect("plan");
+    assert!(plan.phase_by_id("threats").expect("t").outputs.declared["api_url"].required);
+    let tj = h
+        .queued()
+        .into_iter()
+        .find(|j| phase_of(j) == "threats")
+        .expect("threats re-run");
+    let (c, r) = report_in(
+        &mut h,
+        &tj,
+        vec![output("threats", Some(good_threats("threats")))],
+    );
+    let paths = validation_problems(&want_code(r, Code::Invalid));
+    assert_eq!(paths, vec!["data.api_url".to_owned()]);
+    h.report_as(
+        &c.who,
+        vec![output(
+            "threats",
+            Some(json!({"risk_level": "low", "breaking": false, "api_url": "https://api.example.com"})),
+        )],
+    )
+    .expect("with the field");
+    h.finish(&c, accord_engine::OutcomeKind::Succeeded, "", "");
+    h.run_all();
+    assert_eq!(
+        h.obj_state().0,
+        ObjectiveState::Completed,
+        "{:?}",
+        h.open_questions()
+    );
+    let b = h.board();
+    let plan = b.plan().cloned().expect("plan");
+    let notes = plan.phase_by_id("notes").expect("notes");
+    assert_eq!(
+        b.job_inputs(Some(notes), false).value["threats"]["api_url"],
+        "https://api.example.com"
+    );
+}
+
+#[test]
+fn the_bound_counts_requests_that_reached_the_user() {
+    let (mut h, j) = ask_setup("typed_bound", Some(1));
+    let qid = raise(&mut h, &j);
+    h.answer(
+        &qid,
+        Answer {
+            option_key: "decline".into(),
+            ..Default::default()
+        },
+    );
+    let q = h.queued()[0].clone();
+    let (_c, r) = report_in(
+        &mut h,
+        &q,
+        vec![request("field", "threats", "owner", json!({"type": "str"}))],
+    );
+    let e = want_code(r, Code::Invalid);
+    assert!(e.message.contains("interface request"), "{e}");
+    assert_eq!(interface_questions(&h).len(), 1);
+}
+
+#[test]
+fn max_zero_turns_the_tool_off() {
+    let (mut h, j) = ask_setup("typed_max0", Some(0));
+    let (_c, r) = report_in(
+        &mut h,
+        &j,
+        vec![request("field", "threats", "api_url", url_field())],
+    );
+    want_code(r, Code::Forbidden);
+    let b = h.board();
+    let plan = b.plan().cloned().expect("plan");
+    use accord_engine::permission::{allowed_ops_in_plan, interface_requests_off};
+    assert!(interface_requests_off(
+        Some(&plan),
+        JobKind::Custom,
+        Some("notes")
+    ));
+    assert!(!interface_requests_off(
+        Some(&plan),
+        JobKind::Custom,
+        Some("threats")
+    ));
+    let ops = allowed_ops_in_plan(Some(&plan), Persona::Author, JobKind::Custom, Some("notes"));
+    assert!(!ops.contains(&Op::InterfaceRequest), "{ops:?}");
+    let ops = allowed_ops_in_plan(
+        Some(&plan),
+        Persona::Author,
+        JobKind::Custom,
+        Some("threats"),
+    );
+    assert!(ops.contains(&Op::InterfaceRequest), "{ops:?}");
+    // The checker of a phase gets the tool too (unless turned off).
+    let ops = allowed_ops_in_plan(
+        Some(&plan),
+        Persona::Reviewer,
+        JobKind::Review,
+        Some("implement"),
+    );
+    assert!(ops.contains(&Op::InterfaceRequest), "{ops:?}");
+}
+
+#[test]
+fn talk_to_requests_amend_the_plan() {
+    let (mut h, j) = ask_setup("typed_talk_to", None);
+    let (c, r) = report_in(
+        &mut h,
+        &j,
+        vec![request("talk_to", "threats", "", Value::Null)],
+    );
+    r.expect("talk_to request");
+    h.finish(&c, accord_engine::OutcomeKind::Succeeded, "", "");
+    let qs = interface_questions(&h);
+    assert_eq!(qs.len(), 1);
+    let qid = qs[0].rec.id.clone();
+    h.answer(&qid, answer_key("add"));
+    let plan = h.board().plan().cloned().expect("plan");
+    let notes = plan.phase_by_id("notes").expect("notes");
+    assert!(
+        notes
+            .talk_to
+            .iter()
+            .any(|t| t.target == accord_plan::TalkTarget::Phase("threats".into())),
+        "{:?}",
+        notes.talk_to
+    );
+    assert!(kinds_of(&h).iter().all(|k| *k != JobKind::Supply));
+}

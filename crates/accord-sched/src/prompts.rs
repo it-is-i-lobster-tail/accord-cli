@@ -35,6 +35,7 @@ pub(crate) fn build(jc: &JobContext<'_>) -> (String, String) {
         JobKind::Select => select(jc),
         JobKind::Custom => custom(jc),
         JobKind::CustomCheck => custom_check(jc),
+        JobKind::Supply => supply(jc),
     };
     (system_prompt(jc), prompt)
 }
@@ -156,7 +157,7 @@ fn tool_line(b: &mut String, t: &ToolSpec) {
 }
 
 /// How the worker reports: the Accord MCP tools, in order.
-fn reporting_contract(kind: JobKind, questions_forbidden: bool) -> String {
+fn reporting_contract(kind: JobKind, questions_forbidden: bool, interface_off: bool) -> String {
     let mut b = String::new();
     let _ = writeln!(
         b,
@@ -174,6 +175,7 @@ fn reporting_contract(kind: JobKind, questions_forbidden: bool) -> String {
     let anytime: Vec<&ToolSpec> = tools::anytime_tools(kind)
         .iter()
         .filter(|t| !(questions_forbidden && t.name == tools::ASK_QUESTION.name))
+        .filter(|t| !(interface_off && t.name == tools::REQUEST_INTERFACE.name))
         .collect();
     if anytime.is_empty() {
         b.push_str("2. There are no other tools for this job.\n");
@@ -286,7 +288,11 @@ fn system_prompt(jc: &JobContext<'_>) -> String {
         }
     }
     let _ = write!(b, "\n{TRUST_BOUNDARY}\n\n");
-    b.push_str(&reporting_contract(kind, x.questions_forbidden));
+    b.push_str(&reporting_contract(
+        kind,
+        x.questions_forbidden,
+        x.interface_off,
+    ));
     b
 }
 
@@ -722,9 +728,163 @@ impl P {
     fn finish(mut self, jc: &JobContext<'_>) -> String {
         self.custom_documents(jc);
         self.handoff_extras(jc);
+        self.typed_inputs(jc);
+        self.interface_outcomes(jc);
+        self.declared_outputs(jc);
         self.workspace(jc);
         self.extras(jc);
         self.0
+    }
+}
+
+impl P {
+    /// The phase's resolved inputs: one section per source phase and the
+    /// whole as one JSON object `inputs` (what `accord_checkin` returns).
+    fn typed_inputs(&mut self, jc: &JobContext<'_>) {
+        let Some(phase) = jc.extras.phase.as_ref() else {
+            return;
+        };
+        if jc.job.kind == JobKind::Supply {
+            return;
+        }
+        let inputs = jc
+            .board
+            .job_inputs(Some(phase), crate::planned::is_checker(jc.job.kind));
+        let empty = inputs.value.as_object().is_none_or(|m| m.is_empty());
+        if empty && inputs.notes.is_empty() {
+            return;
+        }
+        self.section("Inputs");
+        self.line(
+            "What earlier phases published for you (`<phase>` is everything a phase published, \
+             `<phase>.<field>` one field). Missing optional values are omitted. `accord_checkin` returns the same \
+             object as `inputs`, re-read at each call, so values that arrive later show up there.",
+        );
+        if let Some(m) = inputs.value.as_object() {
+            for (id, v) in m {
+                let keys: Vec<&str> = v
+                    .as_object()
+                    .map(|o| o.keys().map(String::as_str).collect())
+                    .unwrap_or_default();
+                if keys.is_empty() {
+                    self.line(format!("- {id}"));
+                } else {
+                    self.line(format!("- {id}: {}", keys.join(", ")));
+                }
+            }
+        }
+        for n in &inputs.notes {
+            self.line(format!("- note: {n}"));
+        }
+        let s = serde_json::to_string_pretty(&serde_json::json!({ "inputs": inputs.value }))
+            .unwrap_or_default();
+        self.line(format!("\n```json\n{s}\n```"));
+    }
+
+    /// What became of this phase's interface requests.
+    fn interface_outcomes(&mut self, jc: &JobContext<'_>) {
+        let Some(phase) = jc.extras.phase.as_ref() else {
+            return;
+        };
+        if jc.job.kind == JobKind::Supply {
+            return;
+        }
+        let mut lines = Vec::new();
+        for (q, a) in jc.board.interface_asks() {
+            if a.asker_phase != phase.id {
+                continue;
+            }
+            let target = match a.field_target() {
+                Some((from, name)) => format!("field {from}.{name}"),
+                None => match &a.request {
+                    accord_plan::InterfaceRequest::TalkTo {
+                        target: accord_plan::TalkTarget::Phase(t),
+                        ..
+                    } => format!("talking to phase {t}"),
+                    _ => "talking to the user".to_owned(),
+                },
+            };
+            let text = q
+                .data
+                .answer
+                .as_ref()
+                .map(|x| x.text.trim().to_owned())
+                .unwrap_or_default();
+            let line = match a.outcome.as_str() {
+                "" => format!("- {}: {target} — waiting for the user", q.rec.id),
+                "added" | "saved" => {
+                    let mut l = format!("- {}: {target} — added to the plan", q.rec.id);
+                    if let Some((from, name)) = a.field_target() {
+                        if a.supply_pending() {
+                            l.push_str("; the value is being supplied");
+                        } else {
+                            let _ = write!(l, "; read it as inputs.{from}.{name}");
+                        }
+                    }
+                    l
+                }
+                "answered" => match a.field_target() {
+                    Some((from, name)) => format!(
+                        "- {}: {target} — the user answered directly; read it as inputs.{from}.{name}",
+                        q.rec.id
+                    ),
+                    None => format!("- {}: {target} — the user answered: {text}", q.rec.id),
+                },
+                _ => {
+                    let mut l = format!(
+                        "- {}: {target} — declined; do not ask again, proceed without it",
+                        q.rec.id
+                    );
+                    if !text.is_empty() {
+                        let _ = write!(l, " (the user wrote: {text})");
+                    }
+                    l
+                }
+            };
+            lines.push(line);
+        }
+        if lines.is_empty() {
+            return;
+        }
+        self.section("Your interface requests");
+        for l in lines {
+            self.line(l);
+        }
+    }
+
+    /// The outputs the phase declares, which the terminal call must carry
+    /// in `data`.
+    fn declared_outputs(&mut self, jc: &JobContext<'_>) {
+        let Some(phase) = jc.extras.phase.as_ref() else {
+            return;
+        };
+        if crate::planned::is_checker(jc.job.kind)
+            || matches!(jc.job.kind, JobKind::Supply | JobKind::Select)
+            || phase.outputs.declared.is_empty()
+        {
+            return;
+        }
+        self.section("Outputs you must publish");
+        let scope = if phase.outputs.scope == accord_plan::OutputScope::Task {
+            "for your task"
+        } else {
+            "for the phase"
+        };
+        self.line(format!(
+            "Pass these in the `data` object of your terminal call ({scope}). Required fields must be present, \
+             unknown fields are refused, and every value must match its type. Fields the service fills itself \
+             ({}) must not be passed.",
+            phase
+                .outputs
+                .builtin
+                .fields
+                .keys()
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+        let spec = serde_json::to_string_pretty(&phase.outputs.declared).unwrap_or_default();
+        self.line(format!("```json\n{spec}\n```"));
     }
 }
 
@@ -1268,6 +1428,51 @@ fn custom_check(jc: &JobContext<'_>) -> String {
     }
     b.user_answers(jc, "", &jc.active_criterion_ids(), false);
     b.finish(jc)
+}
+
+/// A supply job publishes one field of a finished phase that an interface
+/// request added to the plan.
+fn supply(jc: &JobContext<'_>) -> String {
+    let mut b = P::new(jc);
+    let input = jc.job.input.clone().unwrap_or_default();
+    let s = |k: &str| {
+        input
+            .get(k)
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_owned()
+    };
+    let (phase, name) = (s(accord_engine::plan::PHASE_INPUT), s("name"));
+    b.task(&format!(
+        "Your phase {phase} has finished, but phase {} needs one more value from it: the field `{name}`. Work out \
+         the value from the repository (checked out read-only in the working directory) and from what your phase \
+         produced, and publish it with `{}`. Do not redo the phase; it stays as it was approved.",
+        s("asker_phase"),
+        tools::SUPPLY_FIELD.name
+    ));
+    b.section("Why it is needed");
+    b.line(s("why"));
+    b.section("The field");
+    let spec = input.get("field").cloned().unwrap_or_default();
+    b.line(format!(
+        "Name: {name}\n```json\n{}\n```",
+        serde_json::to_string_pretty(&spec).unwrap_or_default()
+    ));
+    if let Some(p) = jc.extras.phase.as_ref() {
+        let published = jc.board.phase_published(p);
+        b.section(&format!("What phase {phase} published"));
+        b.line(format!(
+            "```json\n{}\n```",
+            serde_json::to_string_pretty(&published).unwrap_or_default()
+        ));
+    }
+    b.objective(jc);
+    b.workspace(jc);
+    if !jc.feedback.is_empty() {
+        b.section("Previous attempt");
+        b.line(&jc.feedback);
+    }
+    b.0
 }
 
 /// The selector judges the objective's difficulty, read-only.

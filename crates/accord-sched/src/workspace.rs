@@ -15,7 +15,7 @@ use std::sync::{Mutex, PoisonError};
 use accord_core::record::{Objective, TaskCommit, TaskState};
 use accord_core::{
     Error, IntegrationOutcome, IntegrationRequest, JobKind, ObservedCommit, Persona, Result,
-    WorkspaceInspector,
+    WorkspaceInspector, WorkspaceRef,
 };
 use accord_provider::Access;
 use accord_worktree as wt;
@@ -406,7 +406,8 @@ pub(crate) fn prepare(
         | JobKind::PlanCheck
         | JobKind::Select
         | JobKind::Custom
-        | JobKind::CustomCheck => {
+        | JobKind::CustomCheck
+        | JobKind::Supply => {
             ws.dir = layout.obj_dir(obj).join(format!("read-{}", jc.asg.id));
             ws.commit.clone_from(&base_head);
             ws.access = Access::ReadOnly;
@@ -697,6 +698,57 @@ impl WorkspaceInspector for Inspector {
             commit: head,
             branch,
         })
+    }
+
+    fn file_exists(&self, ws: &WorkspaceRef, file: &str) -> Result<Option<bool>> {
+        let l = &self.0.layout;
+        let dir = match ws.kind {
+            JobKind::Implement => l.task_dir(&ws.objective_id, &ws.subject_id),
+            JobKind::Integrate => l.integration_dir(&ws.objective_id),
+            _ => {
+                let read = l
+                    .obj_dir(&ws.objective_id)
+                    .join(format!("read-{}", ws.assignment_id));
+                if read.is_dir() {
+                    read
+                } else {
+                    PathBuf::from(&ws.repo_path)
+                }
+            }
+        };
+        if !dir.is_dir() {
+            return Ok(None);
+        }
+        let rel = Path::new(file);
+        if rel.is_absolute()
+            || rel
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            return Ok(Some(false));
+        }
+        Ok(Some(dir.join(rel).exists()))
+    }
+
+    fn commit_exists(&self, repo_path: &str, commit: &str) -> Result<Option<bool>> {
+        wt::commit_exists(repo_path, commit)
+            .map(Some)
+            .map_err(wt_err("look up commit"))
+    }
+
+    fn changed_files(
+        &self,
+        repo_path: &str,
+        base: &str,
+        head: &str,
+    ) -> Result<Option<Vec<String>>> {
+        if base.is_empty() || head.is_empty() {
+            return Ok(None);
+        }
+        match wt::changed_files(repo_path, base, head) {
+            Ok(f) => Ok(Some(f)),
+            Err(_) => Ok(None),
+        }
     }
 
     fn observe_integration(&self, objective_id: &str) -> Result<ObservedCommit> {

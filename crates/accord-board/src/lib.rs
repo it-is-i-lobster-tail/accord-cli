@@ -29,7 +29,9 @@
 mod acceptance;
 mod board;
 mod currency;
+mod interface;
 mod plan;
+mod published;
 mod text;
 mod views;
 
@@ -37,11 +39,15 @@ pub use acceptance::{CriterionAcceptance, CriterionStatus, Gap, GapKind};
 pub use accord_core::service::ViewName;
 pub use board::{
     Approval, Baseline, Board, Brief, Candidate, Criterion, Decision, Evidence, Exception, Finding,
-    Output, Plan, Question, Section, State, Task,
+    Output, Plan, Published, Question, Section, State, Task,
+};
+pub use interface::{
+    InterfaceAsk, OPT_ADD, OPT_ADD_AND_SAVE, OPT_ANSWER, OPT_DECLINE, PlanFileChange,
 };
 pub use plan::{
     OPT_ACCEPT, OPT_APPROVE, OPT_REJECT, builtin_default_plan, phase_of, phase_of_phase,
 };
+pub use published::{CRITERIA_KEY, Inputs, TASKS_KEY, earlier_phase_ids};
 pub use views::{
     AcceptanceItem, AcceptanceView, AttemptItem, BaselineItem, BriefItem, Budget, CandidateItem,
     CustomPhaseSummary, DecisionItem, DecisionsView, DesignView, EvidenceItem, ExceptionItem,

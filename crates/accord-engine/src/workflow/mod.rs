@@ -433,6 +433,7 @@ impl Wtx<'_, '_> {
             Some(Escalation::PlanSelection) => self.on_plan_selection(q, &actor)?,
             Some(Escalation::PhaseApproval) => self.on_phase_approval(q, qid)?,
             Some(Escalation::Acceptance) => self.on_acceptance(q, qid)?,
+            Some(Escalation::InterfaceRequest) => self.on_interface_answer(qid, q)?,
             Some(Escalation::TaskBlocked) => {
                 if let Ok(t) = self.tx.get_record(&q.subject_id)
                     && t.state == TaskState::Blocked.as_str()

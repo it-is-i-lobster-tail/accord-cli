@@ -136,12 +136,16 @@ pub fn allowed_ops_for(persona: Persona, kind: Option<JobKind>) -> Vec<Op> {
             .filter(|op| is_permitted(*op, Persona::User))
             .collect(),
         _ => {
-            let Some(kind) = kind.filter(|k| k.persona() == persona) else {
+            // A supply job runs on the supplying phase author's assignment,
+            // whatever its persona.
+            let Some(kind) = kind.filter(|k| k.persona() == persona || *k == JobKind::Supply)
+            else {
                 return Vec::new();
             };
             let mut out = terminal_ops(kind).to_vec();
-            if kind == JobKind::Select {
-                // The selector only judges the difficulty.
+            if matches!(kind, JobKind::Select | JobKind::Supply) {
+                // The selector only judges the difficulty; a supply job
+                // only publishes its field.
                 return out;
             }
             if kind == JobKind::Verify {
@@ -149,13 +153,15 @@ pub fn allowed_ops_for(persona: Persona, kind: Option<JobKind>) -> Vec<Op> {
             }
             out.push(Op::FindingOpen);
             out.push(Op::QuestionAsk);
+            out.push(Op::InterfaceRequest);
             out
         }
     }
 }
 
 /// [`allowed_ops_for`] narrowed by the objective's plan: a phase with
-/// `questions: forbidden` takes `question.ask` away from its agents.
+/// `questions: forbidden` takes `question.ask` away from its agents, one
+/// with `max_interface_requests: 0` takes `interface.request`.
 pub fn allowed_ops_in_plan(
     plan: Option<&accord_plan::ResolvedPlan>,
     persona: Persona,
@@ -166,7 +172,21 @@ pub fn allowed_ops_in_plan(
     if questions_forbidden(plan, kind, phase) {
         out.retain(|op| *op != Op::QuestionAsk);
     }
+    if interface_requests_off(plan, kind, phase) {
+        out.retain(|op| *op != Op::InterfaceRequest);
+    }
     out
+}
+
+/// Whether the plan turns interface requests off for agents of `kind`'s
+/// phase (`max_interface_requests: 0`).
+pub fn interface_requests_off(
+    plan: Option<&accord_plan::ResolvedPlan>,
+    kind: JobKind,
+    phase: Option<&str>,
+) -> bool {
+    plan.and_then(|p| crate::plan::job_phase(p, kind, phase))
+        .is_some_and(|ph| ph.max_interface_requests == 0)
 }
 
 /// Whether the plan forbids questions to agents of `kind`'s phase (`phase`:

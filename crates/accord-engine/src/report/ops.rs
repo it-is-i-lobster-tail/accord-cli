@@ -180,10 +180,18 @@ pub(crate) fn apply(w: &mut Wtx<'_, '_>, i: usize, ch: &Change) -> Result<()> {
         }
         Op::BriefPut => {
             require_no_id(ch)?;
-            let br: Brief = ch.decode()?;
+            let mut br: Brief = ch.decode()?;
             validation::brief(&br)?;
-            if let Ok(ex) = w.tx.get_record_by_key(&w.obj_id, Kind::Brief, "brief") {
+            let b = w.board()?;
+            let phase = w.agent_phase(&b);
+            let data = match &phase {
+                Some(p) => w.check_outputs(p, br.data.as_ref())?,
+                None => None,
+            };
+            br.data = None;
+            let id = if let Ok(ex) = w.tx.get_record_by_key(&w.obj_id, Kind::Brief, "brief") {
                 w.update(&ex.id, BriefState::Current.as_str(), &br, &actor)?;
+                ex.id
             } else {
                 let id = w.change_id(Kind::Brief, i, 0);
                 w.create(
@@ -194,6 +202,10 @@ pub(crate) fn apply(w: &mut Wtx<'_, '_>, i: usize, ch: &Change) -> Result<()> {
                     &br,
                     &actor,
                 )?;
+                id
+            };
+            if let Some(p) = &phase {
+                w.store_submitted(&p.id, &id, data)?;
             }
             Ok(())
         }
@@ -237,6 +249,11 @@ pub(crate) fn apply(w: &mut Wtx<'_, '_>, i: usize, ch: &Change) -> Result<()> {
             let p: BaselinePropose = ch.decode()?;
             let b = w.board()?;
             let bl = validation::baseline_propose(&b, &p)?;
+            let phase = w.agent_phase(&b);
+            let data = match &phase {
+                Some(ph) => w.check_outputs(ph, p.data.as_ref())?,
+                None => None,
+            };
             let id = w.change_id(Kind::Baseline, i, 0);
             let rec = w.create(
                 &id,
@@ -246,6 +263,9 @@ pub(crate) fn apply(w: &mut Wtx<'_, '_>, i: usize, ch: &Change) -> Result<()> {
                 &bl,
                 &actor,
             )?;
+            if let Some(ph) = &phase {
+                w.store_submitted(&ph.id, &rec.id, data)?;
+            }
             let appr = Approval {
                 target: rec.to_ref(),
                 target_kind: Kind::Baseline,
@@ -273,6 +293,11 @@ pub(crate) fn apply(w: &mut Wtx<'_, '_>, i: usize, ch: &Change) -> Result<()> {
             let p: PlanPropose = ch.decode()?;
             let b = w.board()?;
             let d = validation::plan_propose(&b, &p)?;
+            let phase = w.agent_phase(&b);
+            let data = match &phase {
+                Some(ph) => w.check_outputs(ph, p.data.as_ref())?,
+                None => None,
+            };
             let mut id_by_key = std::collections::HashMap::new();
             let mut refs = Vec::with_capacity(d.entries.len());
             for (pk, e) in &d.entries {
@@ -321,6 +346,9 @@ pub(crate) fn apply(w: &mut Wtx<'_, '_>, i: usize, ch: &Change) -> Result<()> {
                 &plan,
                 &actor,
             )?;
+            if let Some(ph) = &phase {
+                w.store_submitted(&ph.id, &id, data)?;
+            }
             Ok(())
         }
         Op::ApprovalSubmit => {
@@ -402,6 +430,8 @@ pub(crate) fn apply(w: &mut Wtx<'_, '_>, i: usize, ch: &Change) -> Result<()> {
                     "the objective's plan no longer has phase {phase_id:?}"
                 )));
             };
+            let mut p = p;
+            p.data = w.check_outputs(&phase, p.data.as_ref())?;
             let (out, existing) = validation::output_submit(&b, &phase, &p)?;
             match existing {
                 Some(r) => {
@@ -435,12 +465,41 @@ pub(crate) fn apply(w: &mut Wtx<'_, '_>, i: usize, ch: &Change) -> Result<()> {
                 return Ok(());
             }
             let p: TaskSubmit = ch.decode()?;
+            let phase = b.task_phase(t).cloned();
+            let data = match &phase {
+                Some(ph) if w.agent.is_some() => w.check_outputs(ph, p.data.as_ref())?,
+                _ => p.data.clone(),
+            };
             let obs = match w.eng.inspector() {
                 Some(insp) => observed(insp.observe_task(&w.obj_id, &r.id))?,
                 None => None,
             };
             let d = validation::task_submit(t, &p, obs.as_ref())?;
+            // Built-in `files`: what the candidate changes from its base.
+            let files = match (w.eng.inspector(), d.base_commit.is_empty()) {
+                (Some(insp), false) => {
+                    let (_, od) = w.objective()?;
+                    insp.changed_files(&od.repo_path, &d.base_commit, &d.candidate_commit)?
+                }
+                _ => None,
+            };
             w.update(&r.id, TaskState::InReview.as_str(), &d, &actor)?;
+            if let Some(ph) = &phase {
+                let tid = r.id.clone();
+                w.store_published(&ph.id, |pb| {
+                    match data {
+                        Some(v) => {
+                            pb.submitted.insert(tid.clone(), v);
+                        }
+                        None => {
+                            pb.submitted.remove(&tid);
+                        }
+                    }
+                    if let Some(f) = files {
+                        pb.service.insert(tid, serde_json::json!({ "files": f }));
+                    }
+                })?;
+            }
             Ok(())
         }
         Op::CandidateRecord => {
@@ -454,6 +513,11 @@ pub(crate) fn apply(w: &mut Wtx<'_, '_>, i: usize, ch: &Change) -> Result<()> {
             let (_, od) = w.objective()?;
             let env = accord_core::config::verification_env_name(od.overrides.as_ref()).to_owned();
             let d = validation::candidate_record(&b, &p, obs.as_ref(), &env)?;
+            let phase = w.agent_phase(&b);
+            let data = match &phase {
+                Some(ph) => w.check_outputs(ph, p.data.as_ref())?,
+                None => None,
+            };
             for id in &d.supersede {
                 w.set_state(
                     id,
@@ -470,6 +534,9 @@ pub(crate) fn apply(w: &mut Wtx<'_, '_>, i: usize, ch: &Change) -> Result<()> {
                 &d.candidate,
                 &actor,
             )?;
+            if let Some(ph) = &phase {
+                w.store_submitted(&ph.id, &id, data)?;
+            }
             Ok(())
         }
         Op::EvidenceRecord => {
@@ -657,14 +724,30 @@ pub(crate) fn apply(w: &mut Wtx<'_, '_>, i: usize, ch: &Change) -> Result<()> {
             Ok(())
         }
         Op::VerifyComplete => {
-            // Checked once every change of the report is applied.
-            let _: VerifyComplete = ch.decode()?;
+            // Checked once every change of the report is applied; the
+            // declared outputs are checked and stored for the candidate.
+            let p: VerifyComplete = ch.decode()?;
+            let b = w.board()?;
+            if let (Some(ph), Some(cand)) = (w.agent_phase(&b), w.verify_subject()) {
+                let data = w.check_outputs(&ph, p.data.as_ref())?;
+                w.store_submitted(&ph.id, &cand, data)?;
+            }
             Ok(())
         }
         Op::PlanSelect => {
             w.objective_target(ch)?;
             let p: PlanSelect = ch.decode()?;
             w.plan_select(&p.difficulty, &p.rationale, &p.skip_phases, &actor)
+        }
+        Op::InterfaceRequest => {
+            require_no_id(ch)?;
+            let p: accord_core::ops::InterfaceRequest = ch.decode()?;
+            w.interface_request(&p)
+        }
+        Op::FieldSupply => {
+            require_no_id(ch)?;
+            let p: accord_core::ops::FieldSupply = ch.decode()?;
+            w.field_supply(&p)
         }
         Op::ObjectiveSetPlan => {
             w.objective_target(ch)?;

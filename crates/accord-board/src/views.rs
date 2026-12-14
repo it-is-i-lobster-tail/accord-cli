@@ -116,6 +116,11 @@ pub struct QuestionItem {
     /// The label of the chosen option.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub answered_label: String,
+    /// `interface_request` questions: what was asked (`request`), the YAML
+    /// `diff`, whether saving is offered (`file`, `comments_lost`,
+    /// `file_note`), the outcome and whether a supply job is pending.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub interface: Option<serde_json::Value>,
 }
 
 /// A finding as shown in views.
@@ -283,7 +288,27 @@ impl Board {
             source: d.source.clone(),
             answer: d.answer.clone(),
             answered_label,
+            interface: self.interface_item(qn),
         }
+    }
+
+    /// The interface-request part of a question item.
+    fn interface_item(&self, qn: &Question) -> Option<serde_json::Value> {
+        let a: crate::InterfaceAsk = serde_json::from_value(qn.data.interface.clone()?).ok()?;
+        Some(serde_json::json!({
+            "asker_phase": a.asker_phase,
+            "request": a.request,
+            "why": a.why,
+            "without_it": a.without_it,
+            "diff": a.diff,
+            "save_offered": a.file.is_some(),
+            "comments_lost": a.file.as_ref().is_some_and(|f| f.comments_lost),
+            "file_note": a.file_note,
+            "supplier_finished": a.supplier_finished,
+            "outcome": a.outcome,
+            "commit": a.commit,
+            "supply_pending": a.supply_pending(),
+        }))
     }
 
     fn finding_item(&self, f: &Finding) -> FindingItem {
@@ -394,6 +419,10 @@ pub struct OverviewView {
     /// Plan selections and overrides, oldest first.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub plan_decisions: Vec<PlanDecisionItem>,
+    /// What each phase has published so far (declared and built-in
+    /// fields), by phase id; omitted while nothing is published.
+    #[serde(skip_serializing_if = "serde_json::Value::is_null")]
+    pub published: serde_json::Value,
     /// Snapshot cursor.
     pub cursor: i64,
 }
@@ -440,6 +469,9 @@ pub struct PlanSummary {
     /// Configuration commit it was resolved from.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub config_commit: String,
+    /// Interface amendments agreed for this objective, in order.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub amendments: Vec<serde_json::Value>,
 }
 
 /// A plan selection or override.
@@ -508,6 +540,14 @@ impl Board {
             gaps,
             next: self.next(phase, ready),
             plan: self.plan_summary().map(Box::new),
+            published: {
+                let all = self.all_published();
+                if all.as_object().is_some_and(|m| m.is_empty()) {
+                    serde_json::Value::Null
+                } else {
+                    all
+                }
+            },
             plan_decisions: self
                 .decisions
                 .iter()
@@ -553,6 +593,11 @@ impl Board {
                 .as_ref()
                 .map(|x| x.config_commit.clone())
                 .unwrap_or_default(),
+            amendments: p
+                .amendments
+                .iter()
+                .filter_map(|a| serde_json::to_value(a).ok())
+                .collect(),
         })
     }
 

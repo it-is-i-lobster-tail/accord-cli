@@ -5,6 +5,7 @@
 //! [`Kind`] by the [`RecordData`] trait; its `state` is a per-kind string with
 //! a typed enum per kind ([`ObjectiveState`], [`TaskState`], …).
 
+use std::collections::BTreeMap;
 use std::fmt::{Debug, Display};
 use std::str::FromStr;
 
@@ -53,6 +54,10 @@ string_enum! {
         /// The document of a custom `document` phase (key = phase id, one
         /// per phase; every submission is a new revision).
         Output = "output",
+        /// What one phase published beyond its result records: declared
+        /// outputs per submission, service-filled values and fields
+        /// supplied on interface requests (key = phase id, one per phase).
+        Published = "published",
     }
 }
 
@@ -76,6 +81,7 @@ impl Kind {
             Kind::Exception => "exc",
             Kind::Decision => "dec",
             Kind::Output => "out",
+            Kind::Published => "pub",
         }
     }
 
@@ -496,6 +502,11 @@ pub struct Brief {
     /// Sources.
     #[serde(default, deserialize_with = "null_default")]
     pub sources: Vec<Source>,
+    /// `brief.put` only: the research phase's declared outputs (a JSON
+    /// object). The engine validates them and stores them in the phase's
+    /// published record, not on the brief.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data: Option<Value>,
 }
 
 impl RecordData for Brief {
@@ -954,6 +965,9 @@ string_enum! {
         /// The check rounds of a custom `document` phase are exhausted;
         /// subject = the output record.
         OutputRounds = "output_rounds",
+        /// An agent asked for the plan to be extended (a field or a
+        /// `talk_to` entry); subject = `<asking phase>:<n>`.
+        InterfaceRequest = "interface_request",
     }
 }
 
@@ -990,6 +1004,10 @@ pub struct Answer {
     /// Plan selection answers: phase ids to skip.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub skip_phases: Option<Vec<String>>,
+    /// Interface request answered directly: the typed value (validated
+    /// against the requested field).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<Value>,
 }
 
 /// Escalates a material ambiguity to the user before dependent work.
@@ -1028,6 +1046,10 @@ pub struct Question {
     /// The user's answer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub answer: Option<Answer>,
+    /// `interface_request` questions: the request, the proposed amendment
+    /// and its outcome (see the engine's `InterfaceAsk`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interface: Option<Value>,
 }
 
 impl RecordData for Question {
@@ -1255,5 +1277,43 @@ pub fn states_of(kind: Kind) -> &'static [&'static str] {
         Kind::Exception => ExceptionState::STRS,
         Kind::Decision => DecisionState::STRS,
         Kind::Output => OutputState::STRS,
+        Kind::Published => PublishedState::STRS,
     }
+}
+
+// ---------------------------------------------------------------- published
+
+string_enum! {
+    /// Published record states.
+    pub enum PublishedState("published state") {
+        /// In force.
+        Current = "current",
+    }
+}
+
+/// What one phase published beyond its result records (one record per
+/// (objective, phase), keyed by the phase id). Every change is a new
+/// revision; nothing binds to these revisions, so supplying a field never
+/// reopens the phase or its approvals.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct Published {
+    /// The phase id.
+    #[serde(default)]
+    pub phase: String,
+    /// Declared outputs as last submitted, per submission subject: the
+    /// result record (brief, baseline, plan, candidate) or the task.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub submitted: BTreeMap<String, Value>,
+    /// Values the service filled at submission, per subject (implement:
+    /// a task's `files`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub service: BTreeMap<String, Value>,
+    /// Fields supplied later on interface requests (name → value).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub supplied: BTreeMap<String, Value>,
+}
+
+impl RecordData for Published {
+    const KIND: Kind = Kind::Published;
+    type State = PublishedState;
 }

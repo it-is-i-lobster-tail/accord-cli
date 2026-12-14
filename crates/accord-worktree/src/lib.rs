@@ -682,6 +682,36 @@ pub fn diff_stat(repo_dir: impl AsRef<Path>, base: &str, head: &str) -> Result<S
     )
 }
 
+/// Whether `commit` names a commit of the repository at `repo_dir`. An
+/// argument that is not a valid revision is simply absent.
+pub fn commit_exists(repo_dir: impl AsRef<Path>, commit: &str) -> Result<bool> {
+    if check_ref("ref", commit).is_err() {
+        return Ok(false);
+    }
+    let spec = format!("{commit}^{{commit}}");
+    match git(repo_dir.as_ref(), &["cat-file", "-e", spec.as_str()]) {
+        Ok(_) => Ok(true),
+        Err(e) if exit_code(&e).is_some() => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+/// The paths changed between `base` and `head` (`git diff --name-only`).
+pub fn changed_files(repo_dir: impl AsRef<Path>, base: &str, head: &str) -> Result<Vec<String>> {
+    check_ref("ref", base)?;
+    check_ref("ref", head)?;
+    let out = git(
+        repo_dir.as_ref(),
+        &["diff", "--name-only", "--no-color", base, head, "--"],
+    )?;
+    Ok(out
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(str::to_owned)
+        .collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

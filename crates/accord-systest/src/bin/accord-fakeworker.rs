@@ -14,7 +14,15 @@
 //!   "ask_in":             "research",    // ask one user question (once per control dir)
 //!   "delay_ms":           0,             // sleep before acting
 //!   "dump_token":         false,         // write the attempt token to token-<kind>.txt
-//!   "skip_submit_kinds":  []             // exit 0 without calling the terminal tool
+//!   "skip_submit_kinds":  [],            // exit 0 without calling the terminal tool
+//!   "data":               {"threats": {"risk_level": "low"}},
+//!                                        // per custom phase id (or job kind): the
+//!                                        // `data` object of the terminal call
+//!   "interface_requests": {"notes": [{"kind": "field", ...}]},
+//!                                        // per phase id (or job kind): requests sent
+//!                                        // once per control dir, before the terminal call
+//!   "supply":             {"owner": "team-blue"}
+//!                                        // per field name: what a supply job publishes
 //! }
 //! ```
 //!
@@ -38,6 +46,9 @@ struct Control {
     delay_ms: u64,
     dump_token: bool,
     skip_submit_kinds: Vec<String>,
+    data: serde_json::Map<String, Value>,
+    interface_requests: serde_json::Map<String, Value>,
+    supply: serde_json::Map<String, Value>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -167,6 +178,47 @@ async fn main() {
         }
     }
 
+    let phase = checkin["job"]["input"]["phase"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
+    let key = if phase.is_empty() {
+        kind.clone()
+    } else {
+        phase.clone()
+    };
+    if let Some(reqs) = ctl.interface_requests.get(&key).and_then(Value::as_array) {
+        let marker = ctl_dir.join(format!("interface-{key}"));
+        if std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(marker)
+            .is_ok()
+        {
+            for r in reqs {
+                let out = match client.call("accord_request_interface", r.clone()).await {
+                    Ok(v) => v,
+                    Err(e) => json!({"error": e.code, "message": e.message}),
+                };
+                if let Ok(mut f) = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(ctl_dir.join("interface.jsonl"))
+                {
+                    let _ = writeln!(f, "{}", json!({"phase": key, "result": out}));
+                }
+            }
+        }
+    }
+    // The `data` argument of the terminal call, when the control file gives one.
+    let data = ctl.data.get(&key).cloned();
+    let with_data = |mut args: Value| {
+        if let Some(d) = &data {
+            args["data"] = d.clone();
+        }
+        args
+    };
+
     if ctl.skip_submit_kinds.contains(&kind) {
         println!(
             "{}",
@@ -180,7 +232,7 @@ async fn main() {
             call(
                 &client,
                 "accord_submit_brief",
-                json!({"summary": "The repository is tiny.", "body": "Fake research body.", "sources": []}),
+                with_data(json!({"summary": "The repository is tiny.", "body": "Fake research body.", "sources": []})),
             )
             .await;
         }
@@ -188,10 +240,10 @@ async fn main() {
             call(
                 &client,
                 "accord_propose_design",
-                json!({
+                with_data(json!({
                     "sections": [{"key": "overview", "title": "Overview", "body": "Do the thing, then check it."}],
                     "rationale": "Meets every criterion by doing the thing.",
-                }),
+                })),
             )
             .await;
         }
@@ -207,10 +259,10 @@ async fn main() {
             call(
                 &client,
                 "accord_submit_plan",
-                json!({"tasks": [{
+                with_data(json!({"tasks": [{
                     "key": "t1", "title": "Do the thing", "description": "Add the file.",
                     "criteria": crits, "deps": [], "tests": "none",
-                }]}),
+                }]})),
             )
             .await;
         }
@@ -222,7 +274,7 @@ async fn main() {
             call(
                 &client,
                 "accord_submit_task",
-                json!({"summary": "Added a file; nothing to test."}),
+                with_data(json!({"summary": "Added a file; nothing to test."})),
             )
             .await;
         }
@@ -230,7 +282,7 @@ async fn main() {
             call(
                 &client,
                 "accord_record_candidate",
-                json!({"build_command": "true", "build_result": "pass", "environment": "fakeworker"}),
+                with_data(json!({"build_command": "true", "build_result": "pass", "environment": "fakeworker"})),
             )
             .await;
         }
@@ -262,15 +314,12 @@ async fn main() {
             call(
                 &client,
                 "accord_complete_verification",
-                json!({"summary": "verify done"}),
+                with_data(json!({"summary": "verify done"})),
             )
             .await;
         }
         "custom" => {
-            let phase = checkin["job"]["input"]["phase"]
-                .as_str()
-                .unwrap_or_default()
-                .to_owned();
+            let data = data.clone().unwrap_or_else(|| json!({"phase": phase}));
             call(
                 &client,
                 "accord_submit_output",
@@ -278,8 +327,22 @@ async fn main() {
                     "title": format!("{phase} document"),
                     "summary": "Written by the fake worker.",
                     "body": format!("Fake document of phase {phase}."),
-                    "data": {"phase": phase},
+                    "data": data,
                 }),
+            )
+            .await;
+        }
+        "supply" => {
+            let name = s(&checkin, &["job", "input", "name"]).to_owned();
+            let value = ctl
+                .supply
+                .get(&name)
+                .cloned()
+                .unwrap_or_else(|| json!(format!("supplied {name}")));
+            call(
+                &client,
+                "accord_supply_field",
+                json!({"name": name, "value": value}),
             )
             .await;
         }

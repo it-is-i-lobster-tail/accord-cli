@@ -785,10 +785,12 @@ impl Wtx<'_, '_> {
 
     // ------------------------------------------------------------ user gates
 
-    /// With `human.approve`, raises the approval questions for the phase's
-    /// accepted result.
+    /// When the phase's `human` rule requires it for its accepted result
+    /// ([`Board::human_needed`]: `always`, or a `when` condition over the
+    /// difficulty, the declared outputs, the rounds and consultations),
+    /// raises the approval questions.
     pub(crate) fn gate(&mut self, b: &Board, phase: &ResolvedPhase) -> Result<Step> {
-        if !phase.human_approve {
+        if !b.human_needed(phase) {
             return Ok(Step::Next);
         }
         let mut asked = false;

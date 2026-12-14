@@ -823,13 +823,23 @@ fn custom_agents_cannot_record_evidence_approve_or_change_criteria() {
     let ops = accord_engine::permission::allowed_ops_for(Persona::Author, Some(JobKind::Custom));
     assert_eq!(
         ops,
-        vec![Op::OutputSubmit, Op::FindingOpen, Op::QuestionAsk]
+        vec![
+            Op::OutputSubmit,
+            Op::FindingOpen,
+            Op::QuestionAsk,
+            Op::InterfaceRequest
+        ]
     );
     let ops =
         accord_engine::permission::allowed_ops_for(Persona::Checker, Some(JobKind::CustomCheck));
     assert_eq!(
         ops,
-        vec![Op::ApprovalSubmit, Op::FindingOpen, Op::QuestionAsk]
+        vec![
+            Op::ApprovalSubmit,
+            Op::FindingOpen,
+            Op::QuestionAsk,
+            Op::InterfaceRequest
+        ]
     );
 }
 

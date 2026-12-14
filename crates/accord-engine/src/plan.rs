@@ -36,11 +36,45 @@ pub struct PlanSnapshot {
     pub config_dir: Option<PathBuf>,
 }
 
+/// A plan file change the user agreed to ("add and save to the plan" on an
+/// interface request).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SavePlan {
+    /// The plan name (`plans/<name>.yaml`).
+    pub name: String,
+    /// The new YAML.
+    pub yaml: String,
+    /// Who agreed: the user's channel (`user`, `app`, `web_editor`, `cli`).
+    pub actor: String,
+    /// Why: names the objective and the requesting agent.
+    pub message: String,
+}
+
 /// Supplies the plan configuration. Implementations are called inside a
 /// write transaction, so they should be quick.
 pub trait PlanSource: Send + Sync {
     /// The current plan configuration.
     fn loaded(&self) -> Result<PlanSnapshot>;
+
+    /// The YAML text of plan `name` at configuration commit `commit`
+    /// (empty, or the current commit: now); `None` when there is none. The
+    /// default reads the current library and knows no other commit.
+    fn plan_text(&self, name: &str, commit: &str) -> Result<Option<String>> {
+        let snap = self.loaded()?;
+        if !commit.is_empty() && commit != snap.commit {
+            return Ok(None);
+        }
+        Ok(snap.library.entry(name).map(|e| e.yaml.clone()))
+    }
+
+    /// Commits a plan file; returns the new configuration commit. The
+    /// engine never writes plan files itself. The default cannot save.
+    fn save_plan(&self, req: &SavePlan) -> Result<String> {
+        let _ = req;
+        Err(Error::gate(
+            "this service's plan source cannot save plans (no configuration repository)",
+        ))
+    }
 }
 
 /// A fixed plan configuration: by default the built-in plans (validated
@@ -48,6 +82,9 @@ pub trait PlanSource: Send + Sync {
 /// Replaceable at run time with [`StaticPlanSource::set`] (tests).
 pub struct StaticPlanSource {
     snap: RwLock<PlanSnapshot>,
+    /// Plans saved through [`PlanSource::save_plan`], with the commit each
+    /// produced, in order.
+    saved: RwLock<Vec<(String, SavePlan)>>,
 }
 
 impl StaticPlanSource {
@@ -69,7 +106,16 @@ impl StaticPlanSource {
     pub fn new(snap: PlanSnapshot) -> StaticPlanSource {
         StaticPlanSource {
             snap: RwLock::new(snap),
+            saved: RwLock::new(Vec::new()),
         }
+    }
+
+    /// The plans saved so far, with the commit each produced (tests).
+    pub fn saved(&self) -> Vec<(String, SavePlan)> {
+        self.saved
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     /// Replaces the configuration served.
@@ -91,6 +137,60 @@ impl PlanSource for StaticPlanSource {
             .unwrap_or_else(PoisonError::into_inner)
             .clone())
     }
+
+    /// The current library's text, or the text a recorded save produced at
+    /// `commit`.
+    fn plan_text(&self, name: &str, commit: &str) -> Result<Option<String>> {
+        let snap = self.loaded()?;
+        if commit.is_empty() || commit == snap.commit {
+            return Ok(snap.library.entry(name).map(|e| e.yaml.clone()));
+        }
+        Ok(self
+            .saved()
+            .into_iter()
+            .rev()
+            .find(|(c, s)| c == commit && s.name == name)
+            .map(|(_, s)| s.yaml))
+    }
+
+    /// Records the save and serves the plan from now on (validated
+    /// leniently: any profile and skill name is accepted), under a new
+    /// commit `static-<n>`.
+    fn save_plan(&self, req: &SavePlan) -> Result<String> {
+        let lenient = accord_plan::FnContext {
+            profile: |_: &str| Some(String::new()),
+            skill: |_: &str| true,
+        };
+        let builtin = self
+            .loaded()?
+            .library
+            .entry(&req.name)
+            .is_some_and(accord_plan::PlanEntry::is_builtin);
+        let entry = accord_plan::PlanEntry::from_yaml(
+            &req.name,
+            accord_plan::PlanOrigin::User {
+                path: PathBuf::from(format!("plans/{}.yaml", req.name)),
+                overrides_builtin: builtin,
+            },
+            req.yaml.clone(),
+            &lenient,
+        );
+        if !entry.problems.is_empty() {
+            let msgs: Vec<String> = entry.problems.iter().map(|p| p.to_string()).collect();
+            return Err(Error::invalid(format!(
+                "plan {} is invalid: {}",
+                req.name,
+                msgs.join("; ")
+            )));
+        }
+        let mut saved = self.saved.write().unwrap_or_else(PoisonError::into_inner);
+        let commit = format!("static-{}", saved.len() + 1);
+        let mut snap = self.snap.write().unwrap_or_else(PoisonError::into_inner);
+        snap.library.insert(entry);
+        snap.commit.clone_from(&commit);
+        saved.push((commit.clone(), req.clone()));
+        Ok(commit)
+    }
 }
 
 impl PlanSource for accord_config::ConfigRepo {
@@ -104,11 +204,43 @@ impl PlanSource for accord_config::ConfigRepo {
             config_dir: Some(self.root().to_path_buf()),
         })
     }
+
+    /// The plan file at `commit` (a built-in plan's text when the file did
+    /// not exist there); the current library entry for an empty commit.
+    fn plan_text(&self, name: &str, commit: &str) -> Result<Option<String>> {
+        if commit.is_empty() {
+            return Ok(accord_config::ConfigRepo::get_plan(self, name)
+                .ok()
+                .map(|d| d.yaml));
+        }
+        match self.show(commit, &format!("plans/{name}.yaml")) {
+            Ok(t) => Ok(Some(t)),
+            Err(e) if e.code == accord_core::Code::NotFound => {
+                Ok(accord_config::ConfigRepo::builtin_plan(name).map(str::to_owned))
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Commits `plans/<name>.yaml` as the user's channel, with the message
+    /// in the commit body.
+    fn save_plan(&self, req: &SavePlan) -> Result<String> {
+        let actor = accord_config::Actor::parse(&req.actor).unwrap_or(accord_config::Actor::User);
+        let by = accord_config::ChangeBy::new(actor).with_message(req.message.clone());
+        let c = accord_config::ConfigRepo::save_plan(self, &req.name, &req.yaml, &by)?;
+        Ok(c.commit)
+    }
 }
 
 impl<T: PlanSource + ?Sized> PlanSource for Arc<T> {
     fn loaded(&self) -> Result<PlanSnapshot> {
         (**self).loaded()
+    }
+    fn plan_text(&self, name: &str, commit: &str) -> Result<Option<String>> {
+        (**self).plan_text(name, commit)
+    }
+    fn save_plan(&self, req: &SavePlan) -> Result<String> {
+        (**self).save_plan(req)
     }
 }
 
@@ -144,7 +276,9 @@ pub const fn job_role(kind: JobKind) -> Option<(PhaseKind, bool)> {
         JobKind::Review => (PhaseKind::Implement, true),
         JobKind::Integrate => (PhaseKind::Integrate, false),
         JobKind::Verify => (PhaseKind::Verify, false),
-        JobKind::Select | JobKind::Custom | JobKind::CustomCheck => return None,
+        JobKind::Select | JobKind::Custom | JobKind::CustomCheck | JobKind::Supply => {
+            return None;
+        }
     })
 }
 
@@ -233,11 +367,23 @@ pub fn job_phase<'p>(
             let fits = match kind {
                 JobKind::Custom | JobKind::CustomCheck => p.is_document(),
                 JobKind::Implement | JobKind::Review => p.is_changes(),
+                // A supply job names the (any) phase whose author supplies.
+                JobKind::Supply => true,
                 _ => false,
             };
             fits.then_some(p)
         }
         None => plan.phase(job_role(kind)?.0),
+    }
+}
+
+/// The persona that runs a job of `kind` in `phase`: the kind's, except
+/// for `supply`, which runs as the phase author's persona.
+pub fn job_persona(kind: JobKind, phase: &ResolvedPhase) -> Option<Persona> {
+    if kind == JobKind::Supply {
+        phase_persona(phase, false)
+    } else {
+        Some(kind.persona())
     }
 }
 

@@ -279,7 +279,8 @@ impl Wtx<'_, '_> {
         let Some(plan) = b.plan().cloned() else {
             return self.selection_step(b);
         };
-        let mut wants: Vec<Want> = Vec::new();
+        // Supply jobs owed to interface requests run whatever phase is open.
+        let mut wants: Vec<Want> = self.supply_wants(b, &plan)?;
         let last_code = plan.last_code_phase().map(|p| p.id.clone());
         for phase in &plan.phases {
             if b.phase_done(phase) {
@@ -307,6 +308,65 @@ impl Wtx<'_, '_> {
         }
         let asked = self.acceptance_step(b)?;
         Ok(self.reconcile(b, wants)? || asked)
+    }
+
+    /// One `supply` job per field an interface request added to a phase
+    /// that had already finished, until the field is supplied. It runs on
+    /// the phase author's assignment (its session), in a read-only
+    /// checkout.
+    fn supply_wants(&self, b: &Board, plan: &ResolvedPlan) -> Result<Vec<Want>> {
+        let mut out = Vec::new();
+        for (qid, ask) in crate::typed::owed_supplies(b) {
+            let Some((from, name)) = ask.field_target() else {
+                continue;
+            };
+            let Some(phase) = plan.phase_by_id(from) else {
+                continue;
+            };
+            let Some((spec, _)) = phase.published_field(name) else {
+                continue;
+            };
+            let asg_subject = if phase.is_document()
+                || phase.outputs.scope != accord_plan::OutputScope::Phase
+                || phase.kind.builtin() == Some(PhaseKind::Verify)
+            {
+                crate::permission::output_subject(&self.obj_id, from)
+            } else {
+                self.obj_id.clone()
+            };
+            out.push(Want {
+                kind: JobKind::Supply,
+                subject: from.to_owned(),
+                subject_rev: 0,
+                round: 1,
+                key: format!("supply:{qid}"),
+                asg_subject,
+                fresh: false,
+                phase: Some(from.to_owned()),
+                input: obj(vec![
+                    (crate::plan::PHASE_INPUT, json!(from)),
+                    ("question", json!(qid)),
+                    ("name", json!(name)),
+                    ("field", to_value(&spec)?),
+                    ("why", json!(ask.why)),
+                    ("asker_phase", json!(ask.asker_phase)),
+                ]),
+            });
+        }
+        Ok(out)
+    }
+
+    /// Whether `wt` belongs to a phase whose interface request still waits
+    /// for its supply job (the asker continues once the field is there).
+    fn waits_for_supply(b: &Board, wt: &Want) -> bool {
+        if wt.kind == JobKind::Supply {
+            return false;
+        }
+        let Some(plan) = b.plan() else {
+            return false;
+        };
+        crate::plan::job_phase(plan, wt.kind, wt.phase.as_deref())
+            .is_some_and(|p| crate::typed::supply_pending_for(b, &p.id))
     }
 
     fn finish_step(&mut self, b: &Board, step: Step, wants: Vec<Want>) -> Result<bool> {
@@ -618,7 +678,7 @@ impl Wtx<'_, '_> {
                         input: obj(input),
                     });
                 }
-                TaskState::Approved if phase.human_approve && b.task_approved(t) => {
+                TaskState::Approved if b.task_approved(t) && b.human_needed(phase) => {
                     let subject = format!("{}:{}@{}", phase.id, t.rec.id, t.data.candidate_commit);
                     if self.ask_phase_approval(b, phase, &subject, vec![t.rec.id.clone()])? {
                         return Ok(Some(Step::Changed));
@@ -958,6 +1018,9 @@ impl Wtx<'_, '_> {
         }
         let mut changed = false;
         for wt in wants {
+            if Self::waits_for_supply(b, &wt) {
+                continue;
+            }
             if let Ok(j) = self.tx.get_job_by_dedupe_key(&wt.key) {
                 match j.state {
                     // A queued verify retry carries what is still lacking.

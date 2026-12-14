@@ -1205,6 +1205,7 @@ pub fn question_ask(b: &Board, p: &QuestionAsk, source: &str) -> Result<Question
         escalation: None,
         subject_id: String::new(),
         answer: None,
+        interface: None,
     })
 }
 

@@ -232,6 +232,7 @@ impl Worker {
             deny_tools: inv.tools_deny.clone(),
             task_id: task_id.clone(),
             task_key: task_key.clone(),
+            inputs: checkin["inputs"].to_string(),
             ..TraceLine::default()
         };
         let mut w = Worker {
@@ -647,6 +648,7 @@ impl Worker {
             scenario::job::SELECT => self.select().await,
             scenario::job::CUSTOM => self.custom().await,
             scenario::job::CUSTOM_CHECK => self.custom_check().await,
+            scenario::job::SUPPLY => self.supply().await,
             other => Err(format!("unknown job {other:?}")),
         }
     }
@@ -686,16 +688,90 @@ impl Worker {
                 .prompt
                 .contains("Challenges to your previous document")
         );
-        self.terminal(
-            "accord_submit_output",
+        if n == 0 {
+            self.interface_requests(&phase).await;
+        }
+        let tries = self
+            .sc
+            .custom_data
+            .get(&phase)
+            .cloned()
+            .unwrap_or_else(|| vec![json!({"phase": phase, "round": n + 1})]);
+        let args = |data: &Value| {
             json!({
                 "title": format!("{phase} document"),
                 "summary": format!("The {phase} document, round {}.", n + 1),
                 "body": format!("DOC-{phase} round {}\n\nWritten by the fake author.", n + 1),
-                "data": {"phase": phase, "round": n + 1},
-            }),
-        )
-        .await?;
+                "data": data,
+            })
+        };
+        let last = tries.len().saturating_sub(1);
+        for (i, data) in tries.iter().enumerate() {
+            if i < last {
+                match self.client.call("accord_submit_output", args(data)).await {
+                    Ok(_) => return Ok(()),
+                    Err(e) => self.refused(&e),
+                }
+                continue;
+            }
+            self.terminal("accord_submit_output", args(data)).await?;
+        }
+        Ok(())
+    }
+
+    /// Records a refused call: its code and the problem paths.
+    fn refused(&mut self, e: &ToolError) {
+        let paths: Vec<String> = e
+            .details
+            .as_ref()
+            .and_then(|d| d["problems"].as_array().cloned())
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|p| p["path"].as_str().map(str::to_owned))
+            .collect();
+        self.trace
+            .refusals
+            .push(format!("{}:{}", e.code, paths.join(",")));
+    }
+
+    /// Sends the scenario's interface requests for `phase`.
+    async fn interface_requests(&mut self, phase: &str) {
+        let reqs = self
+            .sc
+            .interface_requests
+            .get(phase)
+            .cloned()
+            .unwrap_or_default();
+        for r in reqs {
+            let out = match self.client.call("accord_request_interface", r).await {
+                Ok(v) if v["already_available"] == true => {
+                    format!(
+                        "already_available:{}",
+                        v["path"].as_str().unwrap_or_default()
+                    )
+                }
+                Ok(_) => "accepted".to_owned(),
+                Err(e) => format!("error:{}", e.code),
+            };
+            self.trace.interface.push(out);
+        }
+    }
+
+    /// A supply job: publishes the one field asked for.
+    async fn supply(&mut self) -> Res<()> {
+        let name = self.checkin["job"]["input"]["name"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
+        let value = self
+            .sc
+            .supply_values
+            .get(&name)
+            .cloned()
+            .unwrap_or_else(|| json!(format!("supplied {name}")));
+        self.trace.result = format!("field={name}");
+        self.terminal("accord_supply_field", json!({"name": name, "value": value}))
+            .await?;
         Ok(())
     }
 
@@ -922,8 +998,11 @@ impl Worker {
             r.summary.clone()
         };
         summary.push_str(&format!(" ({res})"));
-        self.terminal("accord_submit_task", json!({"summary": summary}))
-            .await?;
+        let mut args = json!({"summary": summary});
+        if let Some(d) = &self.sc.implement_data {
+            args["data"] = d.clone();
+        }
+        self.terminal("accord_submit_task", args).await?;
         Ok(())
     }
 

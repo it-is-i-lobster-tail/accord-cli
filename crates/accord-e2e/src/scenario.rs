@@ -25,6 +25,7 @@ pub mod job {
     pub const SELECT: &str = "select";
     pub const CUSTOM: &str = "custom";
     pub const CUSTOM_CHECK: &str = "custom_check";
+    pub const SUPPLY: &str = "supply";
 }
 
 /// Misbehaviours a [`Crash`] entry can ask for.
@@ -210,6 +211,23 @@ pub struct Scenario {
     /// phase's document (the last repeats; default approve).
     #[serde(default)]
     pub custom_verdicts: BTreeMap<String, Vec<String>>,
+    /// Per custom `document` phase id: the `data` objects its author tries,
+    /// in order, in each run until one is accepted (a refused one is
+    /// recorded in the trace's `refusals`). Default: `{phase, round}`.
+    #[serde(default)]
+    pub custom_data: BTreeMap<String, Vec<serde_json::Value>>,
+    /// Per phase id: the `accord_request_interface` arguments the phase's
+    /// author sends in its first run, before its terminal call (outcomes
+    /// in the trace's `interface`).
+    #[serde(default)]
+    pub interface_requests: BTreeMap<String, Vec<serde_json::Value>>,
+    /// Per field name: the value a `supply` job publishes with
+    /// `accord_supply_field` (default: a string naming the field).
+    #[serde(default)]
+    pub supply_values: BTreeMap<String, serde_json::Value>,
+    /// The `data` every implementer passes with `accord_submit_task`.
+    #[serde(default)]
+    pub implement_data: Option<serde_json::Value>,
 }
 
 impl Scenario {
@@ -315,6 +333,17 @@ pub struct TraceLine {
     /// The accepted receipt's record IDs of the terminal call.
     #[serde(default)]
     pub records: Vec<String>,
+    /// Terminal calls refused with a validation error, as
+    /// `<code>:<problem paths joined by ,>`.
+    #[serde(default)]
+    pub refusals: Vec<String>,
+    /// `inputs` of the job's checkin (JSON).
+    #[serde(default)]
+    pub inputs: String,
+    /// How each interface request ended: `accepted`, `already_available:<path>`
+    /// or `error:<code>`.
+    #[serde(default)]
+    pub interface: Vec<String>,
 }
 
 /// The trace location for a scenario file path.

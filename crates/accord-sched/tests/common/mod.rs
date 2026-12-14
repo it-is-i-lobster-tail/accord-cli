@@ -376,6 +376,7 @@ pub fn default_changes(
         JobKind::Research => vec![ch(
             Op::BriefPut,
             &Brief {
+                data: None,
                 summary: "greeting is expected".into(),
                 body: "body".into(),
                 sources: vec![Source {
@@ -396,6 +397,7 @@ pub fn default_changes(
             ch(
                 Op::BaselinePropose,
                 &BaselinePropose {
+                    data: None,
                     rationale: "rationale".into(),
                 },
             ),
@@ -407,7 +409,7 @@ pub fn default_changes(
                 Some(f) => f(b),
                 None => default_plan(b),
             };
-            vec![ch(Op::PlanPropose, &PlanPropose { tasks })]
+            vec![ch(Op::PlanPropose, &PlanPropose { tasks, data: None })]
         }
         JobKind::Implement => {
             implement_in(work_dir, &job.subject_id, true);
@@ -415,6 +417,7 @@ pub fn default_changes(
                 Op::TaskSubmit,
                 &job.subject_id,
                 &TaskSubmit {
+                    data: None,
                     candidate_commit: "0000000000000000000000000000000000000bad".into(),
                     summary: "IMPL-SUMMARY".into(),
                     base_commit: String::new(),
@@ -439,6 +442,7 @@ pub fn default_changes(
             vec![ch(
                 Op::CandidateRecord,
                 &CandidateRecord {
+                    data: None,
                     commit: "0000000000000000000000000000000000000bad".into(),
                     branch: String::new(),
                     tasks,
@@ -470,6 +474,16 @@ pub fn default_changes(
             )]
         }
         JobKind::CustomCheck => vec![approve(&job.subject_id, "", "document is fine")],
+        JobKind::Supply => {
+            let input = job.input.clone().unwrap_or_default();
+            vec![ch(
+                Op::FieldSupply,
+                &accord_core::ops::FieldSupply {
+                    name: input["name"].as_str().unwrap_or_default().to_owned(),
+                    value: serde_json::json!("SUPPLIED-VALUE"),
+                },
+            )]
+        }
         JobKind::Select => vec![ch(
             Op::PlanSelect,
             &accord_core::ops::PlanSelect {
@@ -513,6 +527,7 @@ pub fn verify_changes(job: &Job, fail: &[String]) -> Vec<Change> {
     out.push(ch(
         Op::VerifyComplete,
         &VerifyComplete {
+            data: None,
             summary: "checked".into(),
         },
     ));

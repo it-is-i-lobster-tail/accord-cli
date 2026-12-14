@@ -9,9 +9,9 @@
 use std::collections::BTreeMap;
 
 use accord_core::ops::{
-    ApprovalSubmit, BaselinePropose, CandidateRecord, EvidenceRecord, FindingOpen, OutputSubmit,
-    PlanPropose, PlanSelect, PlanTask, QuestionAsk, Reason, SectionPut, SectionRemove, TaskSubmit,
-    VerifyComplete,
+    ApprovalSubmit, BaselinePropose, CandidateRecord, EvidenceRecord, FieldSupply, FindingOpen,
+    InterfaceRequest as InterfaceRequestOp, OutputSubmit, PlanPropose, PlanSelect, PlanTask,
+    QuestionAsk, Reason, SectionPut, SectionRemove, TaskSubmit, VerifyComplete,
 };
 use accord_core::record::{
     ArtifactRef, Brief, CriterionState, Kind, QuestionOption, Ref, SectionState, Source,
@@ -45,6 +45,7 @@ pub fn terminal_tools(kind: JobKind) -> &'static [&'static str] {
         JobKind::Verify => &["accord_complete_verification"],
         JobKind::Select => &["accord_select_plan"],
         JobKind::Custom => &["accord_submit_output"],
+        JobKind::Supply => &["accord_supply_field"],
     }
 }
 
@@ -65,9 +66,27 @@ macro_rules! spec {
     };
 }
 
+/// The `data` argument of every author terminal tool.
+fn data_schema() -> Value {
+    json!({
+        "type": "object",
+        "description": "Your phase's declared outputs as one JSON object (accord_checkin: outputs.declared lists them; the prompt section \"Outputs you must publish\"). Required when the phase declares required outputs; unknown fields, type errors and fields the service fills itself (outputs.builtin) are refused with a validation error listing every problem. A custom document phase without declared outputs takes any object."
+    })
+}
+
+/// The `data` argument as an optional JSON object.
+fn data_arg(a: &Args) -> Result<Option<Value>, ToolError> {
+    match a.0.get("data") {
+        None | Some(Value::Null) => Ok(None),
+        Some(v @ Value::Object(_)) => Ok(Some(v.clone())),
+        Some(_) => Err(bad_args("argument data must be a JSON object")),
+    }
+}
+
 fn artifact_schema() -> Value {
     object(
         vec![
+            ("data", data_schema()),
             ("sha256", string("sha256 returned by accord_put_artifact.")),
             ("name", string("File name.")),
             ("media_type", string("MIME type.")),
@@ -267,7 +286,72 @@ pub(crate) fn specs() -> Vec<Spec> {
             ),
             ask_question
         ),
+        spec!(
+            "accord_request_interface",
+            "Ask for an input the plan does not give you",
+            &[Op::InterfaceRequest],
+            WRITE,
+            "Ask for data your phase needs but the plan does not hand you. kind field: earlier phase from_phase should publish field name, declared by field ({type, required, description, values, ...} as in plan outputs); kind talk_to: leave for your phase to consult target (an earlier phase id or human; from_phase may name the phase instead). why: what you need it for; without_it: what you will do if the answer is no. The plan is checked at once: a request the plan cannot take (unknown or later phase, a type clash, a repeat of a declined request, the phase's limit reached) is refused with a validation error and the user is not asked; when the value is already available the result says which inputs path to read (already_available). Otherwise the user decides — add it for this objective, add it and save it to the plan, answer directly, or decline — and the outcome reaches you in your prompt and in accord_checkin (interface_requests, inputs). Stop after an accepted request unless you can finish without it.",
+            || object(
+                vec![
+                    (
+                        "kind",
+                        enumeration("field or talk_to.", &["field", "talk_to"])
+                    ),
+                    (
+                        "from_phase",
+                        string(
+                            "field: the earlier phase that should publish the value. talk_to: the phase to consult (or use target)."
+                        )
+                    ),
+                    (
+                        "name",
+                        string("field: the field name (lowercase, e.g. \"api_base_url\").")
+                    ),
+                    (
+                        "field",
+                        json!({
+                            "type": "object",
+                            "description": "field: the declaration of the value, e.g. {\"type\": \"url\", \"description\": \"...\"} (types: bool, int, float, str, text, enum, url, file-path, repo-name, branch-name, worktree-name, commit, pr, list, object)."
+                        })
+                    ),
+                    ("target", string("talk_to: a phase id or human.")),
+                    (
+                        "when",
+                        enumeration(
+                            "talk_to: anytime (default) or no_accord.",
+                            &["anytime", "no_accord"]
+                        )
+                    ),
+                    ("why", string("What you need it for.")),
+                    (
+                        "without_it",
+                        string("What you will do if the request is declined.")
+                    ),
+                ],
+                &["kind", "why"],
+            ),
+            request_interface
+        ),
         // ------------------------------------------------------------ terminal tools
+        spec!(
+            "accord_supply_field",
+            "Publish a requested field",
+            &[Op::FieldSupply],
+            WRITE,
+            "Supply job: publish the one field a later phase asked your finished phase for (job.input.name, declared as job.input.field). value must match the declaration (a validation error lists every problem). The phase is not reopened and its approvals stand. This finishes your job.",
+            || object(
+                vec![
+                    ("name", string("The field name (job.input.name).")),
+                    (
+                        "value",
+                        json!({"description": "The value, as JSON of the declared type."})
+                    ),
+                ],
+                &["name", "value"],
+            ),
+            supply_field
+        ),
         spec!(
             "accord_submit_output",
             "Submit your phase's document",
@@ -279,13 +363,7 @@ pub(crate) fn specs() -> Vec<Spec> {
                     ("title", string("The document's title.")),
                     ("summary", string("The document in one paragraph.")),
                     ("body", string("The document (Markdown).")),
-                    (
-                        "data",
-                        serde_json::json!({
-                            "type": "object",
-                            "description": "Optional structured results (a JSON object) passed to later phases as JSON."
-                        })
-                    ),
+                    ("data", data_schema()),
                 ],
                 &["title", "body"],
             ),
@@ -299,6 +377,7 @@ pub(crate) fn specs() -> Vec<Spec> {
             "Researcher: submit the research brief — what the objective really requires, what exists in the repository, constraints, risks and open points — with its sources. This finishes your job.",
             || object(
                 vec![
+                    ("data", data_schema()),
                     ("summary", string("The findings in a few sentences.")),
                     ("body", string("The full brief (Markdown).")),
                     (
@@ -328,6 +407,7 @@ pub(crate) fn specs() -> Vec<Spec> {
             "Architect: write the design as sections (put creates or replaces the section with that key; remove_sections deletes earlier ones) and propose the result as the baseline, in one call. The baseline pins every current section and acceptance criterion and goes to an independent challenger. In a later round, address the challenge in the job input. This finishes your job.",
             || object(
                 vec![
+                    ("data", data_schema()),
                     (
                         "sections",
                         array(
@@ -389,38 +469,45 @@ pub(crate) fn specs() -> Vec<Spec> {
             WRITE,
             "Planner: submit the implementation plan for the approved baseline as tasks. Every required acceptance criterion must be covered by at least one task; deps name other tasks' keys and must be acyclic. Unchanged tasks from an earlier plan are carried over. This finishes your job.",
             || object(
-                vec![(
-                    "tasks",
-                    array_min(
-                        "The tasks.",
-                        object(
-                            vec![
-                                (
-                                    "key",
-                                    string("Plan-local key, e.g. \"export-csv\" (used by deps).")
-                                ),
-                                ("title", string("Task title.")),
-                                (
-                                    "description",
-                                    string("What to implement, where, and how to know it is done.")
-                                ),
-                                (
-                                    "criteria",
-                                    strings(
-                                        "IDs of the acceptance criteria this task covers (crit_...)."
-                                    )
-                                ),
-                                (
-                                    "deps",
-                                    strings("Keys of tasks that must be approved first.")
-                                ),
-                                ("tests", string("Tests to add or run.")),
-                            ],
-                            &["key", "title", "description", "criteria"],
+                vec![
+                    ("data", data_schema()),
+                    (
+                        "tasks",
+                        array_min(
+                            "The tasks.",
+                            object(
+                                vec![
+                                    (
+                                        "key",
+                                        string(
+                                            "Plan-local key, e.g. \"export-csv\" (used by deps)."
+                                        )
+                                    ),
+                                    ("title", string("Task title.")),
+                                    (
+                                        "description",
+                                        string(
+                                            "What to implement, where, and how to know it is done."
+                                        )
+                                    ),
+                                    (
+                                        "criteria",
+                                        strings(
+                                            "IDs of the acceptance criteria this task covers (crit_...)."
+                                        )
+                                    ),
+                                    (
+                                        "deps",
+                                        strings("Keys of tasks that must be approved first.")
+                                    ),
+                                    ("tests", string("Tests to add or run.")),
+                                ],
+                                &["key", "title", "description", "criteria"],
+                            ),
+                            1,
                         ),
-                        1,
-                    ),
-                )],
+                    )
+                ],
                 &["tasks"],
             ),
             submit_plan
@@ -463,6 +550,7 @@ pub(crate) fn specs() -> Vec<Spec> {
             "Integrator: after merging every approved task into the integration worktree, record the build. The service commits the worktree and fills the commit, branch and task list itself. build_result fail records a failed build (a blocking finding follows). This finishes your job.",
             || object(
                 vec![
+                    ("data", data_schema()),
                     (
                         "build_command",
                         string("The command that built and tested the candidate.")
@@ -519,7 +607,10 @@ pub(crate) fn specs() -> Vec<Spec> {
             WRITE,
             "Tester: finish verification after recording evidence for every criterion in your job (the service checks that none is missing). This finishes your job.",
             || object(
-                vec![("summary", string("The overall verification outcome."))],
+                vec![
+                    ("data", data_schema()),
+                    ("summary", string("The overall verification outcome."))
+                ],
                 &["summary"],
             ),
             complete_verification
@@ -649,6 +740,7 @@ fn checkin_kinds(kind: JobKind) -> &'static [Kind] {
             K::Question,
         ],
         JobKind::Select => &[K::Objective, K::Criterion],
+        JobKind::Supply => &[K::Objective, K::Criterion, K::Published],
         JobKind::Custom | JobKind::CustomCheck => &[
             K::Objective,
             K::Criterion,
@@ -698,6 +790,9 @@ fn instructions(kind: JobKind) -> &'static str {
         JobKind::CustomCheck => {
             "You are the checker of a custom document phase (job.input.phase). Judge the submitted document (job.subject_id) against the kind's check instructions; approve or challenge it with concrete conditions using accord_submit_verdict."
         }
+        JobKind::Supply => {
+            "Your phase (job.input.phase) has finished, but a later phase asked for one more field from it (job.input.name, declared as job.input.field, needed because job.input.why). Work it out from the repository (read-only) and what your phase produced, and publish it with accord_supply_field {name, value}. Do not redo the phase."
+        }
         JobKind::Select => {
             "You are the selector. Read the objective, its criteria and the repository (read-only) and judge its difficulty by blast radius and uncertainty; job.input.options shows what each difficulty runs. Report with accord_select_plan."
         }
@@ -736,6 +831,7 @@ fn checkin(ctx: &Ctx<'_>, _: &Args) -> Result<Value, ToolError> {
             _ => records.push(to_json(r)?),
         }
     }
+    let typed = typed_context(ctx, m.objective_id, &j)?;
     let assignment = match asg {
         Some(a) => json!({
             "id": a.id,
@@ -761,7 +857,68 @@ fn checkin(ctx: &Ctx<'_>, _: &Args) -> Result<Value, ToolError> {
         "records": records,
         "terminal_tools": terminal_tools(j.kind),
         "instructions": format!("{} {COMMON}", instructions(j.kind)),
+        "inputs": typed.inputs,
+        "input_notes": typed.notes,
+        "outputs": typed.outputs,
+        "interface_requests": typed.requests,
     }))
+}
+
+/// The typed-data part of a checkin, re-read at every call.
+struct TypedContext {
+    inputs: Value,
+    notes: Vec<String>,
+    outputs: Value,
+    requests: Vec<Value>,
+}
+
+fn typed_context(ctx: &Ctx<'_>, objective_id: &str, j: &Job) -> Result<TypedContext, ToolError> {
+    let b = ctx.engine.board(objective_id).map_err(engine_err)?;
+    let mut out = TypedContext {
+        inputs: json!({}),
+        notes: Vec::new(),
+        outputs: Value::Null,
+        requests: Vec::new(),
+    };
+    let Some(plan) = b.plan() else {
+        return Ok(out);
+    };
+    let phase_id = accord_engine::plan::job_phase_id(j.input.as_ref());
+    let Some(phase) = accord_engine::plan::job_phase(plan, j.kind, phase_id) else {
+        return Ok(out);
+    };
+    let checker = accord_engine::plan::is_checker(j.kind);
+    if j.kind == JobKind::Supply {
+        out.inputs = json!({ phase.id.clone(): b.phase_published(phase) });
+    } else {
+        let inputs = b.job_inputs(Some(phase), checker);
+        out.inputs = inputs.value;
+        out.notes = inputs.notes;
+    }
+    if !checker && !matches!(j.kind, JobKind::Supply | JobKind::Select) {
+        out.outputs = json!({
+            "phase": phase.id,
+            "scope": phase.outputs.scope,
+            "declared": phase.outputs.declared,
+            "builtin": phase.outputs.builtin.fields.keys().collect::<Vec<_>>(),
+        });
+    }
+    for (q, ask) in b.interface_asks() {
+        if ask.asker_phase != phase.id {
+            continue;
+        }
+        let answer = q.data.answer.as_ref();
+        out.requests.push(json!({
+            "question_id": q.rec.id,
+            "state": q.state,
+            "request": ask.request,
+            "outcome": ask.outcome,
+            "supply_pending": ask.supply_pending(),
+            "path": ask.field_target().map(|(f, n)| format!("inputs.{f}.{n}")),
+            "text": answer.map(|x| x.text.clone()).unwrap_or_default(),
+        }));
+    }
+    Ok(out)
 }
 
 fn board(ctx: &Ctx<'_>, a: &Args) -> Result<Value, ToolError> {
@@ -860,7 +1017,21 @@ fn worker_err(ctx: &Ctx<'_>, e: accord_core::Error) -> ToolError {
         ),
         _ => format!("Accord failed internally; the call was not applied. You may call {tool} again."),
     };
+    let validation = e
+        .details
+        .as_ref()
+        .and_then(|d| d.get("kind"))
+        .and_then(Value::as_str)
+        == Some(accord_engine::typed::VALIDATION);
     let mut t = engine_err(e);
+    if validation {
+        t.code = accord_engine::typed::VALIDATION.to_owned();
+        t.message = format!(
+            "{} — Your {tool} call was refused: details.problems lists every problem with its path. Nothing was recorded; fix all of them and call {tool} again.",
+            t.message
+        );
+        return t;
+    }
     t.message = format!("{} — {hint}", t.message);
     t
 }
@@ -983,6 +1154,89 @@ fn ask_question(ctx: &Ctx<'_>, a: &Args) -> Result<Value, ToolError> {
     )
 }
 
+fn request_interface(ctx: &Ctx<'_>, a: &Args) -> Result<Value, ToolError> {
+    let j = job(ctx)?;
+    let field = match a.0.get("field") {
+        None | Some(Value::Null) => None,
+        Some(v @ Value::Object(_)) => Some(v.clone()),
+        Some(Value::String(t)) => Some(json!({ "type": t })),
+        Some(_) => return Err(bad_args("argument field must be an object ({type, ...})")),
+    };
+    let p = InterfaceRequestOp {
+        kind: a.trimmed("kind"),
+        from_phase: a.trimmed("from_phase"),
+        name: a.trimmed("name"),
+        field,
+        target: a.trimmed("target"),
+        when: a.trimmed("when"),
+        max: 0,
+        why: a.s("why"),
+        without_it: a.s("without_it"),
+    };
+    let res = report(
+        ctx,
+        a,
+        vec![change(Op::InterfaceRequest, "", &p)?],
+        BTreeMap::new(),
+    );
+    match res {
+        Ok(r) => accepted(
+            &r,
+            false,
+            format!(
+                "Request sent to the user. If you can finish without it, continue and finish with {}. If you cannot, stop now: your job is re-run with the outcome (see interface_requests and inputs in accord_checkin).",
+                finish_with(j.kind)
+            ),
+        ),
+        Err(e)
+            if e.details
+                .as_ref()
+                .and_then(|d| d.get("kind"))
+                .and_then(Value::as_str)
+                == Some(accord_engine::typed::ALREADY_AVAILABLE) =>
+        {
+            let path = e
+                .details
+                .as_ref()
+                .and_then(|d| d.get("path"))
+                .cloned()
+                .unwrap_or(Value::Null);
+            Ok(json!({
+                "accepted": false,
+                "terminal": false,
+                "already_available": true,
+                "path": path,
+                "next": format!(
+                    "Nothing to ask: the plan already gives you this. Read it at {} in accord_checkin's inputs and continue.",
+                    path.as_str().unwrap_or_default()
+                ),
+            }))
+        }
+        Err(e) => Err(e),
+    }
+}
+
+fn supply_field(ctx: &Ctx<'_>, a: &Args) -> Result<Value, ToolError> {
+    let j = job(ctx)?;
+    if j.kind != JobKind::Supply {
+        return Err(ToolError::new(
+            codes::UNKNOWN_TOOL,
+            format!("a {} job does not supply fields", j.kind),
+        ));
+    }
+    let p = FieldSupply {
+        name: a.trimmed("name"),
+        value: a.0.get("value").cloned().unwrap_or(Value::Null),
+    };
+    let r = report(
+        ctx,
+        a,
+        vec![change(Op::FieldSupply, "", &p)?],
+        BTreeMap::new(),
+    )?;
+    accepted(&r, true, STOP)
+}
+
 fn submit_brief(ctx: &Ctx<'_>, a: &Args) -> Result<Value, ToolError> {
     #[derive(Debug, Default, Deserialize)]
     struct SourceArg {
@@ -995,6 +1249,7 @@ fn submit_brief(ctx: &Ctx<'_>, a: &Args) -> Result<Value, ToolError> {
     }
     let sources: Vec<SourceArg> = a.decode("sources")?;
     let p = Brief {
+        data: data_arg(a)?,
         summary: a.trimmed("summary"),
         body: a.s("body"),
         sources: sources
@@ -1040,6 +1295,7 @@ fn propose_design(ctx: &Ctx<'_>, a: &Args) -> Result<Value, ToolError> {
         Op::BaselinePropose,
         "",
         &BaselinePropose {
+            data: data_arg(a)?,
             rationale: a.s("rationale"),
         },
     )?);
@@ -1091,11 +1347,7 @@ fn submit_output(ctx: &Ctx<'_>, a: &Args) -> Result<Value, ToolError> {
             format!("a {} job does not submit a document", j.kind),
         ));
     }
-    let data = match a.0.get("data") {
-        None | Some(Value::Null) => None,
-        Some(v @ Value::Object(_)) => Some(v.clone()),
-        Some(_) => return Err(bad_args("argument data must be a JSON object")),
-    };
+    let data = data_arg(a)?;
     let p = OutputSubmit {
         phase: accord_engine::plan::job_phase_id(j.input.as_ref())
             .unwrap_or_default()
@@ -1132,6 +1384,7 @@ fn submit_plan(ctx: &Ctx<'_>, a: &Args) -> Result<Value, ToolError> {
     }
     let tasks: Vec<TaskArg> = a.decode("tasks")?;
     let p = PlanPropose {
+        data: data_arg(a)?,
         tasks: tasks
             .into_iter()
             .map(|t| PlanTask {
@@ -1168,6 +1421,7 @@ fn submit_task(ctx: &Ctx<'_>, a: &Args) -> Result<Value, ToolError> {
     let task = own_task(ctx)?;
     let p = TaskSubmit {
         summary: a.s("summary"),
+        data: data_arg(a)?,
         ..Default::default()
     };
     let r = report(
@@ -1231,6 +1485,7 @@ fn record_candidate(ctx: &Ctx<'_>, a: &Args) -> Result<Value, ToolError> {
         ),
     };
     let p = CandidateRecord {
+        data: data_arg(a)?,
         commit: String::new(),
         branch: String::new(),
         tasks,
@@ -1276,6 +1531,7 @@ fn record_evidence(ctx: &Ctx<'_>, a: &Args) -> Result<Value, ToolError> {
 
 fn complete_verification(ctx: &Ctx<'_>, a: &Args) -> Result<Value, ToolError> {
     let p = VerifyComplete {
+        data: data_arg(a)?,
         summary: a.s("summary"),
     };
     let r = report(

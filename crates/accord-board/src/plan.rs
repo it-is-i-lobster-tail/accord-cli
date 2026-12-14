@@ -127,7 +127,8 @@ impl Board {
 
     // ------------------------------------------------------------ user gates
 
-    /// The results of `phase` the user must approve (`human.approve`), as
+    /// The results of `phase` the user approves when `human` requires it
+    /// ([`Board::human_needed`]), as
     /// question subjects `<phase id>:<record id>@<rev or commit>`. Empty
     /// while the phase has no accepted result.
     pub fn approval_subjects(&self, phase: &ResolvedPhase) -> Vec<String> {
@@ -188,7 +189,7 @@ impl Board {
             return Vec::new();
         };
         let mut out = Vec::new();
-        for p in plan.phases.iter().filter(|p| p.human_approve) {
+        for p in plan.phases.iter().filter(|p| self.human_needed(p)) {
             for s in self.approval_subjects(p) {
                 if !self.user_answered(Escalation::PhaseApproval, &s, OPT_APPROVE) {
                     out.push((p.id.clone(), s));
@@ -259,13 +260,13 @@ impl Board {
         }
     }
 
-    /// Whether `phase` is done: result accepted and, with `human.approve`,
-    /// approved by the user.
+    /// Whether `phase` is done: result accepted and, when `human` requires
+    /// it ([`Board::human_needed`]), approved by the user.
     pub fn phase_done(&self, phase: &ResolvedPhase) -> bool {
         if !self.phase_result_done(phase) {
             return false;
         }
-        !phase.human_approve
+        !self.human_needed(phase)
             || self
                 .approval_subjects(phase)
                 .iter()

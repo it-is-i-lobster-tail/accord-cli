@@ -266,8 +266,8 @@ are checked against the field's type.
 
 ## Asking for a new interface
 
-Agents never edit plans, but any agent may request an interface
-when it is missing something: a typed field an earlier phase should supply
+Agents never edit plans, but any agent may request an interface (the
+worker tool `accord_request_interface`) when it is missing something: a typed field an earlier phase should supply
 (the field becomes an `outputs` entry there and an `inputs` entry on the
 asker) or leave to consult a phase (a `talk_to` entry). Accord turns the
 request into a validated change, shows it to the user as a YAML diff, and the
@@ -275,7 +275,9 @@ user adds it for this objective, adds and saves it to the plan, answers
 directly, or declines. Impossible requests (unknown phase, a later phase
 supplying an earlier one, a name taken with another type) are refused
 without asking. `max_interface_requests` bounds requests per phase (default
-3; 0 turns the tool off).
+3; 0 turns the tool off). When the supplying phase has already finished, its
+author publishes just that field in a short supply job
+(`accord_supply_field`); the phase is not redone and its approvals stand.
 
 ## Manager
 

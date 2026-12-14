@@ -42,6 +42,7 @@ pub mod plan;
 mod reads;
 pub mod report;
 pub mod runtime;
+pub mod typed;
 pub mod validation;
 pub mod workflow;
 #[doc(hidden)]
@@ -67,7 +68,7 @@ use time::OffsetDateTime;
 use tokio::sync::broadcast;
 
 pub use events::Committed;
-pub use plan::{PlanSnapshot, PlanSource, StaticPlanSource};
+pub use plan::{PlanSnapshot, PlanSource, SavePlan, StaticPlanSource};
 pub use runtime::{AttemptOutcome, OutcomeKind};
 
 /// The StatusReason of an objective blocked because provider independence

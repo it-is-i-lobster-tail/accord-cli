@@ -139,6 +139,7 @@ fn kinds_prefixes_and_states() {
         (Kind::Exception, "exception", "exc"),
         (Kind::Decision, "decision", "dec"),
         (Kind::Output, "output", "out"),
+        (Kind::Published, "published", "pub"),
     ];
     assert_eq!(Kind::ALL.len(), want.len());
     for (k, s, p) in want {
@@ -249,7 +250,8 @@ fn kinds_prefixes_and_states() {
             "plan_selection",
             "phase_approval",
             "acceptance",
-            "output_rounds"
+            "output_rounds",
+            "interface_request"
         ]
     );
 }
@@ -356,6 +358,7 @@ fn criterion_payload() {
 #[test]
 fn research_and_design_payloads() {
     let b = Brief {
+        data: None,
         summary: "s".into(),
         body: "b".into(),
         sources: vec![
@@ -378,6 +381,7 @@ fn research_and_design_payloads() {
     );
     // Go writes a nil slice as null; Rust writes [].
     let empty = Brief {
+        data: None,
         summary: "s".into(),
         body: "b".into(),
         sources: vec![],
@@ -607,6 +611,7 @@ fn question_payload() {
         source: "coordinator".into(),
         escalation: Some(Escalation::ReviewCycles),
         subject_id: "task_1".into(),
+        interface: None,
         answer: Some(Answer {
             option_key: "a".into(),
             text: "go".into(),
@@ -768,6 +773,7 @@ fn job_kinds() {
         (JobKind::Select, "select", Persona::Selector),
         (JobKind::Custom, "custom", Persona::Author),
         (JobKind::CustomCheck, "custom_check", Persona::Checker),
+        (JobKind::Supply, "supply", Persona::Author),
     ];
     assert_eq!(JobKind::ALL.len(), want.len());
     for (k, s, p) in want {
@@ -1068,6 +1074,7 @@ fn op_cases() -> Vec<(Op, Value, ChangeData)> {
             Op::BriefPut,
             json!({"summary": "s", "body": "b", "sources": [{"title": "t"}]}),
             ChangeData::BriefPut(Brief {
+                data: None,
                 summary: "s".into(),
                 body: "b".into(),
                 sources: vec![Source {
@@ -1095,6 +1102,7 @@ fn op_cases() -> Vec<(Op, Value, ChangeData)> {
             json!({"rationale": "r"}),
             ChangeData::BaselinePropose(BaselinePropose {
                 rationale: "r".into(),
+                data: None,
             }),
         ),
         (
@@ -1120,6 +1128,7 @@ fn op_cases() -> Vec<(Op, Value, ChangeData)> {
                         ..Default::default()
                     },
                 ],
+                data: None,
             }),
         ),
         (
@@ -1143,6 +1152,7 @@ fn op_cases() -> Vec<(Op, Value, ChangeData)> {
                 summary: "done".into(),
                 base_commit: "b0".into(),
                 branch: "accord/task_1".into(),
+                data: None,
             }),
         ),
         (
@@ -1169,6 +1179,7 @@ fn op_cases() -> Vec<(Op, Value, ChangeData)> {
                 build_result: CheckResult::Pass,
                 build_log: None,
                 notes: String::new(),
+                data: None,
             }),
         ),
         (
@@ -1268,6 +1279,7 @@ fn op_cases() -> Vec<(Op, Value, ChangeData)> {
             json!({"summary": "all criteria checked"}),
             ChangeData::VerifyComplete(VerifyComplete {
                 summary: "all criteria checked".into(),
+                data: None,
             }),
         ),
         (
@@ -1298,6 +1310,30 @@ fn op_cases() -> Vec<(Op, Value, ChangeData)> {
                 summary: "S".into(),
                 body: "B".into(),
                 data: Some(json!({"risks": 2})),
+            }),
+        ),
+        (
+            Op::InterfaceRequest,
+            json!({"kind": "field", "from_phase": "design", "name": "api_url",
+                   "field": {"type": "url"}, "why": "w", "without_it": "guess"}),
+            ChangeData::InterfaceRequest(accord_core::ops::InterfaceRequest {
+                kind: "field".into(),
+                from_phase: "design".into(),
+                name: "api_url".into(),
+                field: Some(json!({"type": "url"})),
+                target: String::new(),
+                when: String::new(),
+                max: 0,
+                why: "w".into(),
+                without_it: "guess".into(),
+            }),
+        ),
+        (
+            Op::FieldSupply,
+            json!({"name": "api_url", "value": "https://x.example"}),
+            ChangeData::FieldSupply(accord_core::ops::FieldSupply {
+                name: "api_url".into(),
+                value: json!("https://x.example"),
             }),
         ),
     ]
@@ -1336,6 +1372,8 @@ fn op_names() {
         "plan.select",
         "objective.set_plan",
         "output.submit",
+        "interface.request",
+        "field.supply",
     ];
     assert_eq!(Op::STRS, want);
     for (op, s) in Op::ALL.iter().zip(want) {

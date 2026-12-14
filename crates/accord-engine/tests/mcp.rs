@@ -23,6 +23,7 @@ fn brief(s: &str) -> Change {
     ch(
         Op::BriefPut,
         &Brief {
+            data: None,
             summary: s.into(),
             body: "b".into(),
             ..Default::default()
@@ -142,32 +143,53 @@ fn token_lifecycle() {
 fn allowed_ops_per_job_kind() {
     use Op::*;
     let table: &[(JobKind, &[Op])] = &[
-        (JobKind::Research, &[BriefPut, FindingOpen, QuestionAsk]),
+        (
+            JobKind::Research,
+            &[BriefPut, FindingOpen, QuestionAsk, InterfaceRequest],
+        ),
         (
             JobKind::Design,
-            &[BaselinePropose, FindingOpen, QuestionAsk],
+            &[BaselinePropose, FindingOpen, QuestionAsk, InterfaceRequest],
         ),
         (
             JobKind::Challenge,
-            &[ApprovalSubmit, FindingOpen, QuestionAsk],
+            &[ApprovalSubmit, FindingOpen, QuestionAsk, InterfaceRequest],
         ),
-        (JobKind::Plan, &[PlanPropose, FindingOpen, QuestionAsk]),
+        (
+            JobKind::Plan,
+            &[PlanPropose, FindingOpen, QuestionAsk, InterfaceRequest],
+        ),
         (
             JobKind::PlanCheck,
-            &[ApprovalSubmit, FindingOpen, QuestionAsk],
+            &[ApprovalSubmit, FindingOpen, QuestionAsk, InterfaceRequest],
         ),
         (
             JobKind::Implement,
-            &[TaskSubmit, TaskBlock, FindingOpen, QuestionAsk],
+            &[
+                TaskSubmit,
+                TaskBlock,
+                FindingOpen,
+                QuestionAsk,
+                InterfaceRequest,
+            ],
         ),
-        (JobKind::Review, &[ApprovalSubmit, FindingOpen, QuestionAsk]),
+        (
+            JobKind::Review,
+            &[ApprovalSubmit, FindingOpen, QuestionAsk, InterfaceRequest],
+        ),
         (
             JobKind::Integrate,
-            &[CandidateRecord, FindingOpen, QuestionAsk],
+            &[CandidateRecord, FindingOpen, QuestionAsk, InterfaceRequest],
         ),
         (
             JobKind::Verify,
-            &[VerifyComplete, EvidenceRecord, FindingOpen, QuestionAsk],
+            &[
+                VerifyComplete,
+                EvidenceRecord,
+                FindingOpen,
+                QuestionAsk,
+                InterfaceRequest,
+            ],
         ),
     ];
     for (kind, want) in table {
@@ -197,7 +219,7 @@ fn allowed_ops_per_job_kind() {
     let c = h.claim(&j.id);
     let mut got = h.eng.allowed_ops(&c.who);
     got.sort();
-    let mut want = vec![BriefPut, FindingOpen, QuestionAsk];
+    let mut want = vec![BriefPut, FindingOpen, QuestionAsk, InterfaceRequest];
     want.sort();
     assert_eq!(got, want);
     // An op of the persona but not of this job kind is forbidden: an
@@ -217,6 +239,7 @@ fn allowed_ops_per_job_kind() {
         ch(
             BaselinePropose,
             &accord_core::ops::BaselinePropose {
+                data: None,
                 rationale: "r".into(),
             },
         ),
@@ -366,6 +389,7 @@ fn worker_commit_ignored_with_inspector() {
         Op::TaskSubmit,
         &task,
         &TaskSubmit {
+            data: None,
             candidate_commit: "claimed".into(),
             summary: "s".into(),
             base_commit: "base0".into(),
@@ -493,6 +517,7 @@ fn verify_complete_rules() {
         ch(
             Op::VerifyComplete,
             &VerifyComplete {
+                data: None,
                 summary: "s".into(),
             },
         )

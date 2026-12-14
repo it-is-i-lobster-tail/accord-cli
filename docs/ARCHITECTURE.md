@@ -307,7 +307,9 @@ Every worker sees `accord_checkin` (call first: assignment, job
 `{id, kind, subject_id, round, input}`, objective, the record kinds its role
 needs, cursor, instructions, `terminal_tools`), `accord_board`,
 `accord_record`, `accord_events`, `accord_ack`, `accord_evidence`,
-`accord_put_artifact`, `accord_report_finding`, `accord_ask_question`, plus:
+`accord_put_artifact`, `accord_report_finding`, `accord_ask_question`,
+`accord_request_interface` (`interface.request`; withheld when the phase's
+`max_interface_requests` is 0, and for select and supply jobs), plus:
 
 | job kind | persona | step tools | terminal tool (op) |
 |---|---|---|---|
@@ -323,6 +325,20 @@ needs, cursor, instructions, `terminal_tools`), `accord_board`,
 | verify | tester | `accord_record_evidence` (`evidence.record`, one per criterion) | `accord_complete_verification` (`verify.complete`) |
 | custom | author (a custom `document` phase) | — | `accord_submit_output` (`output.submit`: title, summary, body, optional `data` object) |
 | custom_check | checker (of a custom `document` phase) | — | `accord_submit_verdict` (`approval.submit` on the output at its current rev) |
+| supply | the supplying phase's author agent (own assignment/session of that phase, read-only checkout; no other Accord write tools) | — | `accord_supply_field` (`field.supply`: `{name, value}`) |
+
+Every author terminal tool (`accord_submit_brief`, `accord_propose_design`,
+`accord_submit_plan`, `accord_submit_task`, `accord_record_candidate`,
+`accord_complete_verification`, `accord_submit_output`) takes an optional
+`data` object: the phase's declared outputs (see "Typed data"). A refused
+`data` comes back as tool error code `validation` with `details.problems`
+(`[{path, message}]`, every problem); nothing is recorded and the worker may
+retry. `accord_checkin` also returns `inputs` (the phase's resolved inputs,
+re-read at every call), `input_notes` (inputs omitted because their phase
+was skipped), `outputs` (`{phase, scope, declared, builtin}` for authors) and
+`interface_requests` (this phase's requests: request, outcome, `path` to read,
+`supply_pending`). `accord_request_interface` answers "already available"
+as a successful result `{already_available: true, path}`.
 
 A custom `changes` phase reuses implement/review: its task (key
 `phase-<id>`, `phase` = the phase id) is run by the phase's agent as
@@ -361,7 +377,9 @@ then block the task). Errors carry a hint (re-check in, fix arguments, stop).
 | — on a task | | state in_review and `candidate_commit` equals the task's → approved; challenge → implementing with `review_cycles+1`, or escalated at `max_review_cycles × (1 + continue grants)` |
 | — on a candidate | | optional commit must match; recorded only (no effect on readiness) |
 | — on an output | | the phase's checker assignment (subject `<obj>:<phase>`; provider ≠ the author's when the check has `independent_provider`) or user; output proposed → approved (`accepted_round` = round) / challenged. The approval binds to the exact output revision |
-| `output.submit` | the phase's author (custom job) | the job's phase is a custom `document` phase (`phase`, if given, must match); title and body non-blank; `data`, if given, a JSON object (stored, not schema-checked); the phase's output (record `out_…`, key = phase id) not proposed or approved. Creates it or writes a new revision: round + 1, `submitted_rev`, state proposed |
+| `output.submit` | the phase's author (custom job) | the job's phase is a custom `document` phase (`phase`, if given, must match); title and body non-blank; `data`, if given, a JSON object, validated against the phase's declared outputs when it declares any (free-form otherwise; see "Typed data"); the phase's output (record `out_…`, key = phase id) not proposed or approved. Creates it or writes a new revision: round + 1, `submitted_rev`, state proposed |
+| `interface.request` | any agent of an agent job (not select/supply) | the job's phase allows requests (`max_interface_requests` > 0, else `forbidden`); `why` non-blank; `kind` field (`from_phase`, `name`, `field` = a field declaration) or talk_to (`target` or `from_phase`, `when`, `max`); not a repeat of a declined request (same kind, supplier/target, asker, name); not the same request already open (`gate`); fewer than `max_interface_requests` earlier requests of this phase reached the user; `accord_plan::propose_interface` on the objective's resolved plan and the plan file (at the objective's config commit vs now) accepts it. Refusals: `invalid` with `details.kind = "validation"`; nothing to change: `invalid` with `details.kind = "already_available"` and `details.path`. Otherwise an `interface_request` question (see "Typed data") |
+| `field.supply` | the supply job's agent | `name` = the job's field; the value fits the field's declaration (and its repository checks); stored in the phase's `published.supplied` (a new revision of the published record; the phase's result and approvals are untouched); the request is marked supplied |
 | `plan.propose` | planner | current approved baseline and no current approved plan; ≥ 1 task; unique keys (no `~r`), titles; criteria active; deps name other plan tasks, acyclic; every active required criterion covered. A live non-corrective earlier task with the same key and content is carried over; other live non-corrective tasks are cancelled; new tasks `planned` (key suffixed `~r<round>` if taken) |
 | `task.submit` | the task's implementer | task implementing; commit, base and branch from the inspector (worker values ignored; payload used only if the worktree does not exist); commit non-empty and ≠ base when the base is known → in_review |
 | `task.block` | the task's implementer | reason; task implementing → blocked (a `task_blocked` question follows) |
@@ -371,7 +389,7 @@ then block the task). Errors carry a hint (re-check in, fix arguments, stop).
 | `finding.open` | anyone | title; criteria active; task exists; `phase`, if given, names a custom phase of the plan. Candidate = the verify job's subject for a tester, else the current candidate |
 | `finding.resolve` / `finding.dismiss` | user | finding open or routed; its unapproved corrective task is cancelled and its open product question withdrawn |
 | `question.ask` | agents | title; no options (free-text question) or ≥ 2, keys/labels unique and non-blank; `blocks` name tasks or criteria of the objective (empty = objective-wide; for implement/review jobs the tool fills in the job's task) |
-| `question.answer` | user | question open; an existing option key or text; escalations with options need a key (except `task_blocked`, `product_finding`) |
+| `question.answer` | user | question open; an existing option key or text; escalations with options need a key (except `task_blocked`, `product_finding`). `interface_request`: `add`, `add_and_save` (only when offered), `answer` (text, or `value` = JSON of the field type, validated) or `decline` (optional text) |
 | `exception.accept` | user | rationale; names ≥ 1 active criterion or existing finding; covered routed findings' corrective tasks are cancelled |
 | `exception.revoke` | user | exception accepted → revoked; covered routed findings whose corrective task was cancelled return to open |
 | `job.retry` | user | a failed or cancelled job of the objective: re-queued with a fresh attempt budget; open `job_failed`/`no_progress` questions on it answered `retry`; a failed objective → active |
@@ -411,7 +429,13 @@ the `accord-config` repository; default: built-in plans, no selector, i.e.
   approved by the coordinator; open objections become non-blocking findings;
   for correction rounds the findings are accepted and a still-failing
   required criterion leaves the objective `blocked`).
-- **User gates**: `human.approve` → a `phase_approval` question once the
+- **User gates**: `human` (`approve: always|never|when` + `when`
+  conditions; `human.approve: true|false` still reads as always/never) is
+  evaluated with `accord_plan::human_required` when the phase's result is
+  accepted (`Board::human_needed`): facts = the objective's difficulty, the
+  phase's declared outputs (per-task arrays for task-scoped phases), the
+  check rounds it used, and `consulted` (`Board::phase_consulted`, always
+  false until consultations exist). Required → a `phase_approval` question once the
   phase's result is approved (reject + text reopens the phase with the text
   as guidance); `acceptance: user` → an `acceptance` question when every
   phase is done; `acceptance: none` completes when the last phase is done.
@@ -443,6 +467,63 @@ the `accord-config` repository; default: built-in plans, no selector, i.e.
   document beyond it raises `output_rounds` (or applies `on_no_accord`).
   `acceptance: user|none` completes after the last phase, custom ones
   included.
+
+- **Typed data** (`docs/PLANS.md` "Typed inputs and outputs"; engine
+  `typed.rs`, board `published.rs` / `interface.rs`):
+  - *Declared outputs* are validated on the terminal report with
+    `accord_plan::validate_outputs` (missing required, unknown, wrong type;
+    paths prefixed `data.`), then `deferred_output_checks` run through the
+    `WorkspaceInspector` (`file_exists` in the job's workspace,
+    `commit_exists` in the repository; skipped when the inspector cannot
+    tell). A worker value for a built-in (service-filled) name is refused.
+    A phase with required outputs and no `data` is refused. Scope: per task
+    for implement and `changes` phases (`data` on `task.submit`), per phase
+    otherwise. Reports by the user or the coordinator are not checked.
+  - *Storage*: one `published` record per phase (`pub_…`, key = phase id):
+    `submitted` (declared values per submission subject: brief, baseline,
+    plan, task or candidate id), `service` (per-task `files`, observed at
+    `task.submit` with `WorkspaceInspector::changed_files`) and `supplied`
+    (fields added later by supply jobs). Documents keep their declared
+    values on the output's `data`. Nothing binds to published revisions, so
+    adding a supplied value never reopens a phase or invalidates approvals.
+  - *Published JSON* (`Board::phase_published`, the one function used by
+    prompts, checkin, conditions and views): research `brief {summary,
+    body}`; design `baseline {round, sections: [keys]}`; breakdown
+    `tasks [{id, title, criteria, deps}]`; implement / changes `tasks: {<task
+    id>: {branch, worktree, base, head, files, …declared}}` for approved
+    tasks; integrate `branch`, `head`, `merged` (task commits) + declared;
+    verify `criteria: {<criterion id>: {result, command, exit_code}}` +
+    declared; document `title`, `summary`, `body` + declared; every phase
+    adds its `supplied` fields. `<phase>.<field>` of a per-task (or
+    per-criterion) field is `{id: value}`. Only accepted results publish.
+  - *Inputs* (`Board::job_inputs`): the phase's normalised `inputs` (the
+    check's for checkers): `<phase>` = everything published, `<phase>.<field>`
+    = that field; built-in items are rendered as before. Without a list:
+    everything every earlier phase published, except that the tester (a
+    `verify` phase) gets nothing from breakdown or implement (fresh eyes).
+    Missing optional values are omitted; each phase skipped for the
+    objective adds a one-line note; values the user answered directly to
+    this phase's interface requests are added under `<from>.<name>`. The
+    scheduler renders an `## Inputs` section with the JSON object
+    `{"inputs": …}`; checkin returns the same object.
+  - *Interface requests*: `interface.request` raises an `interface_request`
+    question (subject `<asking phase>:<n>`, source = the asking agent, blocks
+    the task for implement/review jobs, else objective-wide) carrying the
+    request, the amended `ResolvedPlan`, the YAML diff (the plan file's when
+    it can be amended, else the affected phases'), whether saving is offered
+    (and whether comments would be lost) and whether the supplier had
+    finished. Answers: `add` → the amended plan becomes a new revision of the
+    objective's plan (decision record, source user); `add_and_save` → also
+    `PlanSource::save_plan` (accord-config `ConfigRepo::save_plan`, actor =
+    the user, message naming the objective, phase and agent; the engine never
+    writes files); `answer` → the value (validated against the field) is
+    delivered to the asker as input `<from>.<name>`, no plan change; `decline`
+    → refusal (+ text). Then the asker is revisited like any question's asker
+    and its job runs again (`answered_since`). If the supplier had finished
+    when the user answered `add`/`add_and_save`, a `supply` job (key
+    `supply:<question>`) runs first and the asker's phase waits for it; an
+    unfinished supplier publishes the field as part of its (now required)
+    outputs. `talk_to` requests only amend the plan.
 
 ## Workflow (`advance`)
 
@@ -631,7 +712,12 @@ custom phase in progress shows as phase `custom` with the objective's
 reopened; an unapproved document of a present phase is a readiness gap. The
 board lists outputs (Design view: documents before the first code-producing
 phase, Work view: later ones) and phase tasks with their `phase`; the
-overview's plan summary lists the custom phases.
+overview's plan summary lists the custom phases and the objective's
+interface `amendments`; the overview's `published` holds every phase's
+published data (by phase id); an open `interface_request` question carries
+`interface` (request, why, diff, whether saving is offered and loses
+comments, whether the supplier had finished, the outcome and any commit);
+`accord_record` / `accord_snapshot` show the `published` records.
 
 ## Scheduler and executor (`accord-sched`)
 
@@ -660,6 +746,7 @@ cancels the executor and leaves the attempt to recovery.
 | integrate | `integration`, branch `accord/<obj>/integration` | from base branch head; the executor merges approved task commits in dependency order and leaves conflicts to the integrator | write |
 | verify | `verify-<cand>` | detached at the candidate commit, recreated each run; verification env `setup` commands run first (failure → retry), env vars set | write |
 | custom, custom_check | `read-<assignment>` | detached at base branch head | read-only; network when the kind says so |
+| supply | `read-<assignment>` | detached at base branch head | read-only |
 
 **Executor** (one task per attempt): context (job subject must still be
 actionable, else `Rejected`/gate) → workspace (errors → `Retry`) → prompt

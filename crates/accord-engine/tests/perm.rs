@@ -74,6 +74,7 @@ fn authentication() {
         vec![ch(
             Op::BriefPut,
             &Brief {
+                data: None,
                 summary: "s".into(),
                 ..Default::default()
             },
@@ -127,6 +128,7 @@ fn agent_on_another_objective() {
     let brief = vec![ch(
         Op::BriefPut,
         &Brief {
+            data: None,
             summary: "s".into(),
             ..Default::default()
         },

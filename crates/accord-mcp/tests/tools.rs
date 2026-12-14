@@ -25,6 +25,7 @@ const BASE_WORKER: &[&str] = &[
     "accord_put_artifact",
     "accord_report_finding",
     "accord_ask_question",
+    "accord_request_interface",
 ];
 
 const USER_TOOLS: &[&str] = &[
@@ -856,6 +857,15 @@ async fn play(env: &Env, obj: &str, c: &Claimed, commits: &mut u32) {
                 json!({"sections": [{"key": "overview", "title": "Overview", "body": "design"},
                                     {"key": "format", "title": "Format", "body": "RFC 4180"}],
                        "rationale": "simple"}),
+            )
+            .await
+        }
+        JobKind::Supply => {
+            let name = ci["job"]["input"]["name"].as_str().unwrap_or_default().to_owned();
+            Env::call(
+                &w,
+                "accord_supply_field",
+                json!({"name": name, "value": "supplied"}),
             )
             .await
         }

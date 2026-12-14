@@ -306,6 +306,7 @@ async fn full_objective_end_to_end() {
                 // "third" leaves its work uncommitted: the service commits it.
                 implement_in(&c.inv.work_dir, &job.subject_id, key != "third");
                 let sub = accord_core::ops::TaskSubmit {
+                    data: None,
                     candidate_commit: "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef".into(),
                     summary: "IMPL-SUMMARY".into(),
                     base_commit: "bogus".into(),
@@ -1207,6 +1208,7 @@ async fn recovery_without_terminal_keeps_commits_and_resumes() {
                 if job.kind == JobKind::Implement {
                     // The resumed run adds nothing and submits.
                     let sub = accord_core::ops::TaskSubmit {
+                        data: None,
                         candidate_commit: "bogus".into(),
                         summary: "already done".into(),
                         base_commit: String::new(),

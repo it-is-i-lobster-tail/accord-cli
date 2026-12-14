@@ -279,6 +279,23 @@ pub(crate) fn resolve_subjects(b: &Board, job: &Job, asg: &Assignment) -> Result
             }
             s.output = Some(o.clone());
         }
+        JobKind::Supply => {
+            let qid = job
+                .input
+                .as_ref()
+                .and_then(|v| v.get("question"))
+                .and_then(|v| v.as_str())
+                .unwrap_or_default();
+            let owed = b
+                .interface_asks()
+                .iter()
+                .any(|(q, a)| q.rec.id == qid && a.supply_pending());
+            if !owed {
+                return Err(Error::gate(format!(
+                    "interface request {qid:?} no longer waits for this field"
+                )));
+            }
+        }
         JobKind::Research | JobKind::Design | JobKind::Integrate => {}
     }
     Ok(s)

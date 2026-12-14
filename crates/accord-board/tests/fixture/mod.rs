@@ -194,6 +194,7 @@ impl Fx {
             "brief",
             BriefState::Current,
             model::Brief {
+                data: None,
                 summary: "CSV export is expected".into(),
                 body: "long body".into(),
                 sources: vec![model::Source {

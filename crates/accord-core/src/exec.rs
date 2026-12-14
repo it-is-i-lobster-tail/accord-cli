@@ -315,6 +315,9 @@ string_enum! {
         Custom = "custom",
         /// checker → verdict on the document of a custom `document` phase.
         CustomCheck = "custom_check",
+        /// the author of a finished phase → one field an interface request
+        /// added to its outputs (persona: the phase author's).
+        Supply = "supply",
     }
 }
 
@@ -334,6 +337,9 @@ impl JobKind {
             JobKind::Select => Persona::Selector,
             JobKind::Custom => Persona::Author,
             JobKind::CustomCheck => Persona::Checker,
+            // Nominal: a supply job runs on the supplying phase author's
+            // assignment, whatever its persona.
+            JobKind::Supply => Persona::Author,
         }
     }
 

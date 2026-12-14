@@ -57,12 +57,14 @@ const WORKER_TOOLS: &[&str] = &[
     "accord_propose_design",
     "accord_record_candidate",
     "accord_record_evidence",
+    "accord_request_interface",
     "accord_select_plan",
     "accord_submit_brief",
     "accord_submit_output",
     "accord_submit_plan",
     "accord_submit_task",
     "accord_submit_verdict",
+    "accord_supply_field",
 ];
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

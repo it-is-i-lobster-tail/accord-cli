@@ -37,6 +37,11 @@ pub(crate) struct PlanExtras {
     pub(crate) tools_deny: Vec<String>,
     /// Network access granted by the plan.
     pub(crate) network: bool,
+    /// The job's phase in the resolved plan (its declared outputs, inputs
+    /// and limits).
+    pub(crate) phase: Option<accord_plan::ResolvedPhase>,
+    /// The plan allows no interface requests in this phase.
+    pub(crate) interface_off: bool,
 }
 
 /// Whether jobs of `kind` check an author's result.
@@ -99,6 +104,12 @@ pub(crate) fn plan_extras(
             p.handoff.clone()
         }
     });
+    out.phase = phase.cloned();
+    out.interface_off =
+        kind == JobKind::Supply || phase.is_some_and(|p| p.max_interface_requests == 0);
+    if out.interface_off {
+        out.tools_deny.push(mcp_tool(tools::REQUEST_INTERFACE.name));
+    }
     out.questions_forbidden = phase.is_some_and(|p| p.questions == Questions::Forbidden);
     if out.questions_forbidden {
         out.tools_deny.push(mcp_tool(tools::ASK_QUESTION.name));

@@ -325,7 +325,7 @@ pub(crate) fn specs() -> Vec<Spec> {
             "Answer a question",
             &[Op::QuestionAnswer],
             IDEMPOTENT,
-            "Answer an open question on the user's behalf with the option the user chose (option_key) and/or free text. Only answer with the user's actual decision; if they have not decided, show them the options and recommendation first.",
+            "Answer an open question on the user's behalf with the option the user chose (option_key) and/or free text. Only answer with the user's actual decision; if they have not decided, show them the options and recommendation first. interface_request questions (an agent asks for data the plan does not give it; the question carries the YAML diff) take one of four option keys: add (add the field or consultation to this objective's plan only), add_and_save (also save the change to the plan file in the configuration repository; offered only when the file can be amended, and the question says when comments would be lost), answer (give the value directly instead: text, or value as JSON of the requested field type — it is validated — and the plan is not changed), decline (refuse; text optionally says why, and the same request is not asked again).",
             || object(
                 mutation(
                     vec![
@@ -334,6 +334,12 @@ pub(crate) fn specs() -> Vec<Spec> {
                         (
                             "text",
                             string("Free-text answer or extra guidance for the agents.")
+                        ),
+                        (
+                            "value",
+                            serde_json::json!({
+                                "description": "interface_request questions, option answer: the value as JSON of the requested field type (text is used when omitted)."
+                            })
                         ),
                         (
                             "plan",
@@ -1156,6 +1162,7 @@ fn answer(ctx: &Ctx<'_>, a: &Args) -> Result<Value, ToolError> {
     let ans = Answer {
         option_key: a.trimmed("option_key"),
         text: a.s("text"),
+        value: a.0.get("value").filter(|v| !v.is_null()).cloned(),
         plan: a.trimmed("plan"),
         difficulty: a.trimmed("difficulty"),
         skip_phases: a

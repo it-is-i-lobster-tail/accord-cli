@@ -84,6 +84,12 @@ string_enum! {
         /// [`OutputSubmit`]: the author of a custom `document` phase submits
         /// its document (terminal for `custom`).
         OutputSubmit = "output.submit",
+        /// [`InterfaceRequest`]: an agent asks for the plan to be extended
+        /// with a field or a `talk_to` entry (not terminal).
+        InterfaceRequest = "interface.request",
+        /// [`FieldSupply`]: the supplying phase's author publishes one field
+        /// it was asked for (terminal for `supply`).
+        FieldSupply = "field.supply",
     }
 }
 
@@ -149,6 +155,7 @@ pub const fn permitted(op: Op) -> &'static [Persona] {
             P::User,
         ],
         Op::OutputSubmit => &[P::Author],
+        Op::InterfaceRequest | Op::FieldSupply => ALL_AGENTS,
         Op::TaskSubmit | Op::TaskBlock => &[P::Implementer],
         Op::CandidateRecord => &[P::Integrator],
         Op::EvidenceRecord | Op::VerifyComplete => &[P::Tester],
@@ -181,6 +188,7 @@ pub const fn terminal_ops(kind: JobKind) -> &'static [Op] {
         JobKind::Select => &[Op::PlanSelect],
         JobKind::Custom => &[Op::OutputSubmit],
         JobKind::CustomCheck => &[Op::ApprovalSubmit],
+        JobKind::Supply => &[Op::FieldSupply],
     }
 }
 
@@ -310,6 +318,8 @@ impl Change {
             Op::PlanSelect => D::PlanSelect(self.decode()?),
             Op::ObjectiveSetPlan => D::ObjectiveSetPlan(self.decode()?),
             Op::OutputSubmit => D::OutputSubmit(self.decode()?),
+            Op::InterfaceRequest => D::InterfaceRequest(self.decode()?),
+            Op::FieldSupply => D::FieldSupply(self.decode()?),
         })
     }
 }
@@ -348,6 +358,8 @@ pub enum ChangeData {
     PlanSelect(PlanSelect),
     ObjectiveSetPlan(ObjectiveSetPlan),
     OutputSubmit(OutputSubmit),
+    InterfaceRequest(InterfaceRequest),
+    FieldSupply(FieldSupply),
 }
 
 impl ChangeData {
@@ -385,6 +397,8 @@ impl ChangeData {
             D::PlanSelect(_) => Op::PlanSelect,
             D::ObjectiveSetPlan(_) => Op::ObjectiveSetPlan,
             D::OutputSubmit(_) => Op::OutputSubmit,
+            D::InterfaceRequest(_) => Op::InterfaceRequest,
+            D::FieldSupply(_) => Op::FieldSupply,
         }
     }
 
@@ -426,6 +440,8 @@ impl ChangeData {
             D::PlanSelect(p) => enc(p),
             D::ObjectiveSetPlan(p) => enc(p),
             D::OutputSubmit(p) => enc(p),
+            D::InterfaceRequest(p) => enc(p),
+            D::FieldSupply(p) => enc(p),
         }
     }
 }
@@ -547,6 +563,10 @@ pub struct BaselinePropose {
     /// Rationale.
     #[serde(default)]
     pub rationale: String,
+    /// The phase's declared outputs (a JSON object), validated against the
+    /// plan.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data: Option<Value>,
 }
 
 /// One task of a [`PlanPropose`].
@@ -578,6 +598,10 @@ pub struct PlanPropose {
     /// The tasks.
     #[serde(default, deserialize_with = "null_default")]
     pub tasks: Vec<PlanTask>,
+    /// The phase's declared outputs (a JSON object), validated against the
+    /// plan.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data: Option<Value>,
 }
 
 /// `approval.submit`.
@@ -622,6 +646,10 @@ pub struct TaskSubmit {
     /// Filled by the service (the task branch).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub branch: String,
+    /// The task's declared outputs (a JSON object), validated against the
+    /// plan.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data: Option<Value>,
 }
 
 /// `candidate.record`.
@@ -654,6 +682,10 @@ pub struct CandidateRecord {
     /// Notes.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub notes: String,
+    /// The phase's declared outputs (a JSON object), validated against the
+    /// plan.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data: Option<Value>,
 }
 
 /// `evidence.record`.
@@ -778,6 +810,56 @@ pub struct VerifyComplete {
     /// The tester's summary.
     #[serde(default)]
     pub summary: String,
+    /// The phase's declared outputs (a JSON object), validated against the
+    /// plan.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data: Option<Value>,
+}
+
+/// `interface.request`: an agent asks for data (or a consultation) the plan
+/// does not hand it. The asking phase is the job's.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct InterfaceRequest {
+    /// `field` (a typed output of an earlier phase) or `talk_to` (leave to
+    /// consult an earlier phase or the user).
+    #[serde(default)]
+    pub kind: String,
+    /// field: the phase that should supply the field.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub from_phase: String,
+    /// field: the field name.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub name: String,
+    /// field: the field declaration (`{type, ...}` as in a plan's
+    /// `outputs`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub field: Option<Value>,
+    /// talk_to: a phase id, or `human`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub target: String,
+    /// talk_to: `anytime` (default) or `no_accord`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub when: String,
+    /// talk_to: bound on consultations (0: none).
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub max: i64,
+    /// Why the data is needed.
+    #[serde(default)]
+    pub why: String,
+    /// What the agent would do without it.
+    #[serde(default)]
+    pub without_it: String,
+}
+
+/// `field.supply`: the value of the one field a `supply` job publishes.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct FieldSupply {
+    /// The field name (the job's).
+    #[serde(default)]
+    pub name: String,
+    /// The value, validated against the field's declaration.
+    #[serde(default)]
+    pub value: Value,
 }
 
 /// The durable outcome of an accepted report.

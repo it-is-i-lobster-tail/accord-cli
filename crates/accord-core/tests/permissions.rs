@@ -59,6 +59,9 @@ fn matrix_equals_go_table() {
         ("objective.set_plan", vec![User]),
         // Custom phase kinds (docs/PLANS.md).
         ("output.submit", vec![Author]),
+        // Typed data and interface requests (docs/PLANS.md).
+        ("interface.request", agents.to_vec()),
+        ("field.supply", agents.to_vec()),
     ];
     assert_eq!(go.len(), Op::ALL.len());
     for (name, want) in go {

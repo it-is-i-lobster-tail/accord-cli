@@ -45,6 +45,7 @@ fn complete() -> Change {
     ch(
         Op::VerifyComplete,
         &VerifyComplete {
+            data: None,
             summary: "checked".into(),
         },
     )

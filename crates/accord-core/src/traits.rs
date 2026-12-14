@@ -117,6 +117,49 @@ pub trait WorkspaceInspector: Send + Sync {
             "mechanical integration is not supported by this workspace inspector",
         ))
     }
+
+    /// Whether `file` (repository-relative) exists in the workspace an
+    /// attempt produced its result in. `None`: this inspector cannot tell
+    /// (the check is skipped). The default cannot tell.
+    fn file_exists(&self, at: &WorkspaceRef, file: &str) -> Result<Option<bool>> {
+        let _ = (at, file);
+        Ok(None)
+    }
+
+    /// Whether `commit` exists in the repository at `repo_path`. `None`:
+    /// this inspector cannot tell. The default cannot tell.
+    fn commit_exists(&self, repo_path: &str, commit: &str) -> Result<Option<bool>> {
+        let _ = (repo_path, commit);
+        Ok(None)
+    }
+
+    /// The files `head` changes relative to `base` (repository-relative).
+    /// `None`: this inspector cannot tell. The default cannot tell.
+    fn changed_files(
+        &self,
+        repo_path: &str,
+        base: &str,
+        head: &str,
+    ) -> Result<Option<Vec<String>>> {
+        let _ = (repo_path, base, head);
+        Ok(None)
+    }
+}
+
+/// Where an attempt produced its result: what [`WorkspaceInspector::file_exists`]
+/// looks in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkspaceRef {
+    /// The objective.
+    pub objective_id: String,
+    /// The objective's repository.
+    pub repo_path: String,
+    /// The job kind (it decides the workspace layout).
+    pub kind: crate::exec::JobKind,
+    /// The job's subject (task, candidate, ...).
+    pub subject_id: String,
+    /// The attempt's assignment (read-only checkouts are per assignment).
+    pub assignment_id: String,
 }
 
 /// What to merge mechanically.
@@ -160,6 +203,9 @@ pub enum IntegrationOutcome {
 /// A [`WorkspaceInspector`] backed by a table, for tests.
 #[derive(Debug, Default)]
 pub struct FixedInspector {
+    files: Mutex<Option<std::collections::HashSet<String>>>,
+    commits: Mutex<Option<std::collections::HashSet<String>>>,
+    changed: Mutex<HashMap<String, Vec<String>>>,
     tasks: Mutex<HashMap<(String, String), ObservedCommit>>,
     integrations: Mutex<HashMap<String, ObservedCommit>>,
     conflicts: Mutex<Vec<String>>,
@@ -195,6 +241,38 @@ impl FixedInspector {
             .clear();
     }
 
+    /// Makes `file_exists` answer from a set (every workspace alike):
+    /// `file` exists when added here. Until the first call it cannot tell.
+    pub fn add_file(&self, file: &str) {
+        self.files
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get_or_insert_with(Default::default)
+            .insert(file.to_owned());
+    }
+
+    /// Makes `commit_exists` answer from a set: `commit` exists when added
+    /// here, or when it is a commit this inspector reported. Until the
+    /// first call it cannot tell.
+    pub fn add_commit(&self, commit: &str) {
+        self.commits
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get_or_insert_with(Default::default)
+            .insert(commit.to_owned());
+    }
+
+    /// Sets what `changed_files(_, _, head)` returns (default: empty).
+    pub fn set_changed_files(&self, head: &str, files: &[&str]) {
+        self.changed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(
+                head.to_owned(),
+                files.iter().map(|f| (*f).to_owned()).collect(),
+            );
+    }
+
     /// Sets what `observe_integration(objective_id)` returns.
     pub fn set_integration(&self, objective_id: &str, c: ObservedCommit) {
         self.integrations
@@ -225,6 +303,47 @@ impl WorkspaceInspector for FixedInspector {
                     "no integration worktree for objective {objective_id}"
                 ))
             })
+    }
+
+    fn file_exists(&self, _at: &WorkspaceRef, file: &str) -> Result<Option<bool>> {
+        Ok(self
+            .files
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .map(|s| s.contains(file)))
+    }
+
+    fn commit_exists(&self, _repo_path: &str, commit: &str) -> Result<Option<bool>> {
+        let set = self
+            .commits
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let Some(set) = set else {
+            return Ok(None);
+        };
+        if set.contains(commit) {
+            return Ok(Some(true));
+        }
+        let known = |c: &ObservedCommit| c.head == commit || c.base == commit;
+        let tasks = self.tasks.lock().unwrap_or_else(PoisonError::into_inner);
+        let ints = self
+            .integrations
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        Ok(Some(tasks.values().any(known) || ints.values().any(known)))
+    }
+
+    fn changed_files(&self, _repo: &str, _base: &str, head: &str) -> Result<Option<Vec<String>>> {
+        Ok(Some(
+            self.changed
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get(head)
+                .cloned()
+                .unwrap_or_default(),
+        ))
     }
 
     /// Merges deterministically: the commit is `sha256` of the merged
@@ -264,5 +383,19 @@ impl<W: WorkspaceInspector + ?Sized> WorkspaceInspector for std::sync::Arc<W> {
     }
     fn integrate(&self, req: &IntegrationRequest) -> Result<IntegrationOutcome> {
         (**self).integrate(req)
+    }
+    fn file_exists(&self, at: &WorkspaceRef, file: &str) -> Result<Option<bool>> {
+        (**self).file_exists(at, file)
+    }
+    fn commit_exists(&self, repo_path: &str, commit: &str) -> Result<Option<bool>> {
+        (**self).commit_exists(repo_path, commit)
+    }
+    fn changed_files(
+        &self,
+        repo_path: &str,
+        base: &str,
+        head: &str,
+    ) -> Result<Option<Vec<String>>> {
+        (**self).changed_files(repo_path, base, head)
     }
 }

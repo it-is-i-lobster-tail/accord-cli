@@ -875,6 +875,7 @@ pub fn default_behavior(h: &mut Harness, j: &Job) -> Vec<Change> {
         JobKind::Research => vec![ch(
             Op::BriefPut,
             &Brief {
+                data: None,
                 summary: "CSV is expected".into(),
                 body: "body".into(),
                 sources: vec![Source {
@@ -897,6 +898,7 @@ pub fn default_behavior(h: &mut Harness, j: &Job) -> Vec<Change> {
                 ch(
                     Op::BaselinePropose,
                     &BaselinePropose {
+                        data: None,
                         rationale: format!("round {round} rationale"),
                     },
                 ),
@@ -906,6 +908,7 @@ pub fn default_behavior(h: &mut Harness, j: &Job) -> Vec<Change> {
         JobKind::Plan => vec![ch(
             Op::PlanPropose,
             &PlanPropose {
+                data: None,
                 tasks: h.default_plan(),
             },
         )],
@@ -915,6 +918,7 @@ pub fn default_behavior(h: &mut Harness, j: &Job) -> Vec<Change> {
                 Op::TaskSubmit,
                 &j.subject_id,
                 &TaskSubmit {
+                    data: None,
                     candidate_commit: format!("c{:04}", h.commits),
                     summary: "done".into(),
                     base_commit: "base0".into(),
@@ -933,6 +937,7 @@ pub fn default_behavior(h: &mut Harness, j: &Job) -> Vec<Change> {
             vec![ch(
                 Op::CandidateRecord,
                 &CandidateRecord {
+                    data: None,
                     commit: format!("int{:03}", h.commit_ch),
                     branch: "accord/int".into(),
                     tasks,
@@ -961,6 +966,44 @@ pub fn default_behavior(h: &mut Harness, j: &Job) -> Vec<Change> {
             )]
         }
         JobKind::CustomCheck => vec![approve_change(h, &j.subject_id, "")],
+        JobKind::Supply => {
+            let input = job_input(j);
+            vec![ch(
+                Op::FieldSupply,
+                &accord_core::ops::FieldSupply {
+                    name: input["name"].as_str().unwrap_or_default().to_owned(),
+                    value: sample_value(&input["field"]),
+                },
+            )]
+        }
+    }
+}
+
+/// A value of the declared field type (what a fake supplier answers).
+pub fn sample_value(field: &serde_json::Value) -> serde_json::Value {
+    use serde_json::json;
+    match field["type"].as_str().unwrap_or("str") {
+        "bool" => json!(true),
+        "int" => json!(field["min"].as_i64().unwrap_or(1)),
+        "float" => json!(1.5),
+        "enum" => field["values"][0].clone(),
+        "url" => json!("https://example.com/x"),
+        "file-path" => json!("README.md"),
+        "repo-name" => json!("acme/app"),
+        "branch-name" => json!("accord/supplied"),
+        "worktree-name" => json!("supplied"),
+        "commit" => json!("abcdef1"),
+        "list" => json!([sample_value(&field["of"])]),
+        "object" => {
+            let mut m = serde_json::Map::new();
+            if let Some(f) = field["fields"].as_object() {
+                for (k, v) in f {
+                    m.insert(k.clone(), sample_value(v));
+                }
+            }
+            serde_json::Value::Object(m)
+        }
+        _ => json!("supplied value"),
     }
 }
 
@@ -995,6 +1038,7 @@ pub fn verify_changes(j: &Job, fail: &[String]) -> Vec<Change> {
     out.push(ch(
         Op::VerifyComplete,
         &VerifyComplete {
+            data: None,
             summary: "checked".into(),
         },
     ));

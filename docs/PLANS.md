@@ -424,6 +424,30 @@ agree.
 - Agents never edit plans. Every request, the diff shown, the answer and any
   commit it produced are on the board and in the configuration history.
 
+Decisions the engine made where the above is silent:
+
+- A refused `data` or request is the tool error code `validation` with
+  every problem and its path (`data.<field>`, `request.<field>`); nothing is
+  recorded.
+- Published values are one `published` record per phase; adding a supplied
+  field writes a new revision of it and never touches the phase's result.
+- Without an `inputs` list, a `verify` phase gets nothing from breakdown or
+  implement phases (or other per-task phases): the tester keeps fresh eyes,
+  as before typed data.
+- Every phase skipped for the objective adds a note to the inputs, whether
+  or not something was expected from it.
+- Whether the supplier "has finished" is decided when the user answers,
+  not when the question was raised.
+- "Save to the plan" commits as the user, with a message naming the
+  objective, the asking phase and its agent.
+- A `talk_to` request without `target` asks to reach `from_phase`.
+- A value answered directly is checked against the requested field. Without
+  `value`, the answer text is the value for string-like types and is parsed
+  as JSON for the others (so the CLI's `--text` works for both).
+- The bound counts requests that reached the user (not refusals or
+  "already available" answers); only the user, the coordinator and the
+  asking phase's own jobs see the outcomes.
+
 ### When a human is needed
 
 Any phase can say when the user must be involved:

@@ -8,7 +8,7 @@ use accord_core::config::Limits;
 use accord_core::record::{
     self as model, ApprovalState, BaselineState, BriefState, CandidateState, CriterionState,
     DecisionState, EvidenceState, ExceptionState, FindingState, Kind, ObjectiveState, OutputState,
-    PlanState, QuestionState, RecordData, SectionState, TaskState,
+    PlanState, PublishedState, QuestionState, RecordData, SectionState, TaskState,
 };
 use accord_core::{Assignment, Attempt, Error, Job, Record, Result};
 use accord_plan::ResolvedPlan;
@@ -87,6 +87,8 @@ wrappers! {
     Decision(model::Decision, DecisionState);
     /// The document of a custom `document` phase.
     Output(model::Output, OutputState);
+    /// What one phase published beyond its result records.
+    Published(model::Published, PublishedState);
 }
 
 /// The decoded, indexed snapshot of one objective. Construct it with
@@ -111,6 +113,7 @@ pub struct Board {
     pub(crate) exceptions: Vec<Exception>,
     pub(crate) decisions: Vec<Decision>,
     pub(crate) outputs: Vec<Output>,
+    pub(crate) published: Vec<Published>,
 
     /// Record ID → (kind, index within that kind's list). Excludes the
     /// objective.
@@ -217,6 +220,7 @@ impl Board {
             exceptions: Vec::new(),
             decisions: Vec::new(),
             outputs: Vec::new(),
+            published: Vec::new(),
             index: HashMap::new(),
             assignments: Vec::new(),
             assignment_idx: HashMap::new(),
@@ -271,6 +275,7 @@ impl Board {
                 Kind::Exception => push!(b.exceptions, Exception, r),
                 Kind::Decision => push!(b.decisions, Decision, r),
                 Kind::Output => push!(b.outputs, Output, r),
+                Kind::Published => push!(b.published, Published, r),
                 Kind::Objective => {
                     return Err(load_error(format!(
                         "record {id} has unknown kind {:?}",
@@ -371,6 +376,7 @@ impl Board {
             Kind::Exception => &self.exceptions[i].rec,
             Kind::Decision => &self.decisions[i].rec,
             Kind::Output => &self.outputs[i].rec,
+            Kind::Published => &self.published[i].rec,
         })
     }
 }
@@ -410,6 +416,7 @@ lists! {
     exceptions, exception_by_id, Exception, Exception;
     decisions, decision_by_id, Decision, Decision;
     outputs, output_by_id, Output, Output;
+    published, published_by_id, Published, Published;
 }
 
 /// The element with the highest round; ties go to the newest record.

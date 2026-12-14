@@ -118,6 +118,13 @@ and `skills` like built-in ones. Their agents can never record evidence,
 approve, change criteria or accept exceptions. Ask the user what the step
 must produce and who judges it before inventing a kind.
 
+Typed data: `outputs` declares fields a phase's author must submit (the
+`data` argument of its submit tool), `inputs` names what a phase receives
+(`<phase>` or `<phase>.<field>`), and `human.when` can test an output value.
+Keep the default `max_interface_requests` unless the user wants agents never
+to ask for more: an agent missing something calls `accord_request_interface`
+and the user decides whether the plan gains the field.
+
 ## 4. Map agent levels to difficulty
 
 `profile` may be one profile, a list (deterministic pick per objective,
