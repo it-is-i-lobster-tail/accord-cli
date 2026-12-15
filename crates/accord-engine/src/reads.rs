@@ -19,8 +19,10 @@ use crate::wtx::load_board;
 use crate::{Inner, validation};
 
 pub(crate) fn snapshot(inner: &Inner, who: &Identity, req: SnapshotRequest) -> Result<Snapshot> {
+    crate::permission::check_current(inner, who)?;
     inner.store.read(|tx| {
         let agent = resolve(tx, who)?;
+        crate::permission::viewer_objective(tx, who, &req.objective_id)?;
         own_objective(agent.as_ref(), &req.objective_id)?;
         require_objective(tx, &req.objective_id)?;
         Ok(Snapshot {
@@ -34,8 +36,10 @@ pub(crate) fn snapshot(inner: &Inner, who: &Identity, req: SnapshotRequest) -> R
 }
 
 pub(crate) fn view(inner: &Inner, who: &Identity, req: ViewRequest) -> Result<Value> {
+    crate::permission::check_current(inner, who)?;
     inner.store.read(|tx| {
         let agent = resolve(tx, who)?;
+        crate::permission::viewer_objective(tx, who, &req.objective_id)?;
         own_objective(agent.as_ref(), &req.objective_id)?;
         require_objective(tx, &req.objective_id)?;
         let b = load_board(tx, inner, &req.objective_id, true)?;
@@ -44,10 +48,14 @@ pub(crate) fn view(inner: &Inner, who: &Identity, req: ViewRequest) -> Result<Va
 }
 
 pub(crate) fn list_objectives(inner: &Inner, who: &Identity) -> Result<Vec<Record>> {
+    crate::permission::check_current(inner, who)?;
     inner.store.read(|tx| {
         let agent = resolve(tx, who)?;
-        let all = tx.list_objectives()?;
-        Ok(all
+        if let Some(repo) = who.viewer().and_then(|v| v.repository()) {
+            return Ok(tx.repository_objectives(repo)?);
+        }
+        Ok(tx
+            .list_objectives()?
             .into_iter()
             .filter(|r| {
                 agent
@@ -63,9 +71,11 @@ pub(crate) fn get_record(
     who: &Identity,
     req: GetRecordRequest,
 ) -> Result<RecordWithHistory> {
+    crate::permission::check_current(inner, who)?;
     inner.store.read(|tx| {
         let agent = resolve(tx, who)?;
         let record = tx.get_record(&req.id)?;
+        crate::permission::viewer_objective(tx, who, &record.objective_id)?;
         own_objective(agent.as_ref(), &record.objective_id)?;
         let revisions = if req.history {
             tx.revisions(&record.id)?
@@ -77,8 +87,10 @@ pub(crate) fn get_record(
 }
 
 pub(crate) fn activity(inner: &Inner, who: &Identity, objective_id: &str) -> Result<Activity> {
+    crate::permission::check_current(inner, who)?;
     inner.store.read(|tx| {
         let agent = resolve(tx, who)?;
+        crate::permission::viewer_objective(tx, who, objective_id)?;
         own_objective(agent.as_ref(), objective_id)?;
         require_objective(tx, objective_id)?;
         let jobs = tx.list_jobs(objective_id)?;
@@ -99,6 +111,7 @@ pub(crate) fn put_artifact(
     who: &Identity,
     req: PutArtifactRequest,
 ) -> Result<ArtifactRef> {
+    crate::permission::check_write(who)?;
     inner.store.read(|tx| resolve(tx, who).map(|_| ()))?;
     if validation::blank(&req.name) {
         return Err(Error::invalid("artifact name is required"));
@@ -143,14 +156,25 @@ pub(crate) fn require_artifact(
 }
 
 pub(crate) fn get_artifact(inner: &Inner, who: &Identity, sha256: &str) -> Result<Vec<u8>> {
+    crate::permission::check_current(inner, who)?;
     inner.store.read(|tx| -> Result<()> {
         resolve(tx, who)?;
+        if let Some(repo) = who.viewer().and_then(|v| v.repository()) {
+            if tx.artifact_in_repository(repo, sha256)? {
+                return Ok(());
+            }
+            return Err(Error::not_found("artifact unavailable"));
+        }
         require_artifact(tx, who.objective_id(), sha256)
     })?;
     Ok(inner.store.artifacts().get(sha256)?)
 }
 
 pub(crate) fn status(inner: &Inner, who: &Identity) -> Result<Status> {
+    crate::permission::check_current(inner, who)?;
+    if who.viewer().is_some_and(|v| v.repository().is_some()) {
+        return Err(Error::forbidden("service status outside client grant"));
+    }
     let info = inner
         .sched_info
         .lock()

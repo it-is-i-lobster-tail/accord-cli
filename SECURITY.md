@@ -23,9 +23,10 @@ Review any diagnostic output before sending it.
 Grant trust only after reviewing the repository and its execution settings.
 Workers and project commands run with the local account's permissions.
 Worktrees separate edits and provide no operating system sandbox.
-Keep the service on loopback. A named client can change plans and start
+Keep the service on loopback. A full-access named client can change plans and start
 work in approved repositories. Protect its token like access to those
-repositories.
+repositories. Issue read-only credentials for viewers and use `--repo PATH`
+to restrict a viewer to a single trusted checkout.
 
 For a suspected disclosure, stop further execution and preserve evidence
 privately. Revoke the affected client name and restart the daemon to

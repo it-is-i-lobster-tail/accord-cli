@@ -121,7 +121,8 @@ and grant that checkout separately. Preserve any edits in the original.
   Run `accord client issue my-app` locally and store the returned token in
   the trusted app's private settings as `Authorization: Bearer <token>`.
   Reissue that name to rotate it or run `accord client revoke my-app` to
-  disable it. All named clients have full user MCP privileges. The URL
+  disable it. Named clients default to full user MCP privileges. Issue a status viewer with
+  `accord client issue NAME --read-only` and add `--repo PATH` to limit it to one trusted checkout. The URL
   changes if `accordd` has to pick another port.
 - **Remote sessions** — use the remote controls of your local harness where
   supported. Keep Accord on loopback and keep its owner token private.
