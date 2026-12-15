@@ -773,6 +773,42 @@ fn reassign_only_before_claim() {
 }
 
 #[test]
+fn manager_page_seeks_past_delayed_jobs() {
+    let now = datetime!(2026-06-01 12:00:00 UTC);
+    let (s, _d) = open_with(Arc::new(TestClock::new(now)));
+    seed_exec(&s);
+    w(&s, |tx| {
+        for i in 0..1000 {
+            let id = format!("delayed-{i}");
+            let mut manager = job(&id, &id, now + Duration::hours(1));
+            manager.kind = JobKind::Manage;
+            tx.insert_job(&manager)?;
+        }
+        for id in ["ready-a", "ready-b"] {
+            let mut manager = job(id, id, now);
+            manager.kind = JobKind::Manage;
+            tx.insert_job(&manager)?;
+        }
+        Ok(())
+    });
+    r(&s, |tx| {
+        let mut after = None;
+        for expected in [Some("ready-a"), Some("ready-b"), None] {
+            let page = tx.claim_page(now, true, after.as_ref(), 1)?;
+            let stmt = tx.conn.prepare_cached(&crate::exec::claim_page_sql(true))?;
+            let steps = stmt.reset_status(rusqlite::StatementStatus::VmStep);
+            assert!(
+                steps > 0 && steps < 200,
+                "manager page took {steps} VM steps"
+            );
+            assert_eq!(page.first().map(|j| j.id.as_str()), expected);
+            after = page.first().map(|j| (j.not_before, j.id.clone()));
+        }
+        Ok(())
+    });
+}
+
+#[test]
 fn jobs_and_attempts() {
     let now = datetime!(2026-06-01 12:00:00 UTC);
     let (s, _d) = open_with(Arc::new(TestClock::new(now)));

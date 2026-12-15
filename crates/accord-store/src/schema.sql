@@ -117,6 +117,8 @@ CREATE TABLE IF NOT EXISTS jobs (
   updated_at    TEXT NOT NULL
 ) STRICT;
 CREATE INDEX IF NOT EXISTS jobs_state ON jobs(state, not_before);
+CREATE INDEX IF NOT EXISTS jobs_queue_order ON jobs(created_at,id) WHERE state='queued';
+CREATE INDEX IF NOT EXISTS jobs_manager_due ON jobs(not_before,id) WHERE state='queued' AND kind='manage';
 CREATE INDEX IF NOT EXISTS jobs_obj ON jobs(objective_id);
 
 CREATE TABLE IF NOT EXISTS attempts (

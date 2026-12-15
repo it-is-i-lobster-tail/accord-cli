@@ -39,6 +39,19 @@ fn scan_assignment(r: &Row<'_>) -> Result<Assignment> {
 
 const JOB_COLS: &str = "id, objective_id, kind, subject_id, subject_rev, round, dedupe_key, assignment_id, state, attempts, attempt_base, max_attempts, not_before, input, error, created_at, updated_at, abandoned";
 
+pub(super) fn claim_page_sql(managers_only: bool) -> String {
+    let (index, kind, order) = if managers_only {
+        ("jobs_manager_due", "AND kind='manage'", "not_before")
+    } else {
+        ("jobs_queue_order", "", "created_at")
+    };
+    format!(
+        "SELECT {JOB_COLS} FROM jobs INDEXED BY {index} WHERE state='queued'
+             AND not_before <= ?1 {kind} AND ({order},id) > (?2,?3)
+             ORDER BY {order},id LIMIT ?4"
+    )
+}
+
 fn scan_job(r: &Row<'_>) -> Result<Job> {
     let id: String = r.get(0)?;
     let input: Option<String> = r.get(13)?;
@@ -236,6 +249,44 @@ impl ReadTx<'_> {
                  ORDER BY created_at, id LIMIT ?3"
             ),
             rusqlite::params![JobState::Queued.as_str(), fmt_time(now), limit],
+            scan_job,
+        )
+    }
+
+    /// Active attempts and the subset using manager capacity. Uncertain
+    /// attempts keep their slots until recovery reconciles them.
+    pub fn occupied_slots(&self) -> Result<(i64, i64)> {
+        Ok(self
+            .query_one(
+                "SELECT count(*), count(CASE WHEN j.kind='manage' THEN 1 END)
+             FROM attempts a LEFT JOIN jobs j ON j.id=a.job_id
+             WHERE a.state IN ('running','uncertain')",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?
+            .unwrap_or_default())
+    }
+
+    /// One keyset page. A saturated scheduler can inspect only managers.
+    pub fn claim_page(
+        &self,
+        now: OffsetDateTime,
+        managers_only: bool,
+        after: Option<&(OffsetDateTime, String)>,
+        limit: usize,
+    ) -> Result<Vec<Job>> {
+        // Real timestamps sort after the empty lower bound on the first page.
+        let (timestamp, id) = after
+            .map(|(t, id)| (fmt_time(*t), id.as_str()))
+            .unwrap_or_default();
+        self.query_all(
+            &claim_page_sql(managers_only),
+            rusqlite::params![
+                fmt_time(now),
+                timestamp,
+                id,
+                i64::try_from(limit).unwrap_or(i64::MAX)
+            ],
             scan_job,
         )
     }
