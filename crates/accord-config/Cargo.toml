@@ -12,8 +12,6 @@ accord-plan = { path = "../accord-plan" }
 serde.workspace = true
 serde_json.workspace = true
 serde-saphyr = { workspace = true, features = ["serialize"] }
+tempfile.workspace = true
 time.workspace = true
 tracing.workspace = true
-
-[dev-dependencies]
-tempfile.workspace = true

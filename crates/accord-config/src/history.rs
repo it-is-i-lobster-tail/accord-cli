@@ -79,7 +79,7 @@ impl ConfigRepo {
     pub fn history(&self, file: Option<&str>, limit: usize) -> Result<Vec<CommitInfo>> {
         let file = parse_file(file)?;
         let limit = limit.clamp(1, MAX_HISTORY).to_string();
-        let _g = self.guard();
+        let _g = self.guard()?;
         self.sync_locked()?;
         let format = format!(
             "--format={RS}%H{FS}%h{FS}%ct{FS}%an <%ae>{FS}%(trailers:key={ACTOR_TRAILER},valueonly,separator=%x2C){FS}%(trailers:key={CREDENTIAL_TRAILER},valueonly,separator=%x2C){FS}%B{FS}"
@@ -146,7 +146,7 @@ impl ConfigRepo {
     /// for the first commit), optionally limited to one file.
     pub fn diff(&self, commit: &str, file: Option<&str>) -> Result<String> {
         let file = parse_file(file)?;
-        let _g = self.guard();
+        let _g = self.guard()?;
         self.sync_locked()?;
         let id = self.resolve_commit(commit)?;
         let mut args: Vec<String> = [
@@ -192,7 +192,7 @@ impl ConfigRepo {
     /// there.
     pub fn show(&self, commit: &str, file: &str) -> Result<String> {
         let f: ConfigFile = file.parse()?;
-        let _g = self.guard();
+        let _g = self.guard()?;
         self.sync_locked()?;
         let id = self.resolve_commit(commit)?;
         match self.content_at(&id, &f.rel_path())? {
@@ -211,11 +211,12 @@ impl ConfigRepo {
     /// problems. History is never rewritten.
     pub fn rollback(&self, commit: &str, file: Option<&str>, by: &ChangeBy) -> Result<Committed> {
         let file = parse_file(file)?;
-        let _g = self.guard();
+        let _g = self.guard()?;
         let outside = self.sync_locked()?;
         let id = self.resolve_commit(commit)?;
         let short = self.short(&id)?;
         let root = self.root().to_path_buf();
+        let tx = crate::IndexTransaction::begin(self)?;
         let result = match &file {
             Some(f) => {
                 let rel = f.rel_path();
@@ -234,22 +235,23 @@ impl ConfigRepo {
                             }
                         }
                     }
-                    self.commit_staged(Some(std::slice::from_ref(&rel)), &subject, by)
+                    tx.commit_staged(Some(std::slice::from_ref(&rel)), &subject, by)
                 })();
                 if result.is_err() {
-                    self.restore(std::slice::from_ref(&rel));
+                    tx.repo.restore(std::slice::from_ref(&rel))?;
                 }
                 result
             }
             None => {
                 let subject = format!("Roll back configuration to {short}");
+                tx.repo.git().run(&["read-tree", "-u", "--reset", &id])?;
                 let result = (|| {
-                    self.git().run(&["read-tree", "-u", "--reset", &id])?;
                     fsutil::privatise_tree(&root).map_err(|e| fsutil::io_error(&root, &e))?;
-                    self.commit_staged(None, &subject, by)
+                    tx.commit_staged(None, &subject, by)
                 })();
                 if result.is_err() {
-                    let _ = self.git().run(&["read-tree", "-u", "--reset", "HEAD"]);
+                    tx.repo.git().run(&["read-tree", "-u", "--reset", "HEAD"])?;
+                    fsutil::privatise_tree(&root).map_err(|e| fsutil::io_error(&root, &e))?;
                 }
                 result
             }

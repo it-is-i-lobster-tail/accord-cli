@@ -87,6 +87,7 @@ impl From<GitError> for accord_core::Error {
 #[derive(Debug, Clone)]
 pub struct Git {
     work_tree: PathBuf,
+    pub(crate) index: Option<PathBuf>,
 }
 
 /// Extra environment of one invocation (commit dates).
@@ -94,7 +95,10 @@ pub type Env<'a> = &'a [(&'a str, String)];
 
 impl Git {
     pub fn new(work_tree: PathBuf) -> Git {
-        Git { work_tree }
+        Git {
+            work_tree,
+            index: None,
+        }
     }
 
     fn command(&self, bind_repo: bool, env: Env<'_>) -> Command {
@@ -119,6 +123,9 @@ impl Git {
         if bind_repo {
             cmd.env("GIT_DIR", self.work_tree.join(".git"));
             cmd.env("GIT_WORK_TREE", &self.work_tree);
+        }
+        if let Some(index) = &self.index {
+            cmd.env("GIT_INDEX_FILE", index);
         }
         for (k, v) in env {
             cmd.env(k, v);
