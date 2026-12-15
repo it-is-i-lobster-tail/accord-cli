@@ -543,3 +543,117 @@ phases:
     );
     assert!(h.queued().iter().all(|j| j.kind != JobKind::Challenge));
 }
+
+#[test]
+fn independent_checks_follow_the_submission_across_a_replan() {
+    for (phase, work, check) in [
+        ("implement", JobKind::Implement, JobKind::Review),
+        ("breakdown", JobKind::Plan, JobKind::PlanCheck),
+        ("notes", JobKind::Custom, JobKind::CustomCheck),
+        ("design", JobKind::Design, JobKind::Challenge),
+    ] {
+        let mut cfg = test_config();
+        provider_alias(&mut cfg, "claude", "claude-alias", "/test/alternate-claude");
+        let mut h = Harness::with_config(phase, cfg);
+        for (name, author, checker) in [
+            ("before", "claude", "codex"),
+            ("after", "codex", "claude-alias"),
+        ] {
+            let implement = if phase == "implement" {
+                ""
+            } else {
+                "  - {id: implement, kind: implement, agent: worker}\n"
+            };
+            h.add_plan(
+                name,
+                &format!(
+                    "version: 1
+name: {name}
+acceptance: none
+agents:
+  worker: {{profile: {author}}}
+  critic: {{profile: {checker}}}
+kinds:
+  notes: {{produces: document, instructions: Write notes.}}
+phases:
+  - id: {phase}
+    kind: {phase}
+    agent: worker
+    check: {{agent: critic, independent_provider: true}}
+{implement}"
+                ),
+            );
+        }
+        h.create_with(vec![], Some("before"), None, None).unwrap();
+        let submission = h.run_until(work);
+        h.run_job(&submission).unwrap();
+        let queued = h.run_until(check);
+        h.must_user(vec![ch_id(
+            Op::ObjectiveSetPlan,
+            &h.obj,
+            &ObjectiveSetPlan {
+                plan: Some("after".into()),
+                ..Default::default()
+            },
+        )]);
+        assert_eq!(
+            h.asg(&submission.assignment_id).state,
+            AssignmentState::Released
+        );
+        assert!(h.queued().iter().all(|j| j.kind != check), "{phase}");
+        assert_eq!(
+            h.obj_state().1.status_reason,
+            REASON_NO_INDEPENDENT_PROVIDER,
+            "{phase}"
+        );
+        // Restore an eligible checker after the producing assignment was released.
+        h.must_user(vec![ch_id(
+            Op::ObjectiveSetPlan,
+            &h.obj,
+            &ObjectiveSetPlan {
+                plan: Some("before".into()),
+                ..Default::default()
+            },
+        )]);
+        let resumed = h.run_until(check);
+        assert_eq!(resumed.subject_rev, queued.subject_rev);
+        let checker = h.asg(&resumed.assignment_id);
+        assert_eq!(checker.provider, "codex");
+        let claim = h.claim(&resumed.id);
+        let author_family = format!("engine.provider_kind.{}", submission.assignment_id);
+        let checker_family = format!("engine.provider_kind.{}", checker.id);
+        let commit = if check == JobKind::Review {
+            h.task_data(&resumed.subject_id).candidate_commit
+        } else {
+            String::new()
+        };
+        let approval = approve_change(&h, &resumed.subject_id, &commit);
+        for (author_kind, checker_kind) in [("claude", "claude"), ("unknown", "codex")] {
+            h.store
+                .write(|tx| {
+                    tx.set_meta(&author_family, author_kind)?;
+                    tx.set_meta(&checker_family, checker_kind)
+                })
+                .unwrap();
+            want_code(
+                accord_engine::permission::check_checker_job(
+                    &h.board(),
+                    &h.cfg,
+                    &resumed,
+                    &checker,
+                ),
+                accord_core::error::Code::Forbidden,
+            );
+            want_code(
+                h.report_as(&claim.who, vec![approval.clone()]),
+                accord_core::error::Code::Forbidden,
+            );
+        }
+        h.store
+            .write(|tx| tx.set_meta(&author_family, "claude"))
+            .unwrap();
+        h.report_as(&claim.who, vec![approval])
+            .expect("independent checker can approve");
+        h.finish(&claim, OutcomeKind::Succeeded, "", "");
+    }
+}
