@@ -965,12 +965,18 @@ fn build_request(p: &RequestOp, asker: &str, checker: bool) -> Result<InterfaceR
     }
 }
 
-/// Whether a supply job owed to the asker of `phase_id` is still pending
-/// (its jobs wait for it).
-pub(crate) fn supply_pending_for(b: &Board, phase_id: &str) -> bool {
-    b.interface_asks()
-        .iter()
-        .any(|(_, a)| a.asker_phase == phase_id && a.supply_pending(b))
+/// Whether this job is waiting for a result-blocking field to be supplied.
+pub(crate) fn supply_pending_for(b: &Board, job_id: &str) -> bool {
+    b.interface_asks().iter().any(|(q, ask)| {
+        let blocks_job = match &q.data.ticket {
+            Some(ticket) => {
+                ticket.job_id == job_id
+                    && ticket.blocks == accord_core::record::TicketBlocks::Result
+            }
+            None => ask.asker_job == job_id,
+        };
+        blocks_job && ask.supply_pending(b)
+    })
 }
 
 /// Keep the agreed interface while its consumer still needs to run, including
