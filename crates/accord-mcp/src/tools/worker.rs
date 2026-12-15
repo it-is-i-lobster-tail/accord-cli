@@ -864,6 +864,18 @@ pub(crate) fn specs() -> Vec<Spec> {
                     ),
                     ("procedure", string("Exactly what you did to check it.")),
                     (
+                        "command",
+                        string("The command actually run. Omit for manual checks.")
+                    ),
+                    (
+                        "exit_code",
+                        integer_range(
+                            "Observed process exit code, if known.",
+                            i32::MIN.into(),
+                            i32::MAX.into()
+                        )
+                    ),
+                    (
                         "result",
                         enumeration("pass or fail.", accord_core::record::CheckResult::STRS)
                     ),
@@ -2095,6 +2107,8 @@ fn record_evidence(ctx: &Ctx<'_>, a: &Args) -> Result<Value, ToolError> {
         candidate_id: j.subject_id,
         environment: a.trimmed("environment"),
         procedure: a.s("procedure"),
+        command: a.decode("command")?,
+        exit_code: a.int("exit_code").and_then(|n| i32::try_from(n).ok()),
         result: parse(a, "result")?,
         details: a.s("details"),
         artifacts,

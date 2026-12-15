@@ -546,6 +546,8 @@ pub fn verify_changes(job: &Job, fail: &[String]) -> Vec<Change> {
                     candidate_id: String::new(),
                     environment: String::new(),
                     procedure: "run it".into(),
+                    command: None,
+                    exit_code: None,
                     result: res,
                     details: format!("details {res}"),
                     artifacts: Vec::new(),
