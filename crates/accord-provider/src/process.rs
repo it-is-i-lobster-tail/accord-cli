@@ -265,20 +265,171 @@ fn open_log(path: &Path) -> Result<File, ProviderError> {
     Ok(f)
 }
 
-/// Treat unknown ownership conservatively. Never signal a recycled process ID.
-pub fn worker_group_present(path: &Path) -> bool {
-    let s = match std::fs::read_to_string(path) {
+/// What a worker owner file (`logs/<attempt>.pgid`) says about the process
+/// group it names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkerGroup {
+    /// There is no owner file, the worker behind it was never released, or
+    /// the group it names is gone.
+    Absent,
+    /// The group exists and its leader is the very process this service
+    /// started: same process ID, same start. It may be signalled.
+    Verified,
+    /// A group with that ID may exist, but nothing proves it is the worker's
+    /// (a file from an older version, an unreadable file, a leader that
+    /// exited before its children). It must never be signalled.
+    Unverified,
+}
+
+/// Records `pgid` and the identity of its leader in the owner file `path`.
+///
+/// The file is replaced atomically, so a reader sees the previous content or
+/// the complete new record, never an empty or partial one. Without an
+/// identity (no `/proc`, no `ps`) only the group ID is written, which later
+/// reads as [`WorkerGroup::Unverified`].
+pub fn record_worker_group(path: &Path, pgid: u32) -> std::io::Result<()> {
+    let record = match i32::try_from(pgid).ok().and_then(leader_identity) {
+        Some(identity) => format!("{pgid} {identity}\n"),
+        None => format!("{pgid}\n"),
+    };
+    let tmp = path.with_extension("pgid.tmp");
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .write(true)
+        .mode(0o600)
+        .open(&tmp)?;
+    file.write_all(record.as_bytes())?;
+    file.sync_all()?;
+    drop(file);
+    std::fs::rename(&tmp, path).inspect_err(|_| {
+        let _ = std::fs::remove_file(&tmp);
+    })
+}
+
+/// Inspects the owner file at `path`. Unknown ownership is treated
+/// conservatively: only [`WorkerGroup::Absent`] frees the worker's slot.
+pub fn worker_group(path: &Path) -> WorkerGroup {
+    inspect_worker_group(path).0
+}
+
+/// Signals the group named by `path` (SIGTERM, or SIGKILL with `force`) if,
+/// and only if, it is [`WorkerGroup::Verified`] right now. Returns what was
+/// observed. A process ID cannot be reused while its process group still has
+/// members, so a verified leader means the group is the worker's own.
+pub fn stop_worker_group(path: &Path, force: bool) -> WorkerGroup {
+    let (group, pgid) = inspect_worker_group(path);
+    if let (WorkerGroup::Verified, Some(pg)) = (group, pgid) {
+        let signal = if force {
+            Signal::SIGKILL
+        } else {
+            Signal::SIGTERM
+        };
+        let _ = killpg(pg, signal);
+    }
+    group
+}
+
+fn inspect_worker_group(path: &Path) -> (WorkerGroup, Option<Pid>) {
+    let content = match std::fs::read_to_string(path) {
         Ok(s) => s,
-        Err(e) => return e.kind() != std::io::ErrorKind::NotFound,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (WorkerGroup::Absent, None),
+        Err(_) => return (WorkerGroup::Unverified, None),
     };
-    let Ok(pid) = s.trim().parse::<i32>() else {
-        return true;
+    let content = content.trim();
+    if content.is_empty() {
+        // Written before records were atomic: the service stopped between
+        // creating the file and filling it. The child is only released
+        // after the record is durable, so it never ran the worker.
+        return (WorkerGroup::Absent, None);
+    }
+    let (id, recorded) = match content.split_once(char::is_whitespace) {
+        Some((id, rest)) => (id, rest.trim()),
+        None => (content, ""),
     };
-    pid <= 1
-        || !matches!(
-            killpg(Pid::from_raw(pid), None),
-            Err(nix::errno::Errno::ESRCH)
-        )
+    let Some(pid) = id.parse::<i32>().ok().filter(|pid| *pid > 1) else {
+        return (WorkerGroup::Unverified, None);
+    };
+    let pg = Pid::from_raw(pid);
+    if matches!(killpg(pg, None), Err(nix::errno::Errno::ESRCH)) {
+        return (WorkerGroup::Absent, None);
+    }
+    if recorded.is_empty() {
+        return (WorkerGroup::Unverified, None);
+    }
+    match identity_like(pid, recorded) {
+        Some(current) if current == recorded => (WorkerGroup::Verified, Some(pg)),
+        // Another process now has the leader's ID. That ID could not have
+        // been handed out again while the worker's group had members, so
+        // the group that answers today is somebody else's.
+        Some(_) => (WorkerGroup::Absent, None),
+        None => (WorkerGroup::Unverified, None),
+    }
+}
+
+/// The identity of the process `pid` as a group leader, or `None` when it is
+/// not running, does not lead its own group, or cannot be inspected.
+fn leader_identity(pid: i32) -> Option<String> {
+    proc_identity(pid).or_else(|| ps_identity(pid))
+}
+
+/// [`leader_identity`] by the method that produced `recorded`, so a record
+/// is only ever compared with an identity taken the same way.
+fn identity_like(pid: i32, recorded: &str) -> Option<String> {
+    if recorded.starts_with(PROC_IDENTITY) {
+        proc_identity(pid)
+    } else if recorded.starts_with(PS_IDENTITY) {
+        ps_identity(pid)
+    } else {
+        None
+    }
+}
+
+const PROC_IDENTITY: &str = "proc:";
+const PS_IDENTITY: &str = "ps:";
+
+/// Linux: the boot ID and the leader's start time in clock ticks since
+/// boot. Neither changes while the process lives, and `exec` keeps both.
+fn proc_identity(pid: i32) -> Option<String> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    // `pid (comm) state ppid pgrp ... starttime ...`; the command name may
+    // itself contain spaces and parentheses, so split after the last `)`.
+    let fields: Vec<&str> = stat.rsplit_once(')')?.1.split_ascii_whitespace().collect();
+    let pgrp: i32 = fields.get(2)?.parse().ok()?;
+    let start: u64 = fields.get(19)?.parse().ok()?;
+    if pgrp != pid {
+        return None;
+    }
+    let boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?;
+    let boot = boot.trim();
+    (!boot.is_empty()).then(|| format!("{PROC_IDENTITY}{boot}:{start}"))
+}
+
+/// Elsewhere (macOS): the leader's start time as `ps` prints it, in a fixed
+/// locale and time zone so the text does not depend on who asks.
+fn ps_identity(pid: i32) -> Option<String> {
+    let out = std::process::Command::new("/bin/ps")
+        // One `-o` per column: a header text after `=` runs to the end of
+        // its argument.
+        .args(["-o", "pgid=", "-o", "lstart=", "-p", &pid.to_string()])
+        .env_clear()
+        .env("LC_ALL", "C")
+        .env("TZ", "UTC")
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8(out.stdout).ok()?;
+    let mut words = text.split_ascii_whitespace();
+    let pgrp: i32 = words.next()?.parse().ok()?;
+    let started: Vec<&str> = words.collect();
+    if pgrp != pid || started.is_empty() {
+        return None;
+    }
+    Some(format!("{PS_IDENTITY}{}", started.join(" ")))
 }
 
 /// Setup uses the worker deadline and process group handling. No command
@@ -397,16 +548,9 @@ pub(crate) async fn run_process(
     if let Some(path) = owner.as_ref() {
         let id =
             pgid.ok_or_else(|| ProviderError::Config("missing worker process group".into()))?;
-        let mut file = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .write(true)
-            .mode(0o600)
-            .open(path)
-            .map_err(ProviderError::io("create worker owner"))?;
-        writeln!(file, "{id}")
-            .and_then(|()| file.sync_all())
-            .map_err(ProviderError::io("persist worker owner"))?;
+        let id = u32::try_from(id.as_raw())
+            .map_err(|_| ProviderError::Config("missing worker process group".into()))?;
+        record_worker_group(path, id).map_err(ProviderError::io("persist worker owner"))?;
         child
             .stdin
             .as_mut()
@@ -811,6 +955,112 @@ mod tests {
             );
             assert!(!marker.exists());
         }
+    }
+
+    fn sleeper() -> std::process::Child {
+        use std::os::unix::process::CommandExt;
+        std::process::Command::new("sleep")
+            .arg("30")
+            .process_group(0)
+            .spawn()
+            .unwrap()
+    }
+
+    #[test]
+    fn owner_record_verifies_only_the_process_it_was_written_for() {
+        use std::os::unix::process::ExitStatusExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let owner = tmp.path().join("attempt.pgid");
+        assert_eq!(worker_group(&owner), WorkerGroup::Absent);
+
+        let mut child = sleeper();
+        let id = child.id();
+        record_worker_group(&owner, id).unwrap();
+        assert!(!owner.with_extension("pgid.tmp").exists());
+        let record = std::fs::read_to_string(&owner).unwrap();
+        let identity = record
+            .trim()
+            .strip_prefix(&format!("{id} "))
+            .expect("the record names the group and its leader's identity")
+            .to_owned();
+        assert_eq!(worker_group(&owner), WorkerGroup::Verified);
+
+        // A record without an identity (older versions) holds the slot but
+        // is never signalled.
+        std::fs::write(&owner, id.to_string()).unwrap();
+        assert_eq!(stop_worker_group(&owner, true), WorkerGroup::Unverified);
+        // The same process ID with another start is a recycled ID: the
+        // worker is gone and the process that has its ID now is left alone.
+        let recycled = match identity.rsplit_once(':') {
+            Some((head, _)) if identity.starts_with(PROC_IDENTITY) => format!("{head}:1"),
+            _ => format!("{PS_IDENTITY}Thu Jan 1 00:00:00 1970"),
+        };
+        std::fs::write(&owner, format!("{id} {recycled}\n")).unwrap();
+        assert_eq!(stop_worker_group(&owner, true), WorkerGroup::Absent);
+        // An identity of an unknown kind, an unparseable record and a
+        // reserved ID prove nothing either way.
+        for unknown in [
+            format!("{id} other:1"),
+            "garbage".to_owned(),
+            "1".to_owned(),
+        ] {
+            std::fs::write(&owner, unknown).unwrap();
+            assert_eq!(stop_worker_group(&owner, true), WorkerGroup::Unverified);
+        }
+        // An empty record is from a start that never released its child.
+        std::fs::write(&owner, "").unwrap();
+        assert_eq!(stop_worker_group(&owner, true), WorkerGroup::Absent);
+        assert!(child.try_wait().unwrap().is_none(), "nothing was signalled");
+
+        // Both ways of taking an identity agree with themselves.
+        if let Some(ps) = ps_identity(i32::try_from(id).unwrap()) {
+            std::fs::write(&owner, format!("{id} {ps}\n")).unwrap();
+            assert_eq!(worker_group(&owner), WorkerGroup::Verified);
+            std::fs::write(
+                &owner,
+                format!("{id} {PS_IDENTITY}Thu Jan 1 00:00:00 1970\n"),
+            )
+            .unwrap();
+            assert_eq!(worker_group(&owner), WorkerGroup::Absent);
+        }
+
+        // Only the verified record lets the group be stopped.
+        record_worker_group(&owner, id).unwrap();
+        assert_eq!(stop_worker_group(&owner, false), WorkerGroup::Verified);
+        let status = child.wait().unwrap();
+        assert_eq!(status.signal(), Some(Signal::SIGTERM as i32));
+        assert_eq!(worker_group(&owner), WorkerGroup::Absent);
+    }
+
+    #[tokio::test]
+    async fn released_child_is_recorded_with_a_verifiable_identity() {
+        let tmp = tempfile::tempdir().unwrap();
+        let owner = tmp.path().join("attempt.pgid");
+        let cancel = CancellationToken::new();
+        let run = {
+            let (dir, owner, cancel) = (tmp.path().to_owned(), owner.clone(), cancel.clone());
+            tokio::spawn(async move {
+                run_setup(
+                    &dir,
+                    &owner,
+                    &["sleep 20".to_owned()],
+                    &BTreeMap::new(),
+                    Duration::from_secs(20),
+                    &cancel,
+                )
+                .await
+            })
+        };
+        let seen = tokio::time::timeout(Duration::from_secs(5), async {
+            while worker_group(&owner) != WorkerGroup::Verified {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        cancel.cancel();
+        assert!(run.await.unwrap().is_err());
+        assert!(seen.is_ok(), "the running child was never verified");
+        assert_eq!(worker_group(&owner), WorkerGroup::Absent);
     }
 
     #[test]

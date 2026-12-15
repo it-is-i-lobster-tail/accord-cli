@@ -27,7 +27,7 @@ mod codex;
 mod process;
 mod script;
 
-pub use process::{run_setup, worker_group_present};
+pub use process::{WorkerGroup, record_worker_group, run_setup, stop_worker_group, worker_group};
 pub use script::ScriptEnvelope;
 
 /// How to launch a provider CLI. Serde-compatible with Go's

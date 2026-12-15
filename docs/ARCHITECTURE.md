@@ -893,9 +893,17 @@ requests for manager work.
 Read, review and verification checkouts are disposable. Verification setup
 uses a restricted environment, the worker deadline and cancellation token.
 Its raw output is discarded. Before releasing a new child, Accord durably
-records its process group under `logs/<attempt>.pgid`. An uncertain attempt
-holds its workspace until that group has stopped. If a surviving implementer
-was observed, inspect the checkout before explicitly retrying the failed job.
+records its process group and the identity of the group's leader (boot ID and
+start time on Linux, start time from `ps` elsewhere) under
+`logs/<attempt>.pgid`, replacing the file atomically. An uncertain attempt
+holds its workspace until that group has stopped. A group whose leader still
+matches the record is verifiably the attempt's own: recovery stops it
+(SIGTERM, then SIGKILL after 5s) once its job is cancelled before it reported
+or its `job_timeout` has passed. A group that cannot be verified (a record
+without an identity, a leader that exited before its children) is never
+signalled and only holds the slot; a record whose process ID now belongs to
+another process counts as stopped. If a surviving implementer was observed,
+inspect the checkout before explicitly retrying the failed job.
 
 **Executor** (one task per attempt): context (job subject must still be
 actionable, else `Rejected`/gate) → workspace (errors → `Retry`) → prompt

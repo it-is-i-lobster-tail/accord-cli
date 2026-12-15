@@ -1445,6 +1445,150 @@ async fn live_worker_group_holds_its_slot_across_restart() {
     assert_eq!(fx.attempts(&j.id)[0].state, AttemptState::Abandoned);
 }
 
+const SIGTERM: i32 = 15;
+const SIGKILL: i32 = 9;
+
+/// A crashed claim whose worker (`sh -c <script>` in its own process group,
+/// stdin held open by the returned child) is still running, recorded the
+/// way the provider records it.
+fn orphan(fx: &Fx, job_id: &str, script: &str) -> (accord_core::Attempt, std::process::Child) {
+    use std::os::unix::process::CommandExt;
+    let (attempt, _) = fx.crashed_claim(job_id, "previous-instance", "session");
+    let logs = fx.dir.path().join("logs");
+    std::fs::create_dir_all(&logs).unwrap();
+    let child = std::process::Command::new("/bin/sh")
+        .args(["-c", script])
+        .stdin(std::process::Stdio::piped())
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    accord_provider::record_worker_group(&logs.join(format!("{}.pgid", attempt.id)), child.id())
+        .unwrap();
+    (attempt, child)
+}
+
+fn cancel_objective(fx: &Fx, obj: &str) {
+    let reason = accord_core::ops::Reason {
+        reason: "not needed".into(),
+    };
+    fx.eng
+        .report(
+            &Identity::User,
+            accord_core::ReportRequest {
+                objective_id: obj.to_owned(),
+                request_id: ids::new_request_id(),
+                changes: vec![ch_id(Op::ObjectiveCancel, obj, &reason)],
+                ..Default::default()
+            },
+        )
+        .expect("cancel");
+}
+
+/// Waits (bounded) for the test's own child to end and returns the signal
+/// that ended it.
+async fn ended_by(child: &mut std::process::Child, secs: u64) -> Option<i32> {
+    use std::os::unix::process::ExitStatusExt;
+    let deadline = std::time::Instant::now() + Duration::from_secs(secs);
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            return status.signal();
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the leftover worker is still running"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn leftover_worker_is_stopped_when_its_job_is_cancelled() {
+    let fx = Fx::new();
+    let obj = fx.create(None);
+    let j = research_job(&fx, &obj);
+    let (_, mut child) = orphan(&fx, &j.id, "exec sleep 30");
+    // While its job is wanted the worker is left to finish.
+    fx.sched.recover().await.unwrap();
+    assert_eq!(fx.sched.tick_once().await.unwrap(), 0);
+    assert_eq!(fx.attempts(&j.id)[0].state, AttemptState::Uncertain);
+    assert!(child.try_wait().unwrap().is_none());
+
+    cancel_objective(&fx, &obj);
+    assert_eq!(fx.job(&j.id).state, JobState::Cancelled);
+    fx.sched.tick_once().await.unwrap();
+    assert_eq!(ended_by(&mut child, 5).await, Some(SIGTERM));
+    fx.sched.tick_once().await.unwrap();
+    assert_ne!(fx.attempts(&j.id)[0].state, AttemptState::Uncertain);
+    assert_eq!(fx.job(&j.id).state, JobState::Cancelled);
+    assert!(fx.all_calls().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn leftover_worker_is_stopped_at_the_job_timeout() {
+    let fx = Fx::new();
+    let obj = fx.create(None);
+    let j = research_job(&fx, &obj);
+    // It ignores SIGTERM (and has no children that would outlive it), so
+    // only the escalation ends it.
+    let (_, mut child) = orphan(&fx, &j.id, "trap '' TERM; read -r never");
+    fx.sched.recover().await.unwrap();
+    fx.clock.advance(Duration::from_secs(59));
+    fx.sched.tick_once().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(
+        child.try_wait().unwrap().is_none(),
+        "stopped before its deadline"
+    );
+
+    fx.clock.advance(Duration::from_secs(2)); // job_timeout is 60s
+    let asked = std::time::Instant::now();
+    fx.sched.tick_once().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    fx.sched.tick_once().await.unwrap();
+    assert!(
+        child.try_wait().unwrap().is_none(),
+        "killed before the grace period"
+    );
+    while asked.elapsed() < Duration::from_millis(5100) {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    fx.sched.tick_once().await.unwrap();
+    assert_eq!(ended_by(&mut child, 5).await, Some(SIGKILL));
+    fx.sched.recover().await.unwrap();
+    assert_eq!(fx.attempts(&j.id)[0].state, AttemptState::Abandoned);
+    assert_eq!(fx.job(&j.id).state, JobState::Queued, "the job is retried");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn unverified_worker_group_is_never_signalled() {
+    let fx = Fx::new();
+    let obj = fx.create(None);
+    let j = research_job(&fx, &obj);
+    let (attempt, mut child) = orphan(&fx, &j.id, "exec sleep 30");
+    // A record from a version that did not store the leader's identity.
+    std::fs::write(
+        fx.dir
+            .path()
+            .join("logs")
+            .join(format!("{}.pgid", attempt.id)),
+        child.id().to_string(),
+    )
+    .unwrap();
+    fx.sched.recover().await.unwrap();
+    cancel_objective(&fx, &obj);
+    fx.clock.advance(Duration::from_secs(120));
+    for _ in 0..3 {
+        fx.sched.tick_once().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(child.try_wait().unwrap().is_none());
+    assert_eq!(fx.attempts(&j.id)[0].state, AttemptState::Uncertain);
+    child.kill().unwrap();
+    child.wait().unwrap();
+    fx.sched.tick_once().await.unwrap();
+    assert_ne!(fx.attempts(&j.id)[0].state, AttemptState::Uncertain);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn changed_provider_launch_is_rejected_before_start() {
     let fx = Fx::new();

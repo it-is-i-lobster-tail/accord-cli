@@ -136,6 +136,9 @@ struct State {
     inflight: HashMap<String, Inflight>,
     /// Objectives already reported as over budget (until they claim again).
     budget_noted: HashSet<String>,
+    /// Leftover workers of uncertain attempts that were sent SIGTERM, and
+    /// when (see `recovery`).
+    orphan_stops: HashMap<String, std::time::Instant>,
 }
 
 /// Claims jobs, runs one executor task per claimed attempt, keeps leases
