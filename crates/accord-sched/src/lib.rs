@@ -65,7 +65,7 @@ pub const MIN_SLEEP_GAP: Duration = Duration::from_secs(30);
 
 /// Stored worker logs are capped at this many bytes: the first and last
 /// half are kept.
-pub const MAX_LOG_BYTES: usize = 8 << 20;
+pub use accord_provider::MAX_LOG_BYTES;
 
 /// Builds a provider by name.
 pub type ProviderFactory = Arc<
