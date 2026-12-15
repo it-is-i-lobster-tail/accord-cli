@@ -640,11 +640,11 @@ fn concurrent_project_saves_across_processes() {
     };
 
     if let Some(dir) = std::env::var_os(REPO) {
-        let repo = open(Path::new(&dir));
         let name = std::env::var(PROJECT).unwrap();
         println!("{READY}");
         io::stdout().flush().unwrap();
         io::stdin().read_exact(&mut [0]).unwrap();
+        let repo = open(Path::new(&dir));
         let commit = repo
             .save_project(&project(&name), &by(Actor::User))
             .unwrap();
@@ -653,7 +653,6 @@ fn concurrent_project_saves_across_processes() {
     }
 
     let dir = tempfile::tempdir().unwrap();
-    let repo = open(dir.path());
     let exe = std::env::current_exe().unwrap();
     let names = ["process-one", "process-two"];
     let mut writers = names.map(|name| {
@@ -671,7 +670,7 @@ fn concurrent_project_saves_across_processes() {
             .spawn()
             .unwrap()
     });
-    // Both processes have opened the repository before either can write.
+    // Both processes race to initialize the same fresh repository.
     for (name, writer) in names.iter().zip(&mut writers) {
         assert!(
             BufReader::new(writer.stdout.as_mut().unwrap())
@@ -692,6 +691,7 @@ fn concurrent_project_saves_across_processes() {
         );
     }
 
+    let repo = open(dir.path());
     assert!(repo.sync().unwrap().is_none(), "unclean config checkout");
     let history = repo.history(Some("projects.yaml"), 10).unwrap();
     assert_eq!(history.len(), 2);
@@ -826,4 +826,153 @@ fn plan_edits_compare_the_exact_file_and_renames_are_create_only() {
         std::fs::read_to_string(d.path().join("config/plans/one.yaml")).unwrap(),
         v2
     );
+}
+
+#[test]
+fn unavailable_accord_lock_prevents_initialization_and_mutation() {
+    let dir = tempfile::tempdir().unwrap();
+    let git = dir.path().join("config/.git");
+    let lock = git.join("accord.lock");
+    fs::create_dir_all(&lock).unwrap();
+    let result = ConfigRepo::open(
+        dir.path(),
+        &accord_core::Config::default(),
+        Arc::new(TestClock::default()),
+    );
+    assert!(result.unwrap_err().to_string().contains("accord.lock"));
+    assert!(!git.join("HEAD").exists());
+
+    fs::remove_dir(&lock).unwrap();
+    let repo = open(dir.path());
+    let before = repo.head().unwrap();
+    fs::remove_file(&lock).unwrap();
+    fs::create_dir(&lock).unwrap();
+    assert!(
+        repo.save_plan("tiny", &plan("tiny", None), &by(Actor::Cli))
+            .unwrap_err()
+            .to_string()
+            .contains("accord.lock")
+    );
+    assert!(!repo.root().join("plans/tiny.yaml").exists());
+    fs::remove_dir(&lock).unwrap();
+    assert_eq!(repo.head().unwrap(), before);
+}
+
+#[test]
+fn independent_git_writer_keeps_its_index_lock() {
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    let dir = tempfile::tempdir().unwrap();
+    let repo = open(dir.path());
+    let before = repo.head().unwrap();
+    // update-index holds index.lock while reading records from its input.
+    let mut writer = Command::new("git")
+        .current_dir(repo.root())
+        .args(["update-index", "--index-info"])
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let lock = repo.root().join(".git/index.lock");
+    let start = Instant::now();
+    while !lock.exists() {
+        assert!(writer.try_wait().unwrap().is_none() && start.elapsed() < Duration::from_secs(10));
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let error = repo
+        .save_plan("tiny", &plan("tiny", None), &by(Actor::Cli))
+        .unwrap_err();
+    assert!(error.to_string().contains("index.lock"), "{error}");
+    assert!(lock.exists());
+    assert_eq!(before, repo.head().unwrap());
+    drop(writer.stdin.take());
+    assert!(writer.wait().unwrap().success());
+    assert!(!lock.exists());
+    assert!(
+        repo.save_plan("tiny", &plan("tiny", None), &by(Actor::Cli))
+            .unwrap()
+            .changed
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn late_git_writer_preserves_index_and_worktree_on_save_and_rollback() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Command;
+
+    const CASE: &str = "ACCORD_TEST_LATE_LOCK";
+    if let Ok(case) = std::env::var(CASE) {
+        let home = tempfile::tempdir().unwrap();
+        let repo = open(home.path());
+        let by = by(Actor::Cli);
+        let first = repo.head().unwrap();
+        repo.save_skill("s", "accepted", &by).unwrap();
+        let head = repo.head().unwrap();
+        let index = repo.root().join(".git/index");
+        let lock = index.with_extension("lock");
+        let before = fs::read(&index).unwrap();
+        fs::write(repo.root().join(".git/gate"), &case).unwrap();
+        let result = if case == "rollback" {
+            repo.rollback(&first, None, &by)
+        } else {
+            repo.save_skill("s", "rejected", &by)
+        };
+        assert!(result.unwrap_err().to_string().contains("index.lock"));
+        assert_eq!(fs::read_to_string(&lock).unwrap(), "writer");
+        assert_eq!(fs::read(&index).unwrap(), before);
+        let restored = repo.root().join("skills/s/SKILL.md");
+        assert_eq!(fs::read_to_string(&restored).unwrap(), "accepted");
+        assert_eq!(
+            fs::metadata(&restored).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        fs::remove_file(lock).unwrap();
+        assert!(repo.sync().unwrap().is_none());
+        assert_eq!(repo.head().unwrap(), head);
+        return;
+    }
+
+    let bin = tempfile::tempdir().unwrap();
+    let wrapper = bin.path().join("git");
+    fs::write(
+        &wrapper,
+        r#"#!/bin/sh
+PATH=${PATH#*:}
+if test -f .git/gate; then
+    case "$(cat .git/gate) $* " in
+        save*" add -A -- skills/s/SKILL.md "*|rollback*" read-tree -u --reset "*)
+            git "$@" || exit $?
+            rm .git/gate
+            (set -C; printf writer > .git/index.lock) || exit 1
+            exit 0 ;;
+    esac
+fi
+exec git "$@"
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o700)).unwrap();
+    let old = std::env::var_os("PATH").unwrap();
+    let path = std::env::join_paths(
+        std::iter::once(bin.path().to_owned()).chain(std::env::split_paths(&old)),
+    )
+    .unwrap();
+    for case in ["save", "rollback"] {
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "late_git_writer_preserves_index_and_worktree_on_save_and_rollback",
+                "--nocapture",
+            ])
+            .env(CASE, case)
+            .env("PATH", &path)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{case}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
 }

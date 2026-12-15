@@ -233,7 +233,7 @@ fn too_large(text: &str) -> Option<Problem> {
 impl ConfigRepo {
     /// Syncs and evaluates the current state.
     fn current(&self) -> Result<(State, Evaluated)> {
-        let _g = self.guard();
+        let _g = self.guard()?;
         self.sync_locked()?;
         let state = self.read_state()?;
         let ev = state.evaluate(&self.config());
