@@ -47,6 +47,10 @@ pub(super) fn hashes(root: &Path) -> Result<BTreeMap<PathBuf, String>> {
 }
 
 pub(super) fn git(root: &Path, args: &[&str]) -> Result<String> {
+    run_git(root, args, std::process::Stdio::piped())
+}
+
+fn run_git(root: &Path, args: &[&str], stdout: std::process::Stdio) -> Result<String> {
     let result = Command::new("git")
         .current_dir(root)
         .env_clear()
@@ -63,6 +67,7 @@ pub(super) fn git(root: &Path, args: &[&str]) -> Result<String> {
             "-c",
             "core.fsmonitor=false",
         ])
+        .stdout(stdout)
         .args(args)
         .output()?;
     if !result.status.success() {
@@ -125,16 +130,12 @@ pub(super) fn save_config(home: &Path, dest: &Path) -> Result<String> {
             );
         }
     }
-    let bundle = dest.join("config.bundle");
-    git(
-        &repo,
-        &[
-            "bundle",
-            "create",
-            bundle.to_str().ok_or("invalid bundle path")?,
-            "HEAD",
-        ],
-    )?;
+    let bundle = File::options()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .open(dest.join("config.bundle"))?;
+    run_git(&repo, &["bundle", "create", "-", "HEAD"], bundle.into())?;
     if git(&repo, &["rev-parse", "--verify", "HEAD"])? != head {
         return Err("configuration changed while creating checkpoint".into());
     }
