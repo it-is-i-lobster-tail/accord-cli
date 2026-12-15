@@ -514,9 +514,14 @@ impl Board {
             .into_iter()
             .map(|c| (&c.rec.id, c.rec.rev))
             .collect();
-        let inputs =
-            serde_json::to_vec(&(&candidate.rec.id, &candidate.data.commit, phase, criteria))
-                .ok()?;
+        let inputs = serde_json::to_vec(&(
+            &candidate.rec.id,
+            &candidate.data.commit,
+            phase,
+            criteria,
+            self.verification_env_key(),
+        ))
+        .ok()?;
         Some(accord_core::ids::sha256_hex(inputs))
     }
 

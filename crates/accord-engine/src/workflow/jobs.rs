@@ -25,7 +25,9 @@ use accord_core::record::{
     BaselineState, CandidateState, Escalation, FindingState, OutputState, PlanState, Question,
     QuestionState, Ref, Route, Task as TaskData, TaskCommit, TaskState, Verdict,
 };
-use accord_core::{AssignmentState, EventType, Job, JobKind, JobState, Persona, Result, ids};
+use accord_core::{
+    AssignmentState, AttemptState, EventType, Job, JobKind, JobState, Persona, Result, ids,
+};
 use accord_plan::{PhaseKind, ResolvedPhase, ResolvedPlan};
 use serde_json::{Map, Value, json};
 use time::OffsetDateTime;
@@ -714,6 +716,7 @@ impl Wtx<'_, '_> {
         wants: &mut Vec<Want>,
     ) -> Result<Option<Step>> {
         let custom = phase.kind.is_custom().then(|| phase.id.clone());
+        let mut changed = false;
         for t in tasks {
             if b.task_blocked_by_question(&t.rec.id) {
                 continue;
@@ -729,9 +732,7 @@ impl Wtx<'_, '_> {
                     if !ready {
                         continue;
                     }
-                    if self.start_task(b, t)? {
-                        return Ok(Some(Step::Changed));
-                    }
+                    changed |= self.start_task(b, t)?;
                 }
                 TaskState::Implementing => {
                     let mut input = vec![
@@ -779,7 +780,8 @@ impl Wtx<'_, '_> {
                         let commit = t.data.candidate_commit.clone();
                         self.approve_as(&t.rec, &commit, Persona::Coordinator, NO_CHECK)?;
                         self.set_state(&t.rec.id, TaskState::Approved.as_str(), COORDINATOR)?;
-                        return Ok(Some(Step::Changed));
+                        changed = true;
+                        continue;
                     }
                     let mut input = vec![
                         ("task", tref),
@@ -810,14 +812,14 @@ impl Wtx<'_, '_> {
                 }
                 TaskState::Approved if b.task_approved(t) && b.human_needed(phase) => {
                     let subject = format!("{}:{}@{}", phase.id, t.rec.id, t.data.candidate_commit);
-                    if self.ask_phase_approval(b, phase, &subject, vec![t.rec.id.clone()])? {
-                        return Ok(Some(Step::Changed));
-                    }
+                    changed |=
+                        self.ask_phase_approval(b, phase, &subject, vec![t.rec.id.clone()])?;
                 }
                 _ => {}
             }
         }
-        Ok(None)
+        // Rebuild wants from the updated revisions before reconciling jobs.
+        Ok(changed.then_some(Step::Changed))
     }
 
     /// A custom `changes` phase: the service opens the phase's task (once),
@@ -1095,6 +1097,7 @@ impl Wtx<'_, '_> {
                     ),
                 ),
                 ("verification_key", json!(inputs)),
+                ("environment_key", json!(b.verification_env_key())),
                 ("environment", json!(env)),
             ]),
         });
@@ -1139,8 +1142,21 @@ impl Wtx<'_, '_> {
     fn reconcile(&mut self, b: &Board, wants: Vec<Want>) -> Result<bool> {
         let cfg = self.config()?;
         // Cancel unwanted queued jobs first so a replacement can take their place.
-        let jobs = self.tx.list_jobs(&self.obj_id)?;
-        for j in &jobs {
+        let mut jobs = self.tx.list_jobs(&self.obj_id)?;
+        for j in &mut jobs {
+            if j.kind == JobKind::Verify
+                && j.state == JobState::Running
+                && j.input.as_ref().and_then(|i| i["environment_key"].as_str())
+                    != Some(b.verification_env_key())
+            {
+                self.set_job_state(
+                    j.clone(),
+                    JobState::Cancelled,
+                    "verification environment superseded",
+                )?;
+                j.state = JobState::Cancelled;
+                continue;
+            }
             // A user may reopen a task while its reviewer is still running.
             // Revoke the stale claim before it can block the replacement.
             if j.state == JobState::Running
@@ -1174,6 +1190,17 @@ impl Wtx<'_, '_> {
                 continue;
             }
             if let Ok(mut j) = self.tx.get_job_by_dedupe_key(&wt.key) {
+                // Cancellation revokes publication immediately. Leave the job and its
+                // workspace assigned to the old attempt until finish_attempt settles it.
+                if j.state == JobState::Cancelled
+                    && self
+                        .tx
+                        .list_attempts_by_job(&j.id)?
+                        .iter()
+                        .any(|a| matches!(a.state, AttemptState::Running | AttemptState::Uncertain))
+                {
+                    continue;
+                }
                 if matches!(j.state, JobState::Queued | JobState::Cancelled)
                     && crate::plan::is_checker(j.kind)
                     && let Some(role) =

@@ -214,6 +214,68 @@ async fn budget_exhausted_is_reported_not_claimed() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn final_budgeted_attempt_can_report_before_remaining_work_fails() {
+    let mut cfg = test_config();
+    cfg.limits.max_objective_attempts = 6;
+    let fx = Fx::with_config(cfg);
+    *fx.hooks.plan.lock().unwrap() = Some(Arc::new(three_task_plan));
+    let obj = fx.create(None);
+    for _ in 0..5 {
+        assert_eq!(fx.tick().await, 1);
+    }
+    let g = Gate::new();
+    fx.set_all(g.behavior());
+    assert_eq!(fx.sched.tick_once().await.unwrap(), 1);
+    g.started().await;
+    assert_eq!(fx.sched.tick_once().await.unwrap(), 0);
+    assert_eq!(fx.obj_state(&obj), ObjectiveState::Active);
+    g.open();
+    fx.sched.wait_idle().await;
+    assert!(
+        fx.jobs_of(&obj, JobKind::Implement)
+            .iter()
+            .any(|j| j.state == JobState::Succeeded)
+    );
+    assert_eq!(fx.tick().await, 0);
+    assert_eq!(fx.obj_state(&obj), ObjectiveState::Failed);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn final_budgeted_attempt_that_parks_frees_capacity() {
+    let mut cfg = test_config();
+    cfg.limits.max_objective_attempts = 6;
+    let fx = Fx::with_config(cfg);
+    *fx.hooks.plan.lock().unwrap() = Some(Arc::new(three_task_plan));
+    let obj = fx.create(None);
+    for _ in 0..5 {
+        assert_eq!(fx.tick().await, 1);
+    }
+    fx.set_all(behave(|c: Ctx| async move {
+        let ask = accord_core::ops::QuestionAsk {
+            title: "Which input should this task use?".into(),
+            context: "Two formats are available".into(),
+            recommendation: "Use the existing format".into(),
+            ..Default::default()
+        };
+        c.report(vec![ch(Op::QuestionAsk, &ask)])
+            .await
+            .expect("ask");
+        Ok(c.ok())
+    }));
+    assert_eq!(fx.tick().await, 1);
+    assert!(
+        fx.jobs_of(&obj, JobKind::Implement)
+            .iter()
+            .any(|j| j.state == JobState::Waiting)
+    );
+    assert_eq!(
+        fx.eng.query(|tx| Ok(tx.objective_usage(&obj)?.0)).unwrap(),
+        5
+    );
+    assert_eq!(fx.tick().await, 1, "the other ready task can run");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn cost_budget_exhausted() {
     let mut cfg = test_config();
     cfg.limits.max_objective_cost_usd = 0.005;
@@ -947,6 +1009,41 @@ async fn resume_failure_falls_back_to_fresh_session() {
     let a = &fx.attempts(&j.id)[1];
     assert_eq!(a.state, AttemptState::Succeeded);
     assert_eq!(a.session_id, "fresh-thread");
+    let log = fx
+        .eng
+        .get_artifact(&Identity::User, &a.log.as_ref().unwrap().sha256)
+        .unwrap();
+    assert_eq!(
+        String::from_utf8(log)
+            .unwrap()
+            .matches("fake worker log")
+            .count(),
+        2
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn resume_submission_before_empty_exit_ends_attempt() {
+    let fx = Fx::new();
+    fx.set_all(behave(|c: Ctx| async move {
+        if c.inv.resume {
+            c.play().await.unwrap();
+            return Err(ProviderError::Exit {
+                code: 1,
+                stderr_tail: String::new(),
+                message: "no such session".into(),
+                partial: None,
+            });
+        }
+        Ok(c.ok())
+    }));
+    let obj = fx.create(None);
+    let j = research_job(&fx, &obj);
+    fx.tick().await;
+    fx.step_until("second attempt", |fx| fx.attempts(&j.id).len() == 2)
+        .await;
+    assert_eq!(fx.calls_of(JobKind::Research).len(), 2);
+    assert_eq!(fx.attempts(&j.id)[1].state, AttemptState::Succeeded);
 }
 
 #[tokio::test(flavor = "multi_thread")]

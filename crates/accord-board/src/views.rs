@@ -1036,7 +1036,7 @@ impl Board {
                 title: o.data.title.clone(),
                 summary: o.data.summary.clone(),
                 body: o.data.body.clone(),
-                data: o.data.data.clone(),
+                data: o.data.custom_data(),
                 author: self.worker_for_subject(
                     Persona::Author,
                     &format!("{}:{}", self.objective.id, p.id),
