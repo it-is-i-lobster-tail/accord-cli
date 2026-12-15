@@ -45,8 +45,14 @@ pub(crate) fn authenticate(inner: &Inner, bearer: Option<&str>) -> Result<Identi
         if ids::token_matches(token, &ids::token_hash(&inner.user_token)) {
             return Ok(Identity::User);
         }
-        if let Some(name) = accord_core::client_token::verified_name(&inner.data_dir, token) {
-            return Ok(Identity::Client { name: name.into() });
+        if let Some((name, viewer, generation)) =
+            accord_core::client_token::verified(&inner.data_dir, token)
+        {
+            return Ok(Identity::Client {
+                name: name.into(),
+                viewer,
+                generation,
+            });
         }
     }
     let hash = ids::token_hash(token);
@@ -60,6 +66,34 @@ pub(crate) fn authenticate(inner: &Inner, bearer: Option<&str>) -> Result<Identi
         let ctx = validate_attempt(tx, &at.id)?;
         Ok(identity_of(&ctx))
     })
+}
+
+pub(crate) fn check_current(inner: &Inner, who: &Identity) -> Result<()> {
+    if let Identity::Client {
+        name, generation, ..
+    } = who
+        && !accord_core::client_token::current(&inner.data_dir, name, generation)
+    {
+        return Err(Error::unauthorized("client grant expired"));
+    }
+    Ok(())
+}
+
+pub(crate) fn check_write(who: &Identity) -> Result<()> {
+    if who.viewer().is_some() {
+        return Err(Error::forbidden("read-only client"));
+    }
+    Ok(())
+}
+
+/// Only an objective pinned to the granted repository can be read.
+pub(crate) fn viewer_objective(tx: &ReadTx<'_>, who: &Identity, id: &str) -> Result<()> {
+    if let Some(repository) = who.viewer().and_then(|v| v.repository())
+        && !crate::repository::matches_pin(tx, id, repository)?
+    {
+        return Err(Error::forbidden("objective outside client grant"));
+    }
+    Ok(())
 }
 
 fn identity_of(ctx: &AgentCtx) -> Identity {

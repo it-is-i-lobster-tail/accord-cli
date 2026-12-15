@@ -1417,3 +1417,109 @@ phases:
     let checkin = Env::call(&worker, "accord_checkin", json!({})).await;
     assert_eq!(checkin["job"]["input"]["rejection"], rejection);
 }
+
+#[tokio::test]
+async fn repository_viewer_filters_lists_and_direct_reads() {
+    use accord_core::client_token;
+    let mut env = Env::with_config().await;
+    let user = env.user().await;
+    let permitted = env.start(&user).await;
+    let home = env.dir.path();
+    let token = client_token::issue_viewer(home, "viewer", Some(env.repo.as_ref())).unwrap();
+    let global = client_token::issue_viewer(home, "global", None).unwrap();
+    let other = engine_env::git_repo();
+    let path = other.path().join("repo");
+    accord_core::trust::grant(home, &path).unwrap();
+    env.repo = path.display().to_string();
+    let hidden = env.start(&user).await;
+    let viewer = env.client(&token).await;
+    assert_eq!(
+        names(&viewer).await,
+        set([
+            "accord_board",
+            "accord_list_objectives",
+            "accord_snapshot",
+            "accord_questions",
+            "accord_events",
+            "accord_record",
+            "accord_activity",
+            "accord_evidence"
+        ])
+    );
+    let listed = viewer
+        .call("accord_list_objectives", json!({}))
+        .await
+        .unwrap();
+    assert_eq!(listed["objectives"].as_array().unwrap().len(), 1);
+    assert_eq!(listed["objectives"][0]["id"], permitted);
+    viewer
+        .call("accord_record", json!({"id":permitted,"history":true}))
+        .await
+        .unwrap();
+    for (tool, args) in [
+        ("accord_record", json!({"id":hidden,"history":true})),
+        ("accord_activity", json!({"objective_id":hidden})),
+        ("accord_board", json!({"objective_id":hidden})),
+        ("accord_questions", json!({"objective_id":hidden})),
+        (
+            "accord_events",
+            json!({"objective_id":hidden,"consumer":"view"}),
+        ),
+        ("accord_events", json!({"consumer":"view"})),
+        ("accord_control", json!({})),
+        ("accord_backup", json!({})),
+    ] {
+        assert!(viewer.call(tool, args).await.is_err(), "{tool}");
+    }
+    let all = env.client(&global).await;
+    assert!(names(&all).await.contains("accord_status"));
+    assert!(!names(&all).await.contains("accord_report"));
+    all.call("accord_record", json!({"id":hidden}))
+        .await
+        .unwrap();
+    let who = env.eng.authenticate(Some(&token)).unwrap();
+    for (objective, allowed) in [(&permitted, true), (&hidden, false)] {
+        let mut attempt = env.claim(&env.queued(objective)[0].id).attempt;
+        let log = env
+            .eng
+            .put_artifact(
+                &Identity::User,
+                accord_core::service::PutArtifactRequest {
+                    name: "worker.log".into(),
+                    content: objective.as_bytes().to_vec(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        attempt.log = Some(log.clone());
+        env.eng.exec(|tx| Ok(tx.update_attempt(&attempt)?)).unwrap();
+        let result = viewer
+            .call(
+                "accord_evidence",
+                json!({"sha256": log.sha256, "raw": true}),
+            )
+            .await;
+        assert_eq!(result.is_ok(), allowed);
+    }
+    let request = accord_core::service::EventsRequest {
+        consumer: "view".into(),
+        objective_id: permitted.clone(),
+        after: Some(i64::MAX),
+        ..Default::default()
+    };
+    let poll = env
+        .eng
+        .wait_events(&who, request, Duration::from_millis(150));
+    let (result, ()) = tokio::join!(poll, async {
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        client_token::revoke(home, "viewer").unwrap();
+    });
+    assert!(result.is_err());
+    assert!(env.eng.list_objectives(&who).is_err());
+    assert!(
+        viewer
+            .call("accord_list_objectives", json!({}))
+            .await
+            .is_err()
+    );
+}

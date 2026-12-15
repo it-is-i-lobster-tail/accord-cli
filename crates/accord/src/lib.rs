@@ -384,11 +384,19 @@ pub enum Cmd {
     },
 }
 
-/// Local credential management. Each client gets the user's full MCP privileges.
+/// Local credential management. Issue full-access or read-only MCP credentials.
 #[derive(Debug, Subcommand)]
 pub enum ClientCmd {
     /// Print a new secret once. Reusing a name invalidates the previous secret.
-    Issue { name: String },
+    Issue {
+        name: String,
+        /// Restrict this client to read-only MCP tools.
+        #[arg(long)]
+        read_only: bool,
+        /// Limit reads to objectives pinned to this trusted checkout.
+        #[arg(long, requires = "read_only")]
+        repo: Option<PathBuf>,
+    },
     /// Show names only.
     List,
     /// Reject future requests with this client's credential.
@@ -1594,8 +1602,17 @@ impl App {
         }
         let home = self.data_dir();
         let response = match cmd {
-            ClientCmd::Issue { name } => {
-                client_token::issue(&home, &name).map(|token| json!({"name": name, "token": token}))
+            ClientCmd::Issue {
+                name,
+                read_only,
+                repo,
+            } => {
+                let issued = if read_only {
+                    client_token::issue_viewer(&home, &name, repo.as_deref())
+                } else {
+                    client_token::issue(&home, &name)
+                };
+                issued.map(|token| json!({"name": name, "token": token}))
             }
             ClientCmd::List => client_token::list(&home).map(|names| json!({"clients": names})),
             ClientCmd::Revoke { name } => client_token::revoke(&home, &name)
@@ -1673,7 +1690,7 @@ impl App {
             "notes": [
                 "stdio (`accord mcp`) works even while accordd is down and follows it across restarts; prefer it for desktop apps.",
                 "The HTTP URL changes if accordd has to pick another port; the stdio form does not.",
-                "For direct HTTP use accord client issue NAME. It grants full user MCP access. Keep the returned token private.",
+                "For direct HTTP use accord client issue NAME. It grants full user MCP access by default. Add --read-only and optionally --repo PATH for a viewer. Keep the returned token private.",
             ],
         });
         if let Some((distro, user)) = wsl {

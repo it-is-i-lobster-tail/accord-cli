@@ -381,7 +381,8 @@ impl EngineBackend {
     }
 
     fn visible(&self, who: &Identity) -> impl Iterator<Item = &Entry> {
-        let audience = if who.is_user() {
+        let viewer = who.viewer();
+        let audience = if who.is_user() || viewer.is_some() {
             Audience::User
         } else {
             Audience::Worker
@@ -389,6 +390,18 @@ impl EngineBackend {
         let ops = self.allowed(who);
         self.entries.iter().filter(move |e| {
             e.spec.audience == audience
+                && viewer.is_none_or(|v| match e.spec.name {
+                    "accord_list_objectives"
+                    | "accord_board"
+                    | "accord_snapshot"
+                    | "accord_questions"
+                    | "accord_events"
+                    | "accord_record"
+                    | "accord_activity"
+                    | "accord_evidence" => true,
+                    "accord_status" => v.repository().is_none(),
+                    _ => false,
+                })
                 && e.spec.needs.iter().all(|op| ops.contains(op))
                 && !e.spec.not_with.iter().any(|op| ops.contains(op))
         })

@@ -109,7 +109,13 @@ integration, give each trusted app its own named bearer.
    credential fail. Check for in-flight work separately. Removing a key
    leaves accepted jobs, other apps and the local owner's access intact.
    Restoring a checkpoint requires issuing new credentials.
-3. Named clients have all user MCP capabilities, including plan edits
+3. Existing credentials and new credentials issued without flags retain full access.
+   Rotate a viewer with `accord client issue my-app --read-only` for all repositories,
+   or add `--repo PATH` for one locally trusted checkout. Install the replacement
+   bearer in the app. Repository viewers see objectives pinned to that checkout and
+   artifacts referenced by their history. Specify an objective for repository-scoped
+   event reads and use `after` to page. Viewers cannot acknowledge events, edit plans,
+   or start work. Full-access named clients have all user MCP capabilities, including plan edits
    and starting work in trusted repositories. They cannot open editor
    sessions or issue grants through MCP. Repository trust and client
    credentials are local CLI operations. `accord connect --show-token`

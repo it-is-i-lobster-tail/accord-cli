@@ -333,6 +333,9 @@ impl Engine {
     /// `evidence.record` for verify). An attempt that can no longer act gets
     /// an empty list.
     pub fn allowed_ops(&self, who: &Identity) -> Vec<Op> {
+        if who.viewer().is_some() {
+            return Vec::new();
+        }
         match who {
             Identity::User | Identity::Client { .. } => {
                 permission::allowed_ops_for(accord_core::Persona::User, None)
