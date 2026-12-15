@@ -1263,13 +1263,14 @@ fn typed_context(ctx: &Ctx<'_>, objective_id: &str, j: &Job) -> Result<TypedCont
         return Ok(out);
     };
     let checker = accord_engine::plan::is_checker(j.kind);
-    if j.kind == JobKind::Supply {
-        out.inputs = json!({ phase.id.clone(): b.phase_published(phase) });
+    let inputs = if j.kind == JobKind::Supply {
+        accord_board::Inputs {
+            value: json!({ phase.id.clone(): b.phase_published(phase) }),
+            notes: Vec::new(),
+        }
     } else {
-        let inputs = b.job_inputs(Some(phase), checker);
-        out.inputs = inputs.value;
-        out.notes = inputs.notes;
-    }
+        b.job_inputs(Some(phase), checker)
+    };
     if !checker && !matches!(j.kind, JobKind::Supply | JobKind::Select) {
         out.outputs = json!({
             "phase": phase.id,
@@ -1279,20 +1280,27 @@ fn typed_context(ctx: &Ctx<'_>, objective_id: &str, j: &Job) -> Result<TypedCont
         });
     }
     for (q, ask) in b.interface_asks() {
-        if ask.asker_phase != phase.id {
+        if !ask.for_role(&phase.id, checker) {
             continue;
         }
         let answer = q.data.answer.as_ref();
-        out.requests.push(json!({
+        let mut record = json!({
             "question_id": q.rec.id,
             "state": q.state,
             "request": ask.request,
             "outcome": ask.outcome,
             "supply_pending": ask.supply_pending(&b),
-            "path": ask.field_target().map(|(f, n)| format!("inputs.{f}.{n}")),
             "text": answer.map(|x| x.text.clone()).unwrap_or_default(),
-        }));
+        });
+        let paths = inputs.request_paths(plan, &ask);
+        if let Some(first) = paths.first() {
+            record["path"] = json!(first);
+            record["paths"] = json!(paths);
+        }
+        out.requests.push(record);
     }
+    out.inputs = inputs.value;
+    out.notes = inputs.notes;
     Ok(out)
 }
 

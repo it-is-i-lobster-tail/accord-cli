@@ -299,7 +299,7 @@ phases:
   `handoff`, which is still read as a synonym (giving both is invalid).
   Missing: the default set for the kind plus everything earlier custom
   phases published plus every typed field earlier phases published
-  (declared and built in). A plan that names a phase or field that does not
+  (declared and built in). Independent verifiers omit breakdown, implementation and task-scoped outputs by default. Use `inputs: [$defaults, implement.head]` to retain the defaults and grant a single implementation field. A checker uses its own `check.inputs`. A plan that names a phase or field that does not
   exist, or one from a later phase, is invalid; any earlier phase may be
   named, whatever its kind. In the resolved plan the list is normalised:
   entries naming skipped phases, a field whose whole phase is listed, and

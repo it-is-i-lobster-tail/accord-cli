@@ -225,6 +225,7 @@ async fn typed_data_through_the_tools() {
     assert_eq!(reqs.len(), 1, "{ci}");
     assert_eq!(reqs[0]["outcome"], "answered");
     assert_eq!(reqs[0]["path"], "inputs.threats.owner");
+    assert_eq!(reqs[0]["paths"], json!(["inputs.threats.owner"]));
 
     // ---- a second request answered "add": a supply job on threats.
     let r = Env::call(

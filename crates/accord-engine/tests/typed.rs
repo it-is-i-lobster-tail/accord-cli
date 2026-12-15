@@ -408,6 +408,23 @@ fn per_task_outputs_and_builtin_fields_for_a_full_run() {
         cr["command"].as_str().is_some_and(|c| !c.is_empty()),
         "{vp}"
     );
+    let whole = accord_board::Inputs {
+        value: json!({"verify": vp, "implement": p}),
+        notes: Vec::new(),
+    };
+    for (source, field, count) in [(ver, "result", ids.len()), (imp, "head", tasks.len())] {
+        let paths = whole.field_paths(source, field);
+        assert_eq!(paths.len(), count);
+        for path in paths {
+            let value = path
+                .strip_prefix("inputs.")
+                .unwrap()
+                .split('.')
+                .try_fold(&whole.value, |v, component| v.get(component))
+                .unwrap();
+            assert!(value.is_string(), "{path}: {value}");
+        }
+    }
     // Research / design / breakdown publish their records.
     let all = b.all_published();
     assert!(all["research"]["brief"]["summary"].is_string(), "{all}");
@@ -751,6 +768,122 @@ fn already_available_returns_the_path() {
     assert_eq!(d["kind"], "already_available");
     assert_eq!(d["path"], "inputs.threats.risk_level");
     assert!(interface_questions(&h).is_empty());
+}
+
+#[test]
+fn already_available_points_to_data_for_a_whole_task_phase() {
+    let mut h = Harness::new("whole_task_phase_request");
+    let verify = format!("{VERIFY}    inputs: [implement]\n");
+    typed_plan(&mut h, "whole", &format!("{IMPLEMENT}{verify}"));
+    h.on.insert(
+        JobKind::Implement,
+        implement_data(json!({"migration_needed": false})),
+    );
+    h.create_with(vec![], Some("whole"), None, None).unwrap();
+    let job = h.run_until(JobKind::Verify);
+    let b = h.board();
+    let verify = b.plan().unwrap().phase_by_id("verify").unwrap();
+    let inputs = b.job_inputs(Some(verify), false).value;
+    assert!(inputs["implement"]["tasks"].as_object().is_some());
+    let (_c, result) = report_in(
+        &mut h,
+        &job,
+        vec![request(
+            "field",
+            "implement",
+            "head",
+            json!({"type":"commit"}),
+        )],
+    );
+    let error = want_code(result, Code::Invalid);
+    let details = error.details.unwrap();
+    assert_eq!(details["kind"], "already_available");
+    let reported_path = details["path"].as_str().unwrap();
+    let actual = reported_path
+        .strip_prefix("inputs.")
+        .unwrap()
+        .split('.')
+        .try_fold(&inputs, |value, component| value.get(component));
+    assert!(actual.is_some(), "{reported_path} was absent from {inputs}");
+}
+
+#[test]
+fn independent_verifier_receives_only_the_approved_implementation_field() {
+    let (mut h, _) = ask_setup("verify_field_grant", None);
+    let job = h.run_until(JobKind::Verify);
+    let b = h.board();
+    let verify = b.plan().unwrap().phase_by_id("verify").unwrap();
+    assert!(
+        b.job_inputs(Some(verify), false)
+            .value
+            .get("implement")
+            .is_none()
+    );
+    let (c, result) = report_in(
+        &mut h,
+        &job,
+        vec![request(
+            "field",
+            "implement",
+            "head",
+            json!({"type":"commit"}),
+        )],
+    );
+    result.expect("request the hidden field");
+    h.finish(&c, accord_engine::OutcomeKind::Succeeded, "", "");
+    let id = interface_questions(&h)[0].rec.id.clone();
+    h.answer(&id, answer_key("add"));
+    let b = h.board();
+    let verify = b.plan().unwrap().phase_by_id("verify").unwrap();
+    let inputs = b.job_inputs(Some(verify), false).value;
+    let implementation = inputs["implement"].as_object().unwrap();
+    assert_eq!(implementation.len(), 1);
+    assert!(!implementation["head"].as_object().unwrap().is_empty());
+}
+
+#[test]
+fn checker_requests_a_field_already_visible_to_its_author() {
+    let mut h = Harness::new("checker_field_grant");
+    let implementation = IMPLEMENT.replace(
+        "check: {agent: reviewer}",
+        "check: {agent: reviewer, inputs: [diff]}",
+    );
+    typed_plan(
+        &mut h,
+        "checks",
+        &format!("{THREATS}{implementation}{VERIFY}"),
+    );
+    h.on.insert(JobKind::Custom, author_data(good_threats));
+    h.on.insert(
+        JobKind::Implement,
+        implement_data(json!({"migration_needed":false})),
+    );
+    h.create_with(vec![], Some("checks"), None, None).unwrap();
+    let job = h.run_until(JobKind::Review);
+    let (c, result) = report_in(
+        &mut h,
+        &job,
+        vec![request(
+            "field",
+            "threats",
+            "breaking",
+            json!({"type":"bool"}),
+        )],
+    );
+    result.expect("checker needs a field visible to its author");
+    h.finish(&c, accord_engine::OutcomeKind::Succeeded, "", "");
+    let id = interface_questions(&h)[0].rec.id.clone();
+    h.answer(&id, answer_key("add"));
+    let b = h.board();
+    let phase = b.plan().unwrap().phase_by_id("implement").unwrap();
+    assert_eq!(
+        b.job_inputs(Some(phase), true).value,
+        json!({"threats":{"breaking":false}})
+    );
+    assert_eq!(
+        b.job_inputs(Some(phase), false).value["threats"]["risk_level"],
+        "low"
+    );
 }
 
 #[test]
