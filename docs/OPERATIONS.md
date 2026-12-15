@@ -169,6 +169,15 @@ An uncertain worker occupies capacity until reconciled. Inspect activity,
 worktrees and process ownership before retrying. Stop active jobs before
 revoking trust. Revocation cannot retract data already given to a worker.
 
+If an attempt reports that it cannot verify worker ownership, recovery holds
+its workspace. Stop the service and disable automatic restart. Keep the
+attempt's `.interrupted` file. Confirm all workers and their descendants
+have exited on the execution host. If ownership cannot be established,
+reboot the host with the service disabled before proceeding. Inspect the
+checkout for partial changes. With the service still stopped, move only the
+reported `.pgid` file aside for diagnosis. Restart the service to reconcile
+the attempt. Review failed implementation work before authorizing a retry.
+
 Keep setup commands, environment values and worker arguments under owner
 control. A trusted worker runs with the local account's permissions.
 Avoid embedding credentials in objectives, plans, Git history or evidence.

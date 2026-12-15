@@ -1614,6 +1614,27 @@ async fn live_worker_group_holds_its_slot_across_restart() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn unreadable_worker_ownership_holds_until_operator_recovery() {
+    let fx = Fx::new();
+    let obj = fx.create(None);
+    let j = research_job(&fx, &obj);
+    let (attempt, _) = fx.crashed_claim(&j.id, "previous-instance", "session");
+    let logs = fx.dir.path().join("logs");
+    std::fs::create_dir_all(&logs).unwrap();
+    let owner = logs.join(format!("{}.pgid", attempt.id));
+    std::fs::write(&owner, b"").unwrap();
+    fx.sched.recover().await.unwrap();
+    let held = &fx.attempts(&j.id)[0];
+    assert_eq!(held.state, AttemptState::Uncertain);
+    assert!(held.error.contains("Cannot verify worker ownership"));
+    assert_eq!(fx.sched.tick_once().await.unwrap(), 0);
+    assert!(fx.all_calls().is_empty());
+    std::fs::rename(&owner, owner.with_extension("saved")).unwrap();
+    fx.sched.recover().await.unwrap();
+    assert_eq!(fx.attempts(&j.id)[0].state, AttemptState::Abandoned);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn changed_provider_launch_is_rejected_before_start() {
     let fx = Fx::new();
     let obj = fx.create(None);
