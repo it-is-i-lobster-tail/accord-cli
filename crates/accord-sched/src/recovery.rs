@@ -87,11 +87,32 @@ impl Scheduler {
         // Uncertain attempts occupy the same workspace slot as a live
         // claim. Never reuse it while a process from the old daemon lives.
         let hold = owner.with_extension("interrupted");
-        if accord_provider::worker_group_present(&owner) {
+        let ownership = accord_provider::worker_ownership(&owner);
+        if ownership != accord_provider::WorkerOwnership::Absent {
             if !hold.exists() {
                 std::fs::write(&hold, b"worker survived daemon restart").map_err(|e| {
                     accord_core::Error::internal(format!("mark interrupted worker: {e}"))
                 })?;
+            }
+            if ownership == accord_provider::WorkerOwnership::Unknown {
+                let reason = format!(
+                    "Cannot verify worker ownership at {}. Workspace held. See Work limits and recovery in docs/OPERATIONS.md.",
+                    owner.display()
+                );
+                if a.error != reason {
+                    tracing::warn!(attempt = %a.id, %reason);
+                    blocking(move || {
+                        eng.exec(|tx| {
+                            let mut current = tx.get_attempt(&a.id)?;
+                            if current.state == AttemptState::Uncertain {
+                                current.error = reason;
+                                tx.update_attempt(&current)?;
+                            }
+                            Ok(())
+                        })
+                    })
+                    .await?;
+                }
             }
             return Ok(());
         }

@@ -267,21 +267,53 @@ fn open_log(path: &Path, secrets: &[Vec<u8>]) -> Result<LogFile, ProviderError> 
     LogFile::resume(f, secrets).map_err(ProviderError::io("resume log"))
 }
 
-/// Treat unknown ownership conservatively. Never signal a recycled process ID.
-pub fn worker_group_present(path: &Path) -> bool {
-    let s = match std::fs::read_to_string(path) {
-        Ok(s) => s,
-        Err(e) => return e.kind() != std::io::ErrorKind::NotFound,
-    };
-    let Ok(pid) = s.trim().parse::<i32>() else {
-        return true;
-    };
-    pid <= 1
-        || !matches!(
-            killpg(Pid::from_raw(pid), None),
-            Err(nix::errno::Errno::ESRCH)
-        )
+/// Recovery observation of the recorded process group.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum WorkerOwnership {
+    Absent,
+    Live,
+    Unknown,
 }
+
+/// Probe the group without sending a signal to a possibly recycled PID.
+pub fn worker_ownership(path: &Path) -> WorkerOwnership {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_file() => (),
+        Ok(_) => return WorkerOwnership::Unknown,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return WorkerOwnership::Absent,
+        Err(_) => return WorkerOwnership::Unknown,
+    }
+    let Ok(marker) = std::fs::read_to_string(path) else {
+        return WorkerOwnership::Unknown;
+    };
+    let Some(pid) = marker.trim().parse::<i32>().ok().filter(|id| *id > 1) else {
+        return WorkerOwnership::Unknown;
+    };
+    match killpg(Pid::from_raw(pid), None) {
+        Ok(_) => WorkerOwnership::Live,
+        Err(nix::errno::Errno::ESRCH) => WorkerOwnership::Absent,
+        Err(_) => WorkerOwnership::Unknown,
+    }
+}
+
+/// Treat unknown ownership conservatively.
+pub fn worker_group_present(path: &Path) -> bool {
+    worker_ownership(path) != WorkerOwnership::Absent
+}
+
+fn publish_owner(path: &Path, id: Pid) -> io::Result<()> {
+    let dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let mut staged = tempfile::NamedTempFile::new_in(dir)?;
+    writeln!(staged, "{id}")?;
+    staged.as_file().sync_all()?;
+    staged.persist(path)?;
+    File::open(dir)?.sync_all()
+}
+
+const WORKER_GATE: &str = r#"read -r ready && exec "$@""#;
 
 /// Setup uses the worker deadline and process group handling. No command
 /// text or output is relayed to a model or retained in the attempt log.
@@ -360,9 +392,7 @@ pub(crate) async fn run_process(
     });
     let mut cmd = if owner.is_some() {
         let mut command = Command::new("/bin/sh");
-        command
-            .args(["-c", r#"read -r ready && exec "$@""#, "accord-worker"])
-            .arg(&bin);
+        command.args(["-c", WORKER_GATE, "accord-worker"]).arg(&bin);
         command
     } else {
         Command::new(&bin)
@@ -399,16 +429,7 @@ pub(crate) async fn run_process(
     if let Some(path) = owner.as_ref() {
         let id =
             pgid.ok_or_else(|| ProviderError::Config("missing worker process group".into()))?;
-        let mut file = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .write(true)
-            .mode(0o600)
-            .open(path)
-            .map_err(ProviderError::io("create worker owner"))?;
-        writeln!(file, "{id}")
-            .and_then(|()| file.sync_all())
-            .map_err(ProviderError::io("persist worker owner"))?;
+        publish_owner(path, id).map_err(ProviderError::io("publish worker owner"))?;
         child
             .stdin
             .as_mut()
@@ -914,6 +935,48 @@ impl LineWriter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dangling_worker_marker_keeps_workspace_held() {
+        let tmp = tempfile::tempdir().unwrap();
+        let marker = tmp.path().join("attempt.pgid");
+        std::os::unix::fs::symlink("missing", &marker).unwrap();
+        assert_eq!(worker_ownership(&marker), WorkerOwnership::Unknown);
+    }
+
+    #[test]
+    fn interrupted_worker_gate_never_runs_payload() {
+        use std::os::unix::process::CommandExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let marker = tmp.path().join("attempt.pgid");
+        let payload = tmp.path().join("payload");
+        for published in [false, true] {
+            let mut child = std::process::Command::new("/bin/sh")
+                .args(["-c", WORKER_GATE, "accord-worker", "/usr/bin/touch"])
+                .arg(&payload)
+                .stdin(Stdio::piped())
+                .process_group(0)
+                .spawn()
+                .unwrap();
+            if published {
+                // An open reader of the previous marker must retain its complete contents.
+                std::fs::write(&marker, b"previous").unwrap();
+                let mut previous = File::open(&marker).unwrap();
+                publish_owner(&marker, Pid::from_raw(child.id() as i32)).unwrap();
+                let mut old = String::new();
+                previous.read_to_string(&mut old).unwrap();
+                assert_eq!(old, "previous");
+                assert_eq!(worker_ownership(&marker), WorkerOwnership::Live);
+            } else {
+                assert_eq!(worker_ownership(&marker), WorkerOwnership::Absent);
+            }
+            // Daemon death closes the release pipe.
+            drop(child.stdin.take());
+            assert!(!child.wait().unwrap().success());
+            assert!(!payload.exists());
+            assert_eq!(worker_ownership(&marker), WorkerOwnership::Absent);
+        }
+    }
 
     #[tokio::test]
     async fn setup_is_bounded_and_reports_no_commands_or_output() {

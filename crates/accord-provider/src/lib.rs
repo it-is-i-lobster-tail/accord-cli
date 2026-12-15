@@ -27,7 +27,10 @@ mod codex;
 mod process;
 mod script;
 
-pub use process::{MAX_LOG_BYTES, archive_worker_log, run_setup, worker_group_present};
+pub use process::{
+    MAX_LOG_BYTES, WorkerOwnership, archive_worker_log, run_setup, worker_group_present,
+    worker_ownership,
+};
 pub use script::ScriptEnvelope;
 
 /// How to launch a provider CLI. Serde-compatible with Go's
