@@ -973,14 +973,19 @@ async fn play(env: &Env, obj: &str, c: &Claimed, commits: &mut u32) {
                 .expect_err("no evidence yet");
             assert!(e.message.contains("accord_complete_verification again") || e.message.contains("call accord_complete_verification"), "{e:?}");
             let log = Env::call(&w, "accord_put_artifact", json!({"name": "run.log", "content": "ok"})).await;
-            for id in &want {
-                let r = Env::call(
-                    &w,
-                    "accord_record_evidence",
-                    json!({"criterion_id": id, "procedure": "ran the export", "result": "pass",
-                           "details": "fine", "artifacts": [log.clone()]}),
-                )
-                .await;
+            for (index, id) in want.iter().enumerate() {
+                let mut args = json!({
+                    "criterion_id": id,
+                    "procedure": "Checked export behavior against the specification",
+                    "result": "pass",
+                    "details": "fine",
+                    "artifacts": [log.clone()]
+                });
+                if index == 1 {
+                    args["command"] = json!("export --invalid-option");
+                    args["exit_code"] = json!(2.0);
+                }
+                let r = Env::call(&w, "accord_record_evidence", args).await;
                 assert_eq!(r["terminal"], false);
             }
             Env::call(&w, "accord_complete_verification", json!({"summary": "all pass"})).await
@@ -1011,6 +1016,19 @@ async fn full_objective_through_tools_only() {
     let ov = Env::call(&u, "accord_board", json!({"objective_id": obj})).await;
     assert_eq!(ov["state"], "completed", "ran {ran:?}: {ov}");
     assert_eq!(ov["readiness"], "ready");
+    let board = env.eng.board(&obj).expect("board");
+    let verify = board.plan().unwrap().phase_by_id("verify").unwrap();
+    let published = board.phase_published(verify);
+    let evidence: Vec<_> = published["criteria"]
+        .as_object()
+        .unwrap()
+        .values()
+        .collect();
+    assert_eq!(evidence.len(), 2);
+    assert!(evidence.contains(&&json!({"result": "pass", "command": null, "exit_code": null})));
+    assert!(evidence.contains(&&json!({
+        "result": "pass", "command": "export --invalid-option", "exit_code": 2
+    })));
     for k in [
         JobKind::Research,
         JobKind::Design,
@@ -1217,4 +1235,88 @@ async fn ask_manager_returns_a_ticket_then_the_reply_or_the_status() {
         "{r}"
     );
     assert!(r["board"].is_object(), "{r}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn integration_rejection_checkin_is_scoped_to_the_replacement() {
+    let env = Env::new().await;
+    let user = env.user().await;
+    let config = std::sync::Arc::new(
+        accord_config::ConfigRepo::open(
+            env.dir.path(),
+            &engine_env::test_config(),
+            std::sync::Arc::new(accord_core::TestClock::default()),
+        )
+        .unwrap(),
+    );
+    config
+        .save_plan(
+            "gated",
+            "version: 1
+name: gated
+acceptance: none
+agents: {worker: {profile: claude}}
+phases:
+  - {id: implement, kind: implement, agent: worker}
+  - {id: assemble, kind: integrate, agent: worker, human: {approve: true}}
+",
+            &accord_config::ChangeBy::new(accord_config::Actor::User),
+        )
+        .unwrap();
+    env.eng.set_plan_source(config);
+    let started = Env::call(
+        &user,
+        "accord_start_objective",
+        json!({
+            "title": "Add CSV export",
+            "description": "Users want CSV.",
+            "repo_path": env.repo,
+            "criteria": [{"text": "CSV export works end to end"}],
+            "plan": "gated",
+        }),
+    )
+    .await;
+    let obj = started["objective_id"].as_str().unwrap();
+    let mut commits = 0;
+    let mut rejection = Value::Null;
+    for feedback in [
+        "preserve offline manifest XYZ",
+        "rebuild translation catalog ABC",
+    ] {
+        loop {
+            let job = env.queued(obj).into_iter().next().expect("queued job");
+            let claimed = env.claim(&job.id);
+            if job.kind == JobKind::Integrate {
+                let worker = env.client(&claimed.token).await;
+                let checkin = Env::call(&worker, "accord_checkin", json!({})).await;
+                assert_eq!(checkin["job"]["input"]["rejection"], rejection);
+                worker.close().await;
+            }
+            play(&env, obj, &claimed, &mut commits).await;
+            env.finish(&claimed, OutcomeKind::Succeeded);
+            if job.kind == JobKind::Integrate {
+                break;
+            }
+        }
+        let board = env.eng.board(obj).unwrap();
+        let candidate = &board.current_candidate().unwrap().rec.id;
+        let question = &board.open_questions()[0].rec.id;
+        Env::call(
+            &user,
+            "accord_answer_question",
+            json!({"question_id": question, "option_key": "reject", "text": feedback}),
+        )
+        .await;
+        rejection = json!({"candidate_id": candidate, "feedback": feedback});
+    }
+    let job = env
+        .queued(obj)
+        .into_iter()
+        .next()
+        .expect("replacement integration");
+    assert_eq!(job.kind, JobKind::Integrate);
+    let claimed = env.claim(&job.id);
+    let worker = env.client(&claimed.token).await;
+    let checkin = Env::call(&worker, "accord_checkin", json!({})).await;
+    assert_eq!(checkin["job"]["input"]["rejection"], rejection);
 }

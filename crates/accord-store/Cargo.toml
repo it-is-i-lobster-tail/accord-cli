@@ -6,6 +6,9 @@ edition.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[features]
+test-query-count = ["rusqlite/trace"]
+
 [dependencies]
 accord-core = { path = "../accord-core" }
 rusqlite = { version = "0.44", features = ["bundled"] }

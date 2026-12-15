@@ -19,7 +19,7 @@ use accord_core::record::{
     ArtifactRef, Brief, CriterionState, Kind, QuestionOption, Ref, SectionState, Source,
     TaskCommit, TaskState, TicketBlocks,
 };
-use accord_core::service::{SnapshotRequest, ViewName, ViewRequest};
+use accord_core::service::{ViewName, ViewRequest};
 use accord_core::{Change, Code, Identity, Job, JobKind, Op, Receipt, ReportRequest, ids};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -864,6 +864,18 @@ pub(crate) fn specs() -> Vec<Spec> {
                     ),
                     ("procedure", string("Exactly what you did to check it.")),
                     (
+                        "command",
+                        string("The command actually run. Omit for manual checks.")
+                    ),
+                    (
+                        "exit_code",
+                        integer_range(
+                            "Observed process exit code, if known.",
+                            i32::MIN.into(),
+                            i32::MAX.into()
+                        )
+                    ),
+                    (
                         "result",
                         enumeration("pass or fail.", accord_core::record::CheckResult::STRS)
                     ),
@@ -1081,7 +1093,7 @@ fn instructions(kind: JobKind) -> &'static str {
             "You are the reviewer of task job.subject_id. Review its candidate commit (your checkout is disposable) against the task, the design and the criteria; build and run the tests. Approve or challenge it with accord_submit_verdict; report problems outside the task with accord_report_finding."
         }
         JobKind::Integrate => {
-            "You are the integrator. Merge every approved task commit (job.input.tasks) into the integration worktree, resolve conflicts, build and test, then call accord_record_candidate with the build command and result."
+            "You are the integrator. Address the user's feedback on the rejected candidate when job.input.rejection is present. Merge every approved task commit (job.input.tasks) into the integration worktree, resolve conflicts, build and test, then call accord_record_candidate with the build command and result."
         }
         JobKind::Verify => {
             "You are the tester. For every criterion in job.input.criteria, check it against the candidate (job.subject_id) in your fresh worktree and call accord_record_evidence (pass or fail, with the procedure). Then call accord_complete_verification."
@@ -1130,25 +1142,15 @@ fn common_instructions(ops: &[Op]) -> String {
 }
 
 fn checkin(ctx: &Ctx<'_>, _: &Args) -> Result<Value, ToolError> {
-    let m = me(ctx.who)?;
-    let j = job(ctx)?;
-    let snap = ctx
+    let checkin = ctx
         .engine
-        .snapshot(
-            ctx.who,
-            SnapshotRequest {
-                objective_id: m.objective_id.to_owned(),
-                kinds: checkin_kinds(j.kind).to_vec(),
-            },
-        )
+        .worker_checkin(ctx.who, checkin_kinds)
         .map_err(engine_err)?;
-    let asg = snap
-        .assignments
-        .iter()
-        .find(|a| Some(a.id.as_str()) == ctx.who.assignment_id());
+    let j = &checkin.job;
+    let a = &checkin.assignment;
     let mut objective = Value::Null;
     let mut records = Vec::new();
-    for r in &snap.records {
+    for r in &checkin.records {
         match r.kind {
             Kind::Objective => {
                 objective = user::objective_summary(r)?;
@@ -1166,20 +1168,16 @@ fn checkin(ctx: &Ctx<'_>, _: &Args) -> Result<Value, ToolError> {
             _ => records.push(to_json(r)?),
         }
     }
-    let typed = typed_context(ctx, m.objective_id, &j)?;
-    let comms = comms_context(ctx, m.objective_id, &j)?;
-    let assignment = match asg {
-        Some(a) => json!({
+    let typed = typed_context(&checkin.board, j)?;
+    let comms = comms_context(&checkin.board, j)?;
+    Ok(json!({
+        "assignment": {
             "id": a.id,
             "persona": a.persona,
             "subject_id": a.subject_id,
             "provider": a.provider,
             "model": a.model,
-        }),
-        None => json!({ "id": ctx.who.assignment_id() }),
-    };
-    Ok(json!({
-        "assignment": assignment,
+        },
         "persona": ctx.who.persona(),
         "job": {
             "id": j.id,
@@ -1189,13 +1187,13 @@ fn checkin(ctx: &Ctx<'_>, _: &Args) -> Result<Value, ToolError> {
             "input": j.input.clone().unwrap_or(Value::Null),
         },
         "objective": objective,
-        "cursor": snap.cursor,
+        "cursor": checkin.board.cursor(),
         "records": records,
         "terminal_tools": terminal_tools(j.kind),
         "instructions": format!(
             "{} {}",
             instructions(j.kind),
-            common_instructions(&ctx.engine.allowed_ops(ctx.who))
+            common_instructions(&checkin.ops)
         ),
         "inputs": typed.inputs,
         "input_notes": typed.notes,
@@ -1214,8 +1212,7 @@ struct CommsContext {
     guidance: Value,
 }
 
-fn comms_context(ctx: &Ctx<'_>, objective_id: &str, j: &Job) -> Result<CommsContext, ToolError> {
-    let b = ctx.engine.board(objective_id).map_err(engine_err)?;
+fn comms_context(b: &accord_board::Board, j: &Job) -> Result<CommsContext, ToolError> {
     let phase = b
         .plan()
         .and_then(|p| {
@@ -1247,8 +1244,7 @@ struct TypedContext {
     requests: Vec<Value>,
 }
 
-fn typed_context(ctx: &Ctx<'_>, objective_id: &str, j: &Job) -> Result<TypedContext, ToolError> {
-    let b = ctx.engine.board(objective_id).map_err(engine_err)?;
+fn typed_context(b: &accord_board::Board, j: &Job) -> Result<TypedContext, ToolError> {
     let mut out = TypedContext {
         inputs: json!({}),
         notes: Vec::new(),
@@ -1289,7 +1285,7 @@ fn typed_context(ctx: &Ctx<'_>, objective_id: &str, j: &Job) -> Result<TypedCont
             "state": q.state,
             "request": ask.request,
             "outcome": ask.outcome,
-            "supply_pending": ask.supply_pending(&b),
+            "supply_pending": ask.supply_pending(b),
             "text": answer.map(|x| x.text.clone()).unwrap_or_default(),
         });
         let paths = inputs.request_paths(plan, &ask);
@@ -2095,6 +2091,8 @@ fn record_evidence(ctx: &Ctx<'_>, a: &Args) -> Result<Value, ToolError> {
         candidate_id: j.subject_id,
         environment: a.trimmed("environment"),
         procedure: a.s("procedure"),
+        command: a.decode("command")?,
+        exit_code: a.int("exit_code").and_then(|n| i32::try_from(n).ok()),
         result: parse(a, "result")?,
         details: a.s("details"),
         artifacts,

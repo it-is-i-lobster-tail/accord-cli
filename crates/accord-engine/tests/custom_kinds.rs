@@ -918,6 +918,8 @@ fn custom_agents_cannot_record_evidence_approve_or_change_criteria() {
                 candidate_id: String::new(),
                 environment: "default".into(),
                 procedure: "p".into(),
+                command: None,
+                exit_code: None,
                 result: accord_core::record::CheckResult::Pass,
                 details: String::new(),
                 artifacts: Vec::new(),

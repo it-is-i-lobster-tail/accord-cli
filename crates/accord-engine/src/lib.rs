@@ -76,6 +76,20 @@ pub use events::Committed;
 pub use plan::{PlanSnapshot, PlanSource, SavePlan, StaticPlanSource};
 pub use runtime::{AttemptOutcome, OutcomeKind};
 
+/// An authorized worker check-in, captured at the board's event cursor.
+pub struct WorkerCheckin {
+    /// Board used to project typed inputs and communications.
+    pub board: accord_board::Board,
+    /// Current running job.
+    pub job: accord_core::Job,
+    /// The attempt's active assignment.
+    pub assignment: accord_core::Assignment,
+    /// Raw records in snapshot order, scoped to this job kind.
+    pub records: Vec<Record>,
+    /// Operations allowed by the job's phase.
+    pub ops: Vec<Op>,
+}
+
 /// The StatusReason of an objective blocked because provider independence
 /// cannot be satisfied.
 pub const REASON_NO_INDEPENDENT_PROVIDER: &str = "no_independent_provider";
@@ -400,6 +414,34 @@ impl Engine {
     }
 
     // ------------------------------------------------------------ reads
+
+    /// Captures all inputs to the worker check-in in one read transaction.
+    pub fn worker_checkin(
+        &self,
+        who: &Identity,
+        kinds: impl FnOnce(accord_core::JobKind) -> &'static [accord_core::record::Kind],
+    ) -> Result<WorkerCheckin> {
+        self.inner.store.read(|tx| {
+            let agent = permission::resolve(tx, who)?
+                .ok_or_else(|| Error::unauthorized("worker check-in requires an attempt"))?;
+            let objective = &agent.assignment.objective_id;
+            let records = tx.list_records(objective, kinds(agent.job.kind))?;
+            let board = wtx::load_board(tx, &self.inner, objective, false)?;
+            let ops = permission::allowed_ops_in_plan(
+                board.plan(),
+                agent.assignment.persona,
+                agent.job.kind,
+                plan::job_phase_id(agent.job.input.as_ref()),
+            );
+            Ok(WorkerCheckin {
+                board,
+                records,
+                ops,
+                assignment: agent.assignment,
+                job: agent.job,
+            })
+        })
+    }
 
     /// An objective's records, assignments and jobs with the matching cursor.
     pub fn snapshot(&self, who: &Identity, req: SnapshotRequest) -> Result<Snapshot> {

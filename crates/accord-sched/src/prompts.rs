@@ -351,42 +351,6 @@ impl P {
         })
     }
 
-    /// The approved documents of earlier custom phases the handoff wants,
-    /// with their structured data as JSON.
-    fn custom_documents(&mut self, jc: &JobContext<'_>) {
-        let Some(plan) = jc.board.plan() else {
-            return;
-        };
-        for id in &jc.extras.earlier {
-            let Some(p) = plan.phase_by_id(id).filter(|p| p.is_document()) else {
-                continue;
-            };
-            let Some(o) = jc.board.output_for_phase(id) else {
-                continue;
-            };
-            if !jc.board.output_approved(o) {
-                continue;
-            }
-            let kind = p
-                .custom
-                .as_ref()
-                .map(|k| k.name.as_str())
-                .unwrap_or_default();
-            self.section(&format!(
-                "Document of phase {id} ({kind}): {} ({} rev {})",
-                o.data.title, o.rec.id, o.rec.rev
-            ));
-            if !o.data.summary.trim().is_empty() {
-                self.line(format!("Summary: {}\n", o.data.summary.trim()));
-            }
-            self.line(&o.data.body);
-            if let Some(d) = &o.data.custom_data() {
-                let s = serde_json::to_string_pretty(d).unwrap_or_default();
-                self.line(format!("\nStructured data (JSON):\n```json\n{s}\n```"));
-            }
-        }
-    }
-
     fn task(&mut self, text: &str) {
         let _ = writeln!(self.0, "# Your task\n\n{text}");
     }
@@ -746,7 +710,6 @@ impl P {
     }
 
     fn finish(mut self, jc: &JobContext<'_>) -> String {
-        self.custom_documents(jc);
         self.handoff_extras(jc);
         self.typed_inputs(jc);
         self.interface_outcomes(jc);
@@ -786,7 +749,16 @@ impl P {
                     .as_object()
                     .map(|o| o.keys().map(String::as_str).collect())
                     .unwrap_or_default();
-                if keys.is_empty() {
+                if jc
+                    .board
+                    .plan()
+                    .and_then(|p| p.phase_by_id(id))
+                    .is_some_and(|p| p.is_document())
+                {
+                    self.line(format!(
+                        "- Document of phase {id}: see `inputs.{id}` below."
+                    ));
+                } else if keys.is_empty() {
                     self.line(format!("- {id}"));
                 } else {
                     self.line(format!("- {id}: {}", keys.join(", ")));
@@ -837,6 +809,7 @@ impl P {
                 .unwrap_or_default();
             let pending = a.supply_pending(&jc.board);
             let mut line = match a.outcome.as_str() {
+                "superseded" => continue,
                 "" => format!("- {}: {target} — waiting for the user", q.rec.id),
                 "added" | "saved" => {
                     let mut l = format!("- {}: {target} — added to the plan", q.rec.id);
@@ -1270,6 +1243,21 @@ fn integrate(jc: &JobContext<'_>) -> String {
         );
     }
     b.task(&text);
+    if let Some(rejection) = jc
+        .job
+        .input
+        .as_ref()
+        .and_then(|input| input.get("rejection"))
+        && let (Some(candidate), Some(feedback)) = (
+            rejection["candidate_id"].as_str(),
+            rejection["feedback"].as_str(),
+        )
+    {
+        b.section("User rejection");
+        b.line(format!(
+            "Address the user's feedback on candidate {candidate}: {feedback}"
+        ));
+    }
     b.objective(jc);
     b.section("Approved tasks and commits (dependency order)");
     for tc in &ws.approved {
@@ -1311,7 +1299,7 @@ fn verify(jc: &JobContext<'_>) -> String {
     b.task(&format!(
         "Verify candidate {} (commit {}), checked out in the working directory, against the acceptance criteria by \
          actually exercising it (build, run, test end to end as each criterion's check level demands). Call `{}` once \
-         per criterion you verified, using its exact ID, with a repeatable procedure and the observed result. A \
+         per criterion you verified, using its exact ID, with a repeatable procedure and the observed result. For command-line checks include the actual command and observed exit_code when known. A \
          criterion you could not verify gets no evidence; explain why in your summary. Do not fix code; report each \
          failure as a finding with `{}` naming the criterion IDs (blocking for required criteria). Then call `{}`.",
         c.rec.id,

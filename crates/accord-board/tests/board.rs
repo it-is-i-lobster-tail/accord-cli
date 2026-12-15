@@ -787,6 +787,42 @@ fn stale_evidence_after_criterion_revision() {
 }
 
 #[test]
+fn publishes_observed_verification_facts_for_current_revisions() {
+    let mut f = ready();
+    f.evidence("evid_opt", "crit_opt", "cand_1", FAIL);
+    f.mutate::<model::Evidence>("evid_opt", |e| {
+        e.command = Some("export --check".into());
+        e.exit_code = Some(2);
+    });
+    let published = |f: &Fx| {
+        let b = f.board();
+        let verify = b.plan().unwrap().phase_by_id("verify").unwrap();
+        b.phase_published(verify)["criteria"].clone()
+    };
+    let criteria = published(&f);
+    assert_eq!(
+        criteria["crit_opt"],
+        json!({"command":"export --check","exit_code":2,"result":"fail"})
+    );
+    assert_eq!(
+        criteria["crit_a"],
+        json!({"command":null,"exit_code":null,"result":"pass"})
+    );
+
+    f.mutate::<model::Criterion>("crit_opt", |d| d.text.push_str(" with headers"));
+    f.propose_baseline("base_2", 2);
+    f.approve_baseline("base_2");
+    f.plan("plan_2", 2, "base_2", &["task_1", "task_2"]);
+    // Existing tasks already have approved commits.
+    f.approve_plan("plan_2", &[]);
+    f.recs.remove("published_verify");
+    f.complete_verification();
+    let criteria = published(&f);
+    assert!(criteria.get("crit_a").is_some(), "{criteria}");
+    assert!(criteria.get("crit_opt").is_none(), "{criteria}");
+}
+
+#[test]
 fn stale_evidence_after_new_candidate() {
     let mut f = ready();
     f.set_state("cand_1", CandidateState::Superseded);
@@ -1145,10 +1181,21 @@ fn busy() -> Board {
 fn views_marshal() {
     for (bname, b) in all_boards() {
         for &name in ViewName::ALL {
-            let v = b.view(name).to_value().expect("encode");
+            let mut v = b.view(name).to_value().expect("encode");
             assert_eq!(v["view"], name.as_str(), "{bname}/{name}");
+            // Only the two optional command observations may publish null.
+            if name == ViewName::Overview
+                && let Some(criteria) = v
+                    .pointer_mut("/published/verify/criteria")
+                    .and_then(|c| c.as_object_mut())
+            {
+                for evidence in criteria.values_mut() {
+                    evidence.as_object_mut().unwrap().retain(|key, value| {
+                        !(matches!(key.as_str(), "command" | "exit_code") && value.is_null())
+                    });
+                }
+            }
             let raw = v.to_string();
-            // lists are [] rather than null for LLM readers; nothing is null
             assert!(!raw.contains("null"), "{bname}/{name} contains null: {raw}");
             let via_name = b.view_named(name.as_str()).expect("view_named");
             assert_eq!(via_name, b.view(name));

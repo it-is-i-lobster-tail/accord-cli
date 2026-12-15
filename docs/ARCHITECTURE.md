@@ -623,7 +623,9 @@ the `accord-config` repository; default: built-in plans, no selector, i.e.
     verify `criteria: {<criterion id>: {result, command, exit_code}}` +
     declared; document `title`, `summary`, `body` + declared; every phase
     adds its `supplied` fields. `<phase>.<field>` of a per-task (or
-    per-criterion) field is `{id: value}`. Only accepted results publish.
+    per-criterion) field is `{id: value}`. Only accepted results publish. Verification publishes evidence for the
+    current criterion revision, candidate and verification environment. Optional
+    command and exit code observations each publish as `null` when unknown.
   - *Inputs* (`Board::job_inputs`): the phase's normalised `inputs` (the
     check's for checkers): `<phase>` = everything published, `<phase>.<field>`
     = that field; built-in items are rendered as before. Without a list:
@@ -904,7 +906,10 @@ contract; scoped task prompt; how the previous attempt ended, e.g. "you did
 not submit a result") → launch with the MCP endpoint, session/resume, model,
 effort, access, network, shell rules, `job_timeout`. If a resume produced no
 output, one fresh session is tried. Afterwards the log is stored redacted
-(capped at 8 MiB, head + tail) as an artifact.
+(capped at 8 MiB, head + tail) as an artifact. The provider buffers the rolling
+tail until the invocation closes. An abrupt scheduler process kill may lose this
+buffered tail. The local file stays redacted and capped. On retry, the cap
+applies to the retained log plus the new invocation’s output.
 
 **Commits** are observed via `WorkspaceInspector` (implemented by the
 scheduler, registered with the engine): on `task.submit` /
