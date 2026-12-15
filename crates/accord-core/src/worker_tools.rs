@@ -105,7 +105,7 @@ pub const RECORD_CANDIDATE: ToolSpec = ToolSpec {
 /// verify → `evidence.record` (once per verified criterion; not terminal).
 pub const RECORD_EVIDENCE: ToolSpec = ToolSpec {
     name: "accord_record_evidence",
-    args: "{criterion_id, environment, procedure, result: pass|fail, details}",
+    args: "{criterion_id, environment, procedure, command?, exit_code?, result: pass|fail, details}",
     purpose: "records evidence for one criterion on the candidate under test",
 };
 
