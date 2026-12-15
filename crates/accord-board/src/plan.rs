@@ -220,14 +220,21 @@ impl Board {
     }
 
     /// What the user accepts under `acceptance: user`: the current
-    /// candidate when the plan produces code, else the last present phase's
+    /// candidate and document results when the plan produces code, else the last phase's
     /// result. `None` while there is nothing to accept.
     pub fn acceptance_subject(&self) -> Option<String> {
         let plan = self.plan.as_ref()?;
         if plan.produces_code() {
-            return self
-                .current_candidate()
-                .map(|c| format!("acceptance:{}@{}", c.rec.id, c.data.commit));
+            let candidate = self.current_candidate()?;
+            let mut subject = format!("acceptance:{}@{}", candidate.rec.id, candidate.data.commit);
+            for phase in plan.phases.iter().filter(|p| p.is_document()) {
+                let output = self.output_for_phase(&phase.id)?;
+                if !self.output_approved(output) {
+                    return None;
+                }
+                subject.push_str(&format!("+{}@{}", output.rec.id, output.data.submitted_rev));
+            }
+            return Some(subject);
         }
         let last = plan.phases.last()?;
         let subjects = self.approval_subjects(last);
