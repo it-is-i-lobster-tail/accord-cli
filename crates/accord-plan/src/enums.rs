@@ -357,6 +357,8 @@ plan_enum! {
 /// or `phase.field`; built-in item names win over phase ids.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Handoff {
+    /// Preserve the receiving role's default inputs alongside explicit grants.
+    Defaults,
     /// A built-in item.
     Item(HandoffItem),
     /// Everything the phase with this id published.
@@ -373,6 +375,7 @@ impl Handoff {
     /// The wire string.
     pub fn as_str(&self) -> std::borrow::Cow<'_, str> {
         match self {
+            Handoff::Defaults => "$defaults".into(),
             Handoff::Item(i) => i.as_str().into(),
             Handoff::Phase(p) => p.as_str().into(),
             Handoff::Field(p, f) => format!("{p}.{f}").into(),
@@ -406,7 +409,7 @@ impl Handoff {
     /// The phase this entry draws on (whole phase or one of its fields).
     pub fn source_phase(&self) -> Option<&str> {
         match self {
-            Handoff::Item(_) => None,
+            Handoff::Defaults | Handoff::Item(_) => None,
             Handoff::Phase(p) | Handoff::Field(p, _) => Some(p),
         }
     }
@@ -420,6 +423,9 @@ impl From<HandoffItem> for Handoff {
 
 impl From<&str> for Handoff {
     fn from(s: &str) -> Self {
+        if s == "$defaults" {
+            return Handoff::Defaults;
+        }
         if let Some((p, f)) = s.split_once('.') {
             return Handoff::Field(p.to_owned(), f.to_owned());
         }

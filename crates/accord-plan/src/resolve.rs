@@ -261,6 +261,42 @@ fn default_interface_requests() -> u32 {
 }
 
 impl ResolvedPhase {
+    /// Explicit handoff of the receiving worker.
+    pub fn role_inputs(&self, checker: bool) -> Option<&[Handoff]> {
+        if checker {
+            self.check.as_ref().and_then(|c| c.handoff.as_deref())
+        } else {
+            self.handoff.as_deref()
+        }
+    }
+
+    /// Typed inputs from each earlier supplier, after expanding role defaults.
+    pub fn typed_inputs(&self, plan: &ResolvedPlan, checker: bool) -> Vec<Handoff> {
+        let explicit = self.role_inputs(checker);
+        let mut inputs = Vec::new();
+        if explicit.is_none_or(|l| l.contains(&Handoff::Defaults)) {
+            for source in plan.phases_before(&self.id) {
+                if self.kind.builtin() == Some(PhaseKind::Verify)
+                    && (matches!(
+                        source.kind.builtin(),
+                        Some(PhaseKind::Implement | PhaseKind::Breakdown)
+                    ) || source.outputs.scope == OutputScope::Task)
+                {
+                    continue;
+                }
+                inputs.push(Handoff::Phase(source.id.clone()));
+            }
+        }
+        inputs.extend(
+            explicit
+                .unwrap_or_default()
+                .iter()
+                .filter(|h| h.source_phase().is_some())
+                .cloned(),
+        );
+        inputs
+    }
+
     /// The fields the service fills in: as stored, or (plans stored before
     /// typed outputs) the kind's.
     pub fn builtin_outputs(&self) -> BuiltinOutputs {

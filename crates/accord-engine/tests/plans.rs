@@ -778,6 +778,70 @@ fn selector_confirm_asks_user() {
 }
 
 #[test]
+fn accepted_proposal_keeps_its_skill_revision() {
+    let mut h = Harness::new("accepted_proposal_keeps_its_skill_revision");
+    let dir = tempfile::tempdir().unwrap();
+    let repo = std::sync::Arc::new(
+        accord_config::ConfigRepo::open(dir.path(), &h.cfg, h.clock.clone()).unwrap(),
+    );
+    let by = accord_config::ChangeBy::new(accord_config::Actor::User);
+    repo.save_skill("guide", "Original instructions", &by)
+        .unwrap();
+    repo.save_plan(
+        "guided",
+        "version: 1
+name: guided
+description: A guided change
+acceptance: none
+agents:
+  author: {profile: claude, skills: [guide]}
+phases:
+  - {id: implement, kind: implement, agent: author}
+",
+        &by,
+    )
+    .unwrap();
+    let proposed = repo
+        .save_selector(
+            "version: 1
+mode: ask
+default_plan: guided
+default_difficulty: medium
+rules:
+  medium: {plan: guided}
+",
+            &by,
+        )
+        .unwrap()
+        .commit;
+    h.eng.set_plan_source(repo.clone());
+    h.create(vec![]);
+    assert_eq!(h.obj_state().1.selection.unwrap().config_commit, proposed);
+    let qid = h.open_questions()[0].rec.id.clone();
+    let edited = repo
+        .save_skill("guide", "Updated instructions", &by)
+        .unwrap();
+    assert_ne!(edited.commit, proposed);
+    h.answer(&qid, answer_opt(OPT_ACCEPT_PROPOSAL));
+
+    let b = h.board();
+    let plan = b.objective_data().plan.as_ref().unwrap();
+    assert_eq!(plan.config_commit, proposed);
+    let decision = b.record(&plan.decision_id).unwrap();
+    assert_eq!(decision.data["config_commit"], proposed);
+    let skills = &b.plan().unwrap().phases[0].author.skills;
+    assert_eq!(skills, &["guide"]);
+    assert_eq!(
+        h.eng
+            .skill_at(&skills[0], &plan.config_commit)
+            .unwrap()
+            .unwrap()
+            .trim(),
+        "Original instructions"
+    );
+}
+
+#[test]
 fn selector_ask_mode() {
     let mut h = Harness::new("selector_ask_mode");
     h.set_selector_yaml(&SELECTOR_AGENT.replace("mode: agent", "mode: ask"));
