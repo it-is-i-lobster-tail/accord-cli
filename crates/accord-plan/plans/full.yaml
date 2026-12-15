@@ -26,6 +26,7 @@ agents:
   researcher:
     description: Writes the research brief.
     profile: claude
+    network: true
   architect:
     description: Owns the design; checks the work plan.
     profile: claude

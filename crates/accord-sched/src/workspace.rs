@@ -196,7 +196,6 @@ pub(crate) fn shell_policy(p: Persona) -> Vec<String> {
 pub(crate) struct Workspace {
     pub(crate) dir: PathBuf,
     pub(crate) access: Access,
-    pub(crate) allow_network: bool,
     pub(crate) allow_shell: Vec<String>,
     pub(crate) env: BTreeMap<String, String>,
 
@@ -459,7 +458,6 @@ pub(crate) fn prepare(
                 .map_err(|e| e.message)?;
             ws.commit.clone_from(&base_head);
             ws.access = Access::ReadOnly;
-            ws.allow_network = jc.persona == Persona::Researcher;
             repo.ensure_detached(&ws.dir, &base_head)
                 .map_err(|e| format!("read-only checkout: {e}"))?;
         }
