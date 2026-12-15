@@ -97,8 +97,8 @@ pub struct SchedulerOptions {
     /// Worktrees under `<data_dir>/worktrees/<objective>/…`, worker logs
     /// under `<data_dir>/logs/`.
     pub data_dir: PathBuf,
-    /// This service start; it owns the leases it takes. Empty: a fresh
-    /// `inst_<uuid>`.
+    /// This service start. Must match the engine's instance, or be empty
+    /// to inherit it.
     pub instance: String,
     /// Tick interval (zero: [`DEFAULT_TICK`]).
     pub tick: Duration,
@@ -111,7 +111,7 @@ pub struct SchedulerOptions {
 }
 
 impl SchedulerOptions {
-    /// Options with the defaults: a fresh instance ID, a 2s tick, the
+    /// Options with the defaults: the engine's instance ID, a 2s tick, the
     /// system clock and the real providers.
     pub fn new(engine: Engine, data_dir: impl Into<PathBuf>, mcp_url: impl Into<String>) -> Self {
         SchedulerOptions {
@@ -163,11 +163,10 @@ pub struct Scheduler {
 impl Scheduler {
     /// A scheduler with defaults applied.
     pub fn new(o: SchedulerOptions) -> Arc<Scheduler> {
-        let instance = if o.instance.is_empty() {
-            accord_core::ids::new_instance_id()
-        } else {
-            o.instance
-        };
+        let instance = o.engine.instance().to_owned();
+        if !o.instance.is_empty() && o.instance != instance {
+            tracing::warn!("ignoring scheduler instance that differs from its engine");
+        }
         let tick = if o.tick.is_zero() {
             DEFAULT_TICK
         } else {

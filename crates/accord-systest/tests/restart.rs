@@ -487,7 +487,26 @@ async fn restart_with_worker_hung_mid_attempt_recovers_exactly_once() {
 
     drop(c);
     f.fe.crash(&mut f.d, "research").await;
+    // This start leaves the original running record intact indefinitely.
+    // The new daemon must reject the old bearer without waiting for recovery.
+    f.d.restart(&["--no-scheduler"]).await;
+    let err = Client::connect(&f.d.url(), Some(&f.token))
+        .await
+        .expect_err("previous daemon's running attempt");
+    assert_eq!(err.code, "unauthorized");
+    let still_running =
+        f.d.api()
+            .await
+            .running_attempt(&f.obj, "research")
+            .await
+            .unwrap();
+    assert_eq!(still_running["id"], att_id);
+    f.d.kill9().await;
     f.d.restart(&[]).await;
+    let err = Client::connect(&f.d.url(), Some(&f.token))
+        .await
+        .expect_err("previous daemon's token during recovery");
+    assert_eq!(err.code, "unauthorized");
     let c = f.d.api().await;
 
     wait_until(

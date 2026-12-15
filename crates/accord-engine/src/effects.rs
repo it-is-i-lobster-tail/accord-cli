@@ -5,8 +5,10 @@
 //! Only the accepting transaction removes the journal entry.
 use crate::{AttemptOutcome, Committed, Engine, Inner, SavePlan};
 use accord_core::{
-    Error, Identity, IntegrationOutcome, IntegrationRequest, ObservedCommit, ReportRequest, Result,
+    Error, Identity, IntegrationOutcome, IntegrationRequest, ObservedCommit, Record, ReportRequest,
+    Result, WorkspaceRef, trust::Authorization,
 };
+use accord_plan::{DeferredCheck, Problem};
 use accord_store::WriteTx;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -83,12 +85,78 @@ impl Work {
     }
 }
 
+// Read-only inspections are cheap to repeat after a restart. Keep them out
+// of the durable effect log (especially large file lists), but replay them
+// in order and only against identical inputs within this command.
+#[derive(PartialEq)]
+enum Inspection {
+    Diff {
+        objective: String,
+        repository: Authorization,
+        task: (String, i64),
+        base: String,
+        head: String,
+    },
+    Checks {
+        at: WorkspaceRef,
+        repository: Authorization,
+        subject_rev: Option<i64>,
+        checks: Vec<DeferredCheck>,
+    },
+}
+
+#[derive(Clone)]
+enum Inspected {
+    Files(Option<Vec<String>>),
+    Problems(Vec<Problem>),
+}
+
+impl Inspection {
+    fn execute(&self, inner: &Inner) -> Result<Inspected> {
+        let (objective, repository) = match self {
+            Self::Diff {
+                objective,
+                repository,
+                ..
+            } => (objective, repository),
+            Self::Checks { at, repository, .. } => (&at.objective_id, repository),
+        };
+        let auth = inner
+            .store
+            .read::<_, Error, _>(|tx| inner.repository(tx, objective))?;
+        if &auth != repository {
+            return Err(changed());
+        }
+        let inspector = inner
+            .inspector()
+            .ok_or_else(|| Error::internal("workspace inspector unavailable"))?;
+        match self {
+            Self::Diff { base, head, .. } => inspector
+                .changed_files(&auth.root.to_string_lossy(), base, head)
+                .map(Inspected::Files),
+            Self::Checks { at, checks, .. } => {
+                crate::typed::inspect_checks(inspector.as_ref(), at, checks)
+                    .map(Inspected::Problems)
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct Inspections {
+    done: Vec<(Inspection, Result<Inspected>)>,
+    pending: Option<Inspection>,
+    cursor: usize,
+}
+
 #[derive(Default, Serialize, Deserialize)]
 struct Journal {
     done: Vec<(Work, Output)>,
     pending: Option<Work>,
     #[serde(skip)]
     cursor: usize,
+    #[serde(skip)]
+    inspections: Inspections,
 }
 
 #[derive(Clone, Default)]
@@ -101,6 +169,57 @@ fn changed() -> Error {
 const PENDING_SAVE: &str = "pending";
 
 impl Git {
+    fn inspect(&self, request: Inspection) -> Result<Inspected> {
+        let mut journal = self.0.borrow_mut();
+        let reads = &mut journal.inspections;
+        if let Some((prior, result)) = reads.done.get(reads.cursor) {
+            if prior != &request {
+                return Err(changed());
+            }
+            reads.cursor += 1;
+            return result.clone();
+        }
+        reads.pending = Some(request);
+        Err(changed())
+    }
+
+    pub fn changed_files(
+        &self,
+        repository: Authorization,
+        task: &Record,
+        base: &str,
+        head: &str,
+    ) -> Result<Option<Vec<String>>> {
+        match self.inspect(Inspection::Diff {
+            objective: task.objective_id.clone(),
+            repository,
+            task: (task.id.clone(), task.rev),
+            base: base.into(),
+            head: head.into(),
+        })? {
+            Inspected::Files(files) => Ok(files),
+            _ => Err(changed()),
+        }
+    }
+
+    pub fn check_references(
+        &self,
+        repository: Authorization,
+        at: WorkspaceRef,
+        subject_rev: Option<i64>,
+        checks: Vec<DeferredCheck>,
+    ) -> Result<Vec<Problem>> {
+        match self.inspect(Inspection::Checks {
+            at,
+            repository,
+            subject_rev,
+            checks,
+        })? {
+            Inspected::Problems(problems) => Ok(problems),
+            _ => Err(changed()),
+        }
+    }
+
     /// Read the plan file as it will exist after this report's staged save.
     pub fn plan_text(
         &self,
@@ -216,6 +335,7 @@ impl Inner {
         }
         loop {
             git.0.borrow_mut().cursor = 0;
+            git.0.borrow_mut().inspections.cursor = 0;
             let mut preview_ok = false;
             let result = self.write(|tx| {
                 let pair = f(tx, git.clone())?;
@@ -224,7 +344,10 @@ impl Inner {
                     preview_ok = true;
                     return Err(Error::internal("preview only"));
                 }
-                if journal.cursor != journal.done.len() || resume.is_some() {
+                if journal.cursor != journal.done.len()
+                    || journal.inspections.cursor != journal.inspections.done.len()
+                    || resume.is_some()
+                {
                     return Err(changed());
                 }
                 if recorded {
@@ -232,6 +355,15 @@ impl Inner {
                 }
                 Ok(pair)
             });
+            let inspection = git.0.borrow_mut().inspections.pending.take();
+            if let Some(request) = inspection {
+                // Discard any uncommitted plan preview. The full command will
+                // stage it again after we have checked these references.
+                git.0.borrow_mut().pending = None;
+                let output = request.execute(self);
+                git.0.borrow_mut().inspections.done.push((request, output));
+                continue;
+            }
             let Some(mut work) = git.0.borrow().pending.clone() else {
                 if recorded
                     && result.is_err()
@@ -299,7 +431,18 @@ impl Engine {
                     continue;
                 }
                 let result = match action {
-                    Action::Report(who, req) => self.report(&who, req).map(|_| ()),
+                    // Only the journal can replay the old owner's exact request.
+                    // Keep the original attempt and token invalid for live callers.
+                    Action::Report(who, req) => match who.attempt_id() {
+                        Some(id) => {
+                            self.query(|tx| Ok(tx.get_attempt(id)?.owner))
+                                .and_then(|owner| {
+                                    crate::report::report(&self.inner, &who, req, &owner)
+                                })
+                        }
+                        None => self.report(&who, req),
+                    }
+                    .map(|_| ()),
                     Action::Finish(out) => self.finish_attempt(out),
                 };
                 if let Err(e) = result {

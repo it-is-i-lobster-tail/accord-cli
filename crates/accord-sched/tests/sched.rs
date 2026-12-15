@@ -1339,7 +1339,7 @@ async fn recovery_with_terminal_report_succeeds() {
     let fx = Fx::new();
     let obj = fx.create(None);
     let j = research_job(&fx, &obj);
-    let (a, token) = fx.crashed_claim(&j.id, "inst_dead", "sess-1");
+    let (a, token) = fx.crashed_claim(&j.id, INSTANCE, "sess-1");
     // The dead instance's worker reported before the crash.
     let who = fx.eng.authenticate(Some(&token)).unwrap();
     let job = fx.job(&j.id);
@@ -1350,6 +1350,19 @@ async fn recovery_with_terminal_report_succeeds() {
         default_changes(&b, &job, fx.repo.as_path(), &Hooks::default()).unwrap(),
     )
     .unwrap();
+    // Represent the persisted worker as belonging to a previous start.
+    fx.eng
+        .exec(|tx| {
+            let mut prior = tx.get_attempt(&a.id)?;
+            prior.owner = "inst_dead".into();
+            Ok(tx.update_attempt(&prior)?)
+        })
+        .unwrap();
+    assert_eq!(
+        fx.eng.authenticate(Some(&token)).unwrap_err().code,
+        Code::Unauthorized
+    );
+    fx.sched.recover().await.unwrap();
     fx.sched.recover().await.unwrap();
     let got = &fx.attempts(&j.id)[0];
     assert_eq!(got.id, a.id);
@@ -1412,8 +1425,8 @@ async fn recovery_without_terminal_keeps_commits_and_resumes() {
     let a0 = fx.attempts(&ij.id).remove(0);
     assert_eq!(a0.state, AttemptState::Running);
 
-    // A new service start reconciles it.
-    let s2 = fx.new_scheduler("inst_second");
+    // A replacement scheduler on the same engine reconciles it.
+    let s2 = fx.new_scheduler(INSTANCE);
     s2.recover().await.unwrap();
     let a = fx.attempts(&ij.id).remove(0);
     assert_eq!(a.state, AttemptState::Abandoned);

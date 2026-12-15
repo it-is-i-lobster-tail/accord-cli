@@ -551,8 +551,10 @@ the `accord-config` repository; default: built-in plans, no selector, i.e.
   proposal, `plan:<name>`, or a plan/difficulty/skips answer). No phase job
   is created before the plan is resolved.
 - **Absent phases**: no research → no brief required; no design → plans pin
-  no baseline; no breakdown → the coordinator writes one task over every
-  active criterion and approves the work plan ("no breakdown in plan"); no
+  no baseline; no breakdown → the coordinator initially writes one task over every
+  active criterion and approves the work plan ("no breakdown in plan"). Adding
+  required criteria without a redesign keeps approved tasks and creates a
+  dependent task for the remaining criteria. No
   integrate → the service merges approved task commits
   (`WorkspaceInspector::integrate`) into a coordinator candidate, a conflict
   makes a `build_failed` candidate plus a blocking code finding ("Merge
@@ -565,7 +567,10 @@ the `accord-config` repository; default: built-in plans, no selector, i.e.
   (see "Communication"), `accept` (latest result
   approved by the coordinator; open objections become non-blocking findings;
   for correction rounds the findings are accepted and a still-failing
-  required criterion leaves the objective `blocked`).
+  required criterion leaves the objective `blocked`). A human correction
+  exception covers only the failed required criteria and findings listed in
+  the question. The question pins their revisions and the candidate, if any.
+  A changed revision or missing scope requires a fresh decision.
 - **User gates**: `human` (`approve: always|never|when` + `when`
   conditions; `human.approve: true|false` still reads as always/never) is
   evaluated with `accord_plan::human_required` when the phase's result is
@@ -575,8 +580,12 @@ the `accord-config` repository; default: built-in plans, no selector, i.e.
   the phase's agents consulted another phase, or a dispute in the phase was
   put to a consulted agent or the manager). Required → a `phase_approval` question once the
   phase's result is approved (reject + text reopens the phase with the text
-  as guidance); `acceptance: user` → an `acceptance` question when every
-  phase is done; `acceptance: none` completes when the last phase is done.
+  as guidance). For implementation and custom changes, the subject includes
+  the approved task revision and commit. Resubmitting at the same commit
+  needs a new approval. With `acceptance: user`, the final question binds
+  the result to every active required criterion and its revision. Older
+  decisions missing these revisions require confirmation when the objective
+  next settles. With `acceptance: none`, completion follows the last phase.
 - **Findings** go to the earliest present phase at or after the one they
   affect (code → implement, interface → design, assumption → research);
   beyond implement → the user. A finding naming a custom `phase` goes to
@@ -820,8 +829,9 @@ prompt.
 it is `recorded`, its target exists with the same kind, `1 ≤ target.rev ≤
 current rev`, and the target's content is unchanged — baseline: not
 superseded and every pinned section/criterion still current at the pinned rev
-with the same sets; plan: not superseded, its baseline current, its task set =
-the live non-corrective tasks; task: `candidate_commit` equals the task's and
+with the same sets; plan: not superseded, its baseline current when present,
+its task set = the live non-corrective implementation tasks, and without a
+baseline its tasks cover every active required criterion; task: `candidate_commit` equals the task's and
 the task is not planned/pending/cancelled; candidate: not superseded and the
 commit matches. Gate judgments: approved baseline = state approved, current,
 with current approves from architect-or-user and challenger-or-user (one user

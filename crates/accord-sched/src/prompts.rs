@@ -692,7 +692,7 @@ impl P {
         let mut lines = Vec::new();
         for cr in jc.board.active_criteria() {
             for e in jc.board.evidence_for(&cr.rec.id) {
-                if e.data.candidate_id == c.rec.id {
+                if jc.board.evidence_current_for(e, c) {
                     lines.push(format!(
                         "- {}: {} ({})",
                         cr.rec.id, e.data.result, e.data.procedure
@@ -1319,7 +1319,13 @@ fn verify(jc: &JobContext<'_>) -> String {
         b.line(handoff.to_string());
     }
     b.objective(jc);
-    b.criteria(&jc.active_criteria());
+    let criteria = jc.board.verification_criteria(c);
+    let remaining: Vec<_> = criteria
+        .remaining
+        .iter()
+        .map(|cr| (cr.rec.clone(), cr.data.clone()))
+        .collect();
+    b.criteria(&remaining);
     b.section("Candidate");
     b.line(format!(
         "ID: {}\nCommit: {}\nBranch: {}",
@@ -1328,26 +1334,16 @@ fn verify(jc: &JobContext<'_>) -> String {
     if !c.data.build_command.is_empty() {
         b.line(format!("Build command: {}", c.data.build_command));
     }
-    // A retried verification only needs to cover what an earlier attempt
-    // of this job did not record (evidence is immutable and stays).
-    let done: Vec<&str> = jc
-        .board
-        .active_criteria()
-        .into_iter()
-        .filter(|cr| {
-            jc.board.evidence_for(&cr.rec.id).iter().any(|e| {
-                e.data.candidate_id == c.rec.id
-                    && e.data.candidate_commit == c.data.commit
-                    && e.data.criterion.rev == cr.rec.rev
-            })
-        })
+    let done: Vec<&str> = criteria
+        .verified
+        .iter()
         .map(|cr| cr.rec.id.as_str())
         .collect();
     if !done.is_empty() {
         b.section("Already verified");
         b.line(format!(
-            "An earlier run of this job already recorded current evidence on this candidate for {}. \
-             Verify only the remaining criteria (job.input.criteria in `accord_checkin`); do not record those again.",
+            "Current evidence covers {}. The handoff snapshot includes all criteria. \
+             Verify only the remaining IDs in `accord_checkin` job.input.criteria.",
             done.join(", ")
         ));
     }

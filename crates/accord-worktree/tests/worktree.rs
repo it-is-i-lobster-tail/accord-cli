@@ -55,6 +55,24 @@ struct Fixture {
     wts: PathBuf,
 }
 
+#[test]
+fn batch_commit_lookup_preserves_order_and_requires_commits() {
+    let f = new_repo();
+    let tree = run(f.repo.path(), &["rev-parse", "HEAD^{tree}"]);
+    let commits = vec![
+        f.base.clone(),
+        tree,
+        f.base[..10].into(),
+        "0".repeat(40),
+        f.base.clone(),
+    ];
+    assert_eq!(
+        accord_worktree::commits_exist(f.repo.path(), &commits).unwrap(),
+        [true, false, true, false, true]
+    );
+    assert!(accord_worktree::commits_exist(f.repo.path(), &["HEAD\nHEAD".into()]).is_err());
+}
+
 /// A repo (in a path with spaces) with one commit on main.
 fn new_repo() -> Fixture {
     let tmp = tempfile::tempdir().unwrap();
@@ -163,7 +181,7 @@ fn task_isolation_and_idempotence() {
     r.ensure_task(&d1, b1, base).unwrap();
     assert_eq!(head_of(&d1).unwrap(), c1, "recreated worktree lost commits");
 
-    // Directory deleted behind git's back: pruned and recreated.
+    // Directory deleted behind git's back: registration cleared and recreated.
     std::fs::remove_dir_all(&d2).unwrap();
     r.ensure_task(&d2, b2, base).unwrap();
     assert_eq!(head_of(&d2).unwrap(), base);
@@ -185,6 +203,94 @@ fn task_isolation_and_idempotence() {
     assert!(r.remove(&link).is_err());
     assert_eq!(main_state(r), before, "main checkout changed");
     assert_eq!(r.current_branch().unwrap().as_deref(), Some("main"));
+}
+
+#[test]
+fn stale_checkout_cleanup_preserves_unrelated_registrations() {
+    let f = new_repo();
+    let r = &f.repo;
+    let managed = f.wts.join("managed");
+    let branch = "accord/obj/task";
+    r.ensure_task(&managed, branch, &f.base).unwrap();
+    for name in ["offline", "locked"] {
+        let path = f.wts.join(name);
+        let dir = path.to_str().unwrap();
+        run(r.path(), &["worktree", "add", "--detach", dir, "HEAD"]);
+        if name == "locked" {
+            run(r.path(), &["worktree", "lock", "--reason", "offline", dir]);
+        }
+        std::fs::rename(&path, f.wts.join(format!("unmounted-{name}"))).unwrap();
+    }
+    let registrations = || run(r.path(), &["worktree", "list", "--porcelain"]);
+    let before = registrations();
+    assert!(before.contains("prunable"));
+    assert!(before.contains("locked offline"));
+    std::fs::remove_dir_all(&managed).unwrap();
+    r.ensure_task(&managed, branch, &f.base).unwrap();
+    assert_eq!(registrations(), before);
+    assert_eq!(head_of(&managed).unwrap(), f.base);
+
+    std::fs::remove_dir_all(&managed).unwrap();
+    r.remove(&managed).unwrap();
+    let others = before
+        .split("\n\n")
+        .filter(|entry| !entry.contains("refs/heads/accord/obj/task"))
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    assert_eq!(registrations(), others);
+}
+
+#[test]
+fn cleanup_refuses_locked_or_replaced_checkouts() {
+    let f = new_repo();
+    let r = &f.repo;
+    let dir = f.wts.join("managed");
+    r.ensure_detached(&dir, &f.base).unwrap();
+    let path = dir.to_str().unwrap();
+    run(r.path(), &["worktree", "lock", path]);
+    assert!(r.remove(&dir).is_err());
+    std::fs::rename(&dir, f.wts.join("unmounted")).unwrap();
+    assert!(r.remove(&dir).unwrap_err().to_string().contains("managed"));
+    assert!(r.ensure_detached(&dir, &f.base).is_err());
+    run(r.path(), &["worktree", "unlock", path]);
+    write(&dir.join("personal"), "keep");
+    let before = run(r.path(), &["worktree", "list", "--porcelain"]);
+    assert!(r.remove(&dir).is_err());
+    assert!(r.ensure_detached(&dir, &f.base).is_err());
+    assert_eq!(read(&dir.join("personal")), "keep");
+    assert_eq!(run(r.path(), &["worktree", "list", "--porcelain"]), before);
+
+    // A different repository may now have a valid .git file at that path.
+    let other = new_repo();
+    std::fs::rename(&dir, f.wts.join("saved")).unwrap();
+    other.repo.ensure_detached(&dir, &other.base).unwrap();
+    assert!(r.remove(&dir).is_err());
+    assert!(r.ensure_detached(&dir, &f.base).is_err());
+    assert_eq!(head_of(&dir).unwrap(), other.base);
+}
+
+#[test]
+fn cleanup_refuses_a_personal_branch_in_the_same_repository() {
+    let f = new_repo();
+    let r = &f.repo;
+    let dir = f.wts.join("managed");
+    run(
+        r.path(),
+        &["worktree", "add", "-b", "personal", dir.to_str().unwrap()],
+    );
+    write(&dir.join("draft"), "keep");
+    assert!(r.remove(&dir).is_err());
+    assert!(r.ensure_detached(&dir, &f.base).is_err());
+    assert!(
+        r.ensure_integration(&dir, "accord/o/integration", &f.base)
+            .is_err()
+    );
+    assert_eq!(read(&dir.join("draft")), "keep");
+    std::fs::rename(&dir, f.wts.join("unmounted")).unwrap();
+    let before = run(r.path(), &["worktree", "list", "--porcelain"]);
+    assert!(r.ensure_task(&dir, "accord/o/task", &f.base).is_err());
+    assert!(r.remove(&dir).is_err());
+    assert_eq!(run(r.path(), &["worktree", "list", "--porcelain"]), before);
 }
 
 #[test]

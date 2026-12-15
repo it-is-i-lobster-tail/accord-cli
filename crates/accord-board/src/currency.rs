@@ -55,11 +55,28 @@ use accord_core::record::{
     Ref, TaskCommit, TaskState, Verdict,
 };
 
-use crate::board::{Approval, Baseline, Board, Candidate, Evidence, Plan, Task, by_round_desc};
+use crate::board::{
+    Approval, Baseline, Board, Candidate, Criterion, Evidence, Plan, Task, by_round_desc,
+};
 use crate::text::{or_none, short};
 
 /// A currency check: `Ok(())` when current, otherwise the human reason.
 type Currency = Result<(), String>;
+
+/// The tester's workload in board order for a particular candidate.
+pub struct VerificationCriteria<'a> {
+    /// Active criteria without current evidence.
+    pub remaining: Vec<&'a Criterion>,
+    /// Active criteria already checked, regardless of pass or fail.
+    pub verified: Vec<&'a Criterion>,
+}
+
+impl<'a> VerificationCriteria<'a> {
+    /// The ordered IDs used in a verify job's input.
+    pub fn remaining_ids(&self) -> Vec<&'a str> {
+        self.remaining.iter().map(|c| c.rec.id.as_str()).collect()
+    }
+}
 
 fn has_persona(list: &[&Approval], personas: &[Persona]) -> bool {
     list.iter().any(|a| personas.contains(&a.data.persona))
@@ -295,7 +312,8 @@ impl Board {
             return Err("plan is superseded".to_owned());
         }
         // Without a design phase tasks are not bound to a baseline.
-        if self.binds_baseline() {
+        let binds_baseline = self.binds_baseline();
+        if binds_baseline {
             let pin = &p.data.baseline;
             let Some(bl) = self.baseline_by_id(&pin.id) else {
                 return Err(format!("baseline {} does not exist", pin.id));
@@ -310,6 +328,7 @@ impl Board {
                 .map_err(|why| format!("its baseline is not current: {why}"))?;
         }
         let mut pinned: HashSet<&str> = HashSet::new();
+        let mut covered = HashSet::new();
         for r in &p.data.tasks {
             if !pinned.insert(r.id.as_str()) {
                 return Err(format!("task {} pinned twice", r.id));
@@ -320,12 +339,29 @@ impl Board {
             if t.state == TaskState::Cancelled {
                 return Err(format!("pinned task {} is cancelled", r.id));
             }
+            if !binds_baseline {
+                covered.extend(t.data.criteria.iter().map(String::as_str));
+            }
             if r.rev < 1 || r.rev > t.rec.rev {
                 return Err(format!(
                     "task {} pinned at rev {}, task is at rev {}",
                     r.id, r.rev, t.rec.rev
                 ));
             }
+        }
+        // A design baseline already pins every active criterion. Without
+        // one, an added requirement must still invalidate an incomplete
+        // plan before readiness or phase_done can skip implementation.
+        if !binds_baseline
+            && let Some(c) = self
+                .active_criteria()
+                .into_iter()
+                .find(|c| c.data.required && !covered.contains(c.rec.id.as_str()))
+        {
+            return Err(format!(
+                "no planned task covers required criterion {}",
+                c.rec.id
+            ));
         }
         if let Some(t) = self.live_tasks().into_iter().find(|t| {
             t.data.corrects_finding.is_empty()
@@ -472,6 +508,26 @@ impl Board {
     }
 
     // ------------------------------------------------------------ evidence
+
+    /// Split the active criteria using the same evidence rule for scheduling,
+    /// the launch prompt and live check-in. Partial reports leave the
+    /// verification snapshot intact while reducing the remaining work.
+    pub fn verification_criteria(&self, candidate: &Candidate) -> VerificationCriteria<'_> {
+        let checked: HashSet<_> = self
+            .evidence()
+            .iter()
+            .filter(|e| self.evidence_current_for(e, candidate))
+            .map(|e| e.data.criterion.id.as_str())
+            .collect();
+        let (verified, remaining) = self
+            .active_criteria()
+            .into_iter()
+            .partition(|c| checked.contains(c.rec.id.as_str()));
+        VerificationCriteria {
+            remaining,
+            verified,
+        }
+    }
 
     /// Whether evidence is for the current revision of an active criterion
     /// AND for the current candidate (ID and commit).

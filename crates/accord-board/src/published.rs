@@ -352,19 +352,6 @@ impl Board {
 
     /// Identity of the accepted result against which a field can be supplied.
     pub fn supply_revision(&self, phase: &ResolvedPhase) -> Vec<String> {
-        if phase.outputs.scope == OutputScope::Task {
-            return self
-                .scoped_tasks(phase)
-                .into_iter()
-                .filter(|task| self.task_approved(task))
-                .map(|task| {
-                    format!(
-                        "{}:{}@{}:{}",
-                        phase.id, task.rec.id, task.rec.rev, task.data.candidate_commit
-                    )
-                })
-                .collect();
-        }
         self.approval_subjects(phase)
     }
 

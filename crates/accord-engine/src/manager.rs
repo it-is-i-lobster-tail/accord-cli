@@ -532,10 +532,7 @@ impl Wtx<'_, '_> {
                         "the plan does not let the manager approve phase {phase_id:?}"
                     )));
                 }
-                let current = plan
-                    .phase_by_id(phase_id)
-                    .is_some_and(|ph| b.approval_subjects(ph).contains(subject));
-                if !current {
+                if !b.approval_subject_current(subject) {
                     return Err(Error::gate(format!(
                         "{qid} asks about {subject}, which is no longer the phase's current result"
                     )));

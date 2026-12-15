@@ -127,9 +127,19 @@ impl Board {
 
     // ------------------------------------------------------------ user gates
 
+    /// Each submission writes a new task revision, including when only
+    /// the summary or declared data changes. The approved revision remains
+    /// stable through retries of the same report.
+    pub fn task_approval_subject(phase: &ResolvedPhase, task: &crate::Task) -> String {
+        format!(
+            "{}:{}@{}:{}",
+            phase.id, task.rec.id, task.rec.rev, task.data.candidate_commit
+        )
+    }
+
     /// The results of `phase` the user approves when `human` requires it
     /// ([`Board::human_needed`]), as
-    /// question subjects `<phase id>:<record id>@<rev or commit>`. Empty
+    /// question subjects `<phase id>:<record id>@<revision identity>`. Empty
     /// while the phase has no accepted result.
     pub fn approval_subjects(&self, phase: &ResolvedPhase) -> Vec<String> {
         let id = &phase.id;
@@ -139,7 +149,7 @@ impl Board {
                     .phase_tasks(id)
                     .into_iter()
                     .filter(|t| self.task_approved(t))
-                    .map(|t| format!("{id}:{}@{}", t.rec.id, t.data.candidate_commit))
+                    .map(|t| Self::task_approval_subject(phase, t))
                     .collect();
             }
             return self
@@ -166,7 +176,7 @@ impl Board {
                 .work_tasks()
                 .into_iter()
                 .filter(|t| self.task_approved(t))
-                .map(|t| format!("{id}:{}@{}", t.rec.id, t.data.candidate_commit))
+                .map(|t| Self::task_approval_subject(phase, t))
                 .collect(),
             PhaseKind::Integrate => self
                 .current_candidate()
@@ -190,6 +200,27 @@ impl Board {
                     .unwrap_or_default()
             }
         }
+    }
+
+    /// Whether a phase approval still identifies an accepted result.
+    pub fn approval_subject_current(&self, subject: &str) -> bool {
+        let Some((id, target)) = subject.split_once(':') else {
+            return false;
+        };
+        let Some(phase) = self.plan().and_then(|p| p.phase_by_id(id)) else {
+            return false;
+        };
+        if phase.is_changes() || phase.kind.builtin() == Some(PhaseKind::Implement) {
+            return target
+                .split_once('@')
+                .and_then(|(task_id, _)| self.task_by_id(task_id))
+                .is_some_and(|t| {
+                    self.task_phase(t).is_some_and(|p| p.id == id)
+                        && self.task_approved(t)
+                        && Self::task_approval_subject(phase, t) == subject
+                });
+        }
+        self.approval_subjects(phase).iter().any(|s| s == subject)
     }
 
     /// The `human.approve` subjects still waiting for the user's approval.
@@ -219,10 +250,22 @@ impl Board {
         })
     }
 
-    /// What the user accepts under `acceptance: user`: the current
-    /// candidate and document results when the plan produces code, else the last phase's
-    /// result. `None` while there is nothing to accept.
+    /// Bind acceptance to both the result and the requirements shown to
+    /// the user. Changes to unrelated objective metadata keep the decision.
     pub fn acceptance_subject(&self) -> Option<String> {
+        let mut subject = self.result_subject()?;
+        for criterion in self
+            .active_criteria()
+            .into_iter()
+            .filter(|c| c.data.required)
+        {
+            subject.push_str(&format!("+{}@{}", criterion.rec.id, criterion.rec.rev));
+        }
+        Some(subject)
+    }
+
+    /// Candidate and documents for code plans, otherwise the final phase's result.
+    fn result_subject(&self) -> Option<String> {
         let plan = self.plan.as_ref()?;
         if plan.produces_code() {
             let candidate = self.current_candidate()?;

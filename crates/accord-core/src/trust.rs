@@ -349,6 +349,17 @@ pub fn check_worktree_location(home: &Path, path: &Path) -> Result<()> {
 pub fn require_worktree(home: &Path, repo: &Path, worktree: &Path) -> Result<PathBuf> {
     let owner = trusted(home, repo)?;
     check_worktree_location(home, worktree)?;
+    check_registration(&owner, worktree)
+}
+
+/// Check both Git pointers before reusing or removing a linked checkout.
+/// This verifies registration only. Callers still need the repository grant
+/// and location checks in [`require_worktree`] to authorize managed work.
+pub fn check_worktree_registration(repo: &Path, worktree: &Path) -> Result<PathBuf> {
+    check_registration(&Repository::inspect(repo)?, worktree)
+}
+
+fn check_registration(owner: &Repository, worktree: &Path) -> Result<PathBuf> {
     let linked = Repository::inspect(worktree)?;
     let registrations = owner.common.path.join("worktrees");
     if linked.common != owner.common || linked.git.path.parent() != Some(registrations.as_path()) {

@@ -64,6 +64,99 @@ fn agent_report(
 // ---------------------------------------------------------------- tokens
 
 #[test]
+fn worker_credentials_belong_to_one_service_start() {
+    let mut h = Harness::new("worker_owner");
+    h.create(vec![]);
+    let c = h.claim(&h.queued()[0].id);
+    let client = accord_core::client_token::issue(h.dir.path(), "reader").unwrap();
+    assert_eq!(h.eng.authenticate(Some(&c.token)).unwrap(), c.who);
+    // A persisted running record must not grant access before recovery.
+    let next = accord_engine::Engine::new(accord_engine::EngineOptions {
+        store: h.store.clone(),
+        config: h.cfg.clone(),
+        instance: "inst-2".into(),
+        clock: h.clock.clone(),
+        version: "test".into(),
+        user_token: USER_TOKEN.into(),
+        inspector: None,
+        data_dir: h.dir.path().to_owned(),
+    })
+    .unwrap();
+    want_code(next.authenticate(Some(&c.token)), Code::Unauthorized);
+    want_code(next.list_objectives(&c.who), Code::Unauthorized);
+    want_code(
+        next.worker_checkin(&c.who, |_| &[]).map(|_| ()),
+        Code::Unauthorized,
+    );
+    assert!(next.allowed_ops(&c.who).is_empty());
+    want_code(
+        next.report(
+            &c.who,
+            ReportRequest {
+                objective_id: h.obj.clone(),
+                changes: vec![brief("late")],
+                ..Default::default()
+            },
+        ),
+        Code::Unauthorized,
+    );
+    assert!(next.attempt_terminal(&c.attempt.id).unwrap().is_none());
+    assert_eq!(next.authenticate(Some(USER_TOKEN)).unwrap(), Identity::User);
+    assert!(matches!(
+        next.authenticate(Some(&client)).unwrap(),
+        Identity::Client { .. }
+    ));
+}
+
+#[test]
+fn recovery_replays_a_durable_worker_observation_without_restoring_credentials() {
+    let mut h = Harness::new("worker_journal");
+    h.create(vec![]);
+    let job = h.run_until(JobKind::Implement);
+    let c = h.claim(&job.id);
+    let task = h.rec(&job.subject_id);
+    let req = ReportRequest {
+        objective_id: h.obj.clone(),
+        request_id: c.attempt.request_id.clone(),
+        changes: vec![ch_id(
+            Op::TaskSubmit,
+            &task.id,
+            &serde_json::json!({"summary":"done"}),
+        )],
+        ..Default::default()
+    };
+    // Crash after the observation was persisted and before its result
+    // could be accepted. Only the exact journaled report may be completed.
+    let key = format!("engine.git.{}", h.obj);
+    let journal = serde_json::json!([
+        {"Report": [c.who, req]},
+        {"done": [[
+            {"Observe": [h.obj, [task.id, task.rev]]},
+            {"Observed": {"Ok": {"base":"origin","head":"observed","branch":"accord/test"}}}
+        ]], "pending": null}
+    ]);
+    h.eng
+        .exec(|tx| {
+            let mut prior = tx.get_attempt(&c.attempt.id)?;
+            prior.owner = "inst-previous".into();
+            tx.update_attempt(&prior)?;
+            Ok(tx.set_meta(&key, &journal.to_string())?)
+        })
+        .unwrap();
+    want_code(h.eng.authenticate(Some(&c.token)), Code::Unauthorized);
+    h.eng.recover_git().unwrap();
+    assert_eq!(h.task_data(&task.id).candidate_commit, "observed");
+    assert_eq!(
+        h.eng.attempt_terminal(&c.attempt.id).unwrap(),
+        Some(req.request_id)
+    );
+    let seq = h.max_seq();
+    h.eng.recover_git().unwrap();
+    assert_eq!(h.max_seq(), seq);
+    want_code(h.eng.authenticate(Some(&c.token)), Code::Unauthorized);
+}
+
+#[test]
 fn token_lifecycle() {
     let mut h = Harness::new("token_lifecycle");
     h.create(vec![]);

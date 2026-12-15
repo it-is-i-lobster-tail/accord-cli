@@ -623,6 +623,7 @@ fn question_payload() {
         source: "coordinator".into(),
         escalation: Some(Escalation::ReviewCycles),
         subject_id: "task_1".into(),
+        correction: None,
         interface: None,
         ticket: None,
         manager: None,
