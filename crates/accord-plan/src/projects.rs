@@ -56,6 +56,13 @@ pub struct ProjectSpec {
 }
 
 impl ProjectSpec {
+    /// Content revision for independently editing this project entry.
+    pub fn revision(&self) -> String {
+        accord_core::ids::sha256_hex(
+            serde_json::to_vec(self).expect("ProjectSpec serializes as JSON"),
+        )
+    }
+
     /// The selector for this project: `base` with the project's override.
     pub fn selector(&self, base: &SelectorSpec) -> SelectorSpec {
         match &self.selector {

@@ -68,6 +68,31 @@ fn git_repo() -> (TempDir, PathBuf) {
     (dir, repo)
 }
 
+// Run the Git subprocesses in the CLI integration binary, separate from
+// unit tests that release and immediately reacquire advisory file locks.
+#[tokio::test]
+async fn checkpoint_permissions_and_restore() -> Result<(), Box<dyn std::error::Error>> {
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::Arc;
+
+    let (temp, repo) = git_repo();
+    let parent = temp.path().canonicalize()?;
+    let home = parent.join("source");
+    accord_store::Store::open(&home, Arc::new(accord_core::SystemClock))?.close()?;
+    std::fs::rename(repo, home.join("config"))?;
+    let archive = parent.join("archive");
+    let path = archive.to_str().expect("UTF-8 fixture path");
+    let created = accord(&home, &["checkpoint", "create", path]).await;
+    assert_eq!(created.code, EXIT_OK, "{}", created.stderr);
+    let mode =
+        |p: &Path| -> std::io::Result<u32> { Ok(p.metadata()?.permissions().mode() & 0o777) };
+    assert_eq!(mode(&archive)?, 0o700);
+    assert_eq!(mode(&archive.join("config.bundle"))?, 0o600);
+    let restored = accord(&parent.join("restored"), &["checkpoint", "restore", path]).await;
+    assert_eq!(restored.code, EXIT_OK, "{}", restored.stderr);
+    Ok(())
+}
+
 async fn start(home: &Path) -> (Service, CancellationToken) {
     let mut a = Args::for_home(home);
     a.bind = Some("127.0.0.1:0".parse().expect("addr"));
