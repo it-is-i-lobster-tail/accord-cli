@@ -1092,6 +1092,16 @@ fn output_submit_validation() {
         let r = h.report_as(&c.who, vec![ch(Op::OutputSubmit, &p)]);
         want_code(r, Code::Invalid);
     }
+    for field in ["title", "summary", "body"] {
+        let submission = OutputSubmit {
+            title: "t".into(),
+            body: "b".into(),
+            data: Some(serde_json::json!({(field): "conflicting", "custom": 1})),
+            ..Default::default()
+        };
+        let result = h.report_as(&c.who, vec![ch(Op::OutputSubmit, &submission)]);
+        want_code(result, Code::Invalid);
+    }
     let ok = OutputSubmit {
         title: "Threats".into(),
         summary: "s".into(),
