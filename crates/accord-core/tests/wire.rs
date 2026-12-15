@@ -572,6 +572,7 @@ fn evidence_payload() {
         candidate_id: "cand_1".into(),
         candidate_commit: "abc".into(),
         environment: "default".into(),
+        environment_key: String::new(),
         procedure: "ran it".into(),
         result: CheckResult::Pass,
         details: "ok".into(),

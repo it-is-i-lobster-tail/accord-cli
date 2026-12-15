@@ -1350,3 +1350,50 @@ phases:
         od.status_reason
     );
 }
+
+#[test]
+fn changing_verification_environment_retires_running_results() {
+    let mut cfg = test_config();
+    cfg.verification_envs
+        .insert("ci".into(), Default::default());
+    let mut h = Harness::with_config("change_running_verification_env", cfg);
+    h.create_with(vec![], Some("standard"), None, None).unwrap();
+    let first = h.run_until(JobKind::Verify);
+    let tester = h.claim(&first.id);
+    let mut changes = verify_changes(&first, &[]);
+    let complete = changes.pop().unwrap();
+    h.report_as(&tester.who, changes).unwrap();
+
+    h.user(vec![ch(
+        Op::ObjectiveUpdate,
+        &serde_json::json!({
+            "overrides":{"verification_env":"ci"}
+        }),
+    )])
+    .unwrap();
+    assert!(h.report_as(&tester.who, vec![complete]).is_err());
+    assert_ne!(h.obj_state().0, ObjectiveState::Completed);
+
+    let fresh = h.run_until(JobKind::Verify);
+    assert_ne!(first.id, fresh.id);
+    assert_eq!(job_input(&fresh)["criteria"], job_input(&first)["criteria"]);
+    assert_eq!(job_input(&fresh)["environment"], "ci");
+    let worker = h.claim(&fresh.id);
+    let mut changes = verify_changes(&fresh, &[]);
+    assert!(h.report_as(&worker.who, changes.clone()).is_err());
+    for change in &mut changes {
+        if change.op == Op::EvidenceRecord {
+            change
+                .data
+                .as_mut()
+                .unwrap()
+                .as_object_mut()
+                .unwrap()
+                .remove("environment");
+        }
+    }
+    h.report_as(&worker.who, changes).unwrap();
+    h.finish(&worker, OutcomeKind::Succeeded, "", "");
+    assert_eq!(h.obj_state().0, ObjectiveState::Completed);
+    assert_eq!(count_kind(&kinds_of(&h), JobKind::Verify), 2);
+}

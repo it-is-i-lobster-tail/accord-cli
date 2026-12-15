@@ -916,6 +916,9 @@ pub struct Evidence {
     /// Verification environment name.
     #[serde(default)]
     pub environment: String,
+    /// Fingerprint of the assigned verification environment and its configuration.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub environment_key: String,
     /// What was done.
     #[serde(default)]
     pub procedure: String,
