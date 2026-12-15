@@ -1389,6 +1389,9 @@ pub struct Published {
     /// Fields supplied later on interface requests (name → value).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub supplied: BTreeMap<String, Value>,
+    /// Accepted source subjects and revisions for all supplied values.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub supplied_revision: Vec<String>,
 }
 
 impl RecordData for Published {

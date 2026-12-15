@@ -847,7 +847,7 @@ impl P {
                 "added" | "saved" => {
                     let mut l = format!("- {}: {target} — added to the plan", q.rec.id);
                     if let Some((from, name)) = a.field_target() {
-                        if a.supply_pending() {
+                        if a.supply_pending(&jc.board) {
                             l.push_str("; the value is being supplied");
                         } else {
                             let _ = write!(l, "; read it as inputs.{from}.{name}");

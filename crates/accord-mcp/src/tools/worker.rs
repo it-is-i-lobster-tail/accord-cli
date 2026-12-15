@@ -1281,7 +1281,7 @@ fn typed_context(ctx: &Ctx<'_>, objective_id: &str, j: &Job) -> Result<TypedCont
             "state": q.state,
             "request": ask.request,
             "outcome": ask.outcome,
-            "supply_pending": ask.supply_pending(),
+            "supply_pending": ask.supply_pending(&b),
             "path": ask.field_target().map(|(f, n)| format!("inputs.{f}.{n}")),
             "text": answer.map(|x| x.text.clone()).unwrap_or_default(),
         }));
