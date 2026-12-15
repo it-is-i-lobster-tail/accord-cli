@@ -85,6 +85,75 @@ fn play_all(fx: &Fx) {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn named_manager_runs_with_pinned_skill_and_network() {
+    let fx = Fx::new();
+    let dir = tempfile::tempdir().unwrap();
+    let repo = Arc::new(
+        accord_config::ConfigRepo::open(
+            dir.path(),
+            &fx.cfg,
+            Arc::new(accord_core::TestClock::default()),
+        )
+        .unwrap(),
+    );
+    let by = accord_config::ChangeBy::new(accord_config::Actor::User);
+    let original = "Original manager guidance.\n";
+    repo.save_skill("greeting", original, &by).unwrap();
+    repo.save_plan(
+        "tooled",
+        &format!("{PLAN}manager: {{agent: implementer, can: []}}\n"),
+        &by,
+    )
+    .unwrap();
+    fx.eng.set_plan_source(repo.clone());
+    let obj = fx.create_plan("tooled");
+    repo.save_skill("greeting", "Changed manager guidance.\n", &by)
+        .unwrap();
+    fx.eng
+        .report(
+            &accord_core::Identity::User,
+            accord_core::ReportRequest {
+                request_id: "ask-manager".into(),
+                objective_id: obj,
+                changes: vec![ch(
+                    Op::ManagerAsk,
+                    &accord_core::ops::ManagerAsk {
+                        question: "Status?".into(),
+                    },
+                )],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    play_all(&fx);
+    fx.step_until("manager invoked", |fx| {
+        !fx.calls_of(JobKind::Manage).is_empty()
+    })
+    .await;
+    let manager = fx.calls_of(JobKind::Manage).remove(0);
+    assert!(manager.inv.allow_network);
+    assert!(manager.inv.system_prompt.contains(original.trim()));
+    assert!(
+        !manager
+            .inv
+            .system_prompt
+            .contains("Changed manager guidance")
+    );
+    assert!(manager.inv.prompt.contains("the thin manager"));
+    let job = manager.job.unwrap();
+    let attempt = accord_core::ids::attempt_id(&job.id, job.attempts);
+    let hashes = fx
+        .eng
+        .query(|tx| Ok(tx.get_meta(&format!("engine.skills.{attempt}"))?))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&hashes).unwrap(),
+        serde_json::json!({"greeting": accord_core::ids::sha256_hex(original)})
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn offline_research_uses_local_sources() {
     let fx = Fx::new();
     let dir = tempfile::tempdir().unwrap();
