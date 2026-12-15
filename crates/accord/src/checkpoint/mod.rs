@@ -2,7 +2,7 @@
 //! while a daemon is running. A checkpoint requires exclusive ownership.
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -99,6 +99,13 @@ fn lock(home: &Path) -> Result<File> {
     Ok(lock)
 }
 
+fn staging_dir(parent: &Path) -> std::io::Result<tempfile::TempDir> {
+    tempfile::Builder::new()
+        .prefix(".accord-export-")
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir_in(parent)
+}
+
 fn create(home: &Path, dest: &Path, include: Vec<PathBuf>) -> Result<Value> {
     let home = home.canonicalize()?;
     let _lock = lock(&home)?;
@@ -115,9 +122,7 @@ fn create(home: &Path, dest: &Path, include: Vec<PathBuf>) -> Result<Value> {
     if parent.starts_with(home.join("worktrees")) || parent.starts_with(home.join("config")) {
         return Err("choose a backup directory outside configuration and managed worktrees".into());
     }
-    let staging = tempfile::Builder::new()
-        .prefix(".accord-export-")
-        .tempdir_in(&parent)?;
+    let staging = staging_dir(&parent)?;
     let root = staging.path();
     let store = Store::open(&home, Arc::new(SystemClock))?;
     let objectives = store.read(|tx| -> Result<_> {
@@ -222,4 +227,44 @@ fn restore(home: &Path, dir: &Path, mappings: &[String]) -> Result<Value> {
         json!({"home":home,"restored":true,"paused":m.projects.len(),
         "notice":"Review settings, reconfigure provider arguments, environment and setup, then resume each objective explicitly."}),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn checkpoint_permissions_and_restore() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let parent = temp.path().canonicalize()?;
+        let mode =
+            |p: &Path| -> std::io::Result<u32> { Ok(p.metadata()?.permissions().mode() & 0o777) };
+        assert_eq!(mode(staging_dir(&parent)?.path())?, 0o700);
+
+        let home = parent.join("source");
+        Store::open(&home, Arc::new(SystemClock))?.close()?;
+        let repo = home.join("config");
+        fs::create_dir(&repo)?;
+        files::git(&repo, &["init", "-q"])?;
+        files::git(
+            &repo,
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.org",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "initial",
+            ],
+        )?;
+        let archive = parent.join("archive");
+        create(&home, &archive, vec![])?;
+        assert_eq!(mode(&archive)?, 0o700);
+        assert_eq!(mode(&archive.join("config.bundle"))?, 0o600);
+        restore(&parent.join("restored"), &archive, &[])?;
+        Ok(())
+    }
 }
