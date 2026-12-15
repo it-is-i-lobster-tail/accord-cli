@@ -748,7 +748,7 @@ impl From<std::io::Error> for CliError {
 
 type Result<T, E = CliError> = std::result::Result<T, E>;
 
-const START_HINT: &str = "Start it with `accord service install` (macOS) or run `accordd`.";
+const START_HINT: &str = "Start it with `accord service install` or run `accordd`.";
 
 // ---------------------------------------------------------------- entry point
 

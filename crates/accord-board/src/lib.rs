@@ -36,6 +36,9 @@ mod published;
 mod text;
 mod views;
 
+/// The status reason of an objective its user paused without giving one.
+pub const PAUSED_BY_USER: &str = "paused by user";
+
 pub use acceptance::{CriterionAcceptance, CriterionStatus, Gap, GapKind, blocks_nothing};
 pub use accord_core::service::ViewName;
 pub use board::{

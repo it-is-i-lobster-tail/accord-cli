@@ -133,7 +133,7 @@ pub(crate) fn apply(w: &mut Wtx<'_, '_>, i: usize, ch: &Change) -> Result<()> {
             let (r, _) = w.objective()?;
             validation::pause(r.state_as::<Objective>()?)?;
             let reason = if p.reason.is_empty() {
-                "paused by user".to_owned()
+                accord_board::PAUSED_BY_USER.to_owned()
             } else {
                 p.reason
             };
