@@ -835,11 +835,12 @@ impl P {
                 .as_ref()
                 .map(|x| x.text.trim().to_owned())
                 .unwrap_or_default();
+            let pending = a.supply_pending(&jc.board);
             let mut line = match a.outcome.as_str() {
                 "" => format!("- {}: {target} — waiting for the user", q.rec.id),
                 "added" | "saved" => {
                     let mut l = format!("- {}: {target} — added to the plan", q.rec.id);
-                    if a.supply_pending(&jc.board) {
+                    if pending {
                         l.push_str("; the value is being supplied");
                     }
                     l
@@ -859,7 +860,7 @@ impl P {
                     l
                 }
             };
-            if matches!(a.outcome.as_str(), "added" | "saved" | "answered") && !a.supply_pending() {
+            if matches!(a.outcome.as_str(), "added" | "saved" | "answered") && !pending {
                 let paths = inputs.request_paths(plan, &a);
                 if !paths.is_empty() {
                     let _ = write!(line, "; read it as {}", paths.join(", "));
