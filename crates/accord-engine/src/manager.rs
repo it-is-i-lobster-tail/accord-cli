@@ -450,6 +450,15 @@ impl Wtx<'_, '_> {
                 if p.merges.contains(&target) {
                     return Err(Error::invalid("an item cannot be merged into itself"));
                 }
+                if let Some(id) = p
+                    .merges
+                    .iter()
+                    .find(|id| !b.can_merge_questions(&target, id))
+                {
+                    return Err(Error::invalid(format!(
+                        "{id} cannot share an answer with {target}: only equivalent ordinary questions can be merged"
+                    )));
+                }
                 "add_context"
             }
             "digest" => {

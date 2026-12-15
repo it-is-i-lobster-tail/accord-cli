@@ -439,10 +439,10 @@ fn manage_gate(sc: &mut Scenario) {
 fn add_context_merges_duplicates_keeps_the_original_and_one_answer_reaches_both() {
     let mut sc = kv_scenario();
     sc.plan[1].deps.clear();
-    for (key, who) in [("t1-writer", "writer"), ("t2-reader", "reader")] {
+    for key in ["t1-writer", "t2-reader"] {
         let rounds = sc.implement.get(key).cloned().unwrap_or_default();
         let mut r0: ImplRound = rounds.first().cloned().unwrap_or_default();
-        r0.questions = vec![q(&format!("Which separator? ({who})"), "result", "")];
+        r0.questions = vec![q("Which separator?", "result", "")];
         sc.implement.insert(key.into(), vec![r0]);
     }
     manage_gate(&mut sc);
@@ -451,7 +451,7 @@ fn add_context_merges_duplicates_keeps_the_original_and_one_answer_reaches_both(
         "manage",
         "",
         "accord_manager_note",
-        json!({"kind": "context", "target": "{q:(writer)}", "merges": ["{q:(reader)}"],
+        json!({"kind": "context", "target": "{open_q:0}", "merges": ["{open_q:1}"],
                "text": "BOTH tasks ask which separator the line format uses; blocks both results.", "order": 1}),
     ));
     if let Some(c) = sc.raw_calls.last_mut() {
@@ -466,11 +466,11 @@ fn add_context_merges_duplicates_keeps_the_original_and_one_answer_reaches_both(
     e.wait_until("both questions are open", LONG_WAIT, || {
         open_questions(&e).len() >= 2
     });
-    let before = open_questions(&e);
-    let (qw, qr) = (
-        question(&before, "(writer)").cloned().unwrap_or_default(),
-        question(&before, "(reader)").cloned().unwrap_or_default(),
-    );
+    let mut before = open_questions(&e);
+    before.sort_by_key(|q| q.s("id").to_owned());
+    let [qw, qr] = before.as_slice() else {
+        panic!("expected two questions: {before:?}")
+    };
     e.open_gate("hold-manage");
     e.wait_until("the manager added context", LONG_WAIT, || {
         !e.trace_for("manage").is_empty()
@@ -484,7 +484,10 @@ fn add_context_merges_duplicates_keeps_the_original_and_one_answer_reaches_both(
         ran.iter().map(|t| t.raw.clone()).collect::<Vec<_>>()
     );
     let after = open_questions(&e);
-    let w2 = question(&after, "(writer)").cloned().unwrap_or_default();
+    let w2 = after
+        .iter()
+        .find(|q| q.s("id") == qw.s("id"))
+        .expect("primary question");
     chk!(
         s,
         w2["inbox"].s("manager_summary").contains("BOTH tasks"),
