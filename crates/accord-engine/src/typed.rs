@@ -705,6 +705,7 @@ impl Wtx<'_, '_> {
                         name: f.name.clone(),
                         yaml: f.yaml.clone(),
                         actor: "user".into(),
+                        credential: self.actor.credential(),
                         message: format!(
                             "Interface request {qid} of objective {} ({}), requested by the {agent} of phase {}: {}",
                             self.obj_id,

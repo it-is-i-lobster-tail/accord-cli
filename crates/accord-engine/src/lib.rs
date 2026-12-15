@@ -334,7 +334,9 @@ impl Engine {
     /// an empty list.
     pub fn allowed_ops(&self, who: &Identity) -> Vec<Op> {
         match who {
-            Identity::User => permission::allowed_ops_for(accord_core::Persona::User, None),
+            Identity::User | Identity::Client { .. } => {
+                permission::allowed_ops_for(accord_core::Persona::User, None)
+            }
             Identity::Attempt {
                 persona, job_id, ..
             } => {

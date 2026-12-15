@@ -52,7 +52,7 @@ pub const CONFIG_TOOLS: &[&str] = &[
 
 const MESSAGE: &str =
     "Why the change is made; placed in the commit message (optional, recommended).";
-const VIA: &str = "Who makes the change, recorded in the commit: omit (an app acting for the user); the accord CLI sends \"cli\".";
+const VIA: &str = "Caller-reported channel, recorded separately from the authenticated credential: omit (an app acting for the user); the accord CLI sends \"cli\".";
 const PLAN_NAME: &str = "Plan name: lowercase letters, digits, '-' and '_' (e.g. \"docs\").";
 const DEFAULT_HISTORY: i64 = 20;
 const MAX_HISTORY: i64 = 200;
@@ -412,12 +412,13 @@ fn repo<'a>(ctx: &Ctx<'a>) -> Result<&'a ConfigRepo, ToolError> {
     })
 }
 
-fn change_by(args: &Args) -> ChangeBy {
+fn change_by(ctx: &Ctx, args: &Args) -> ChangeBy {
     let actor = match args.opt("via") {
         Some("cli") => Actor::Cli,
         _ => Actor::App,
     };
-    let by = ChangeBy::new(actor);
+    let mut by = ChangeBy::new(actor);
+    by.credential = ctx.who.actor().credential();
     match args.opt("message").map(str::trim).filter(|m| !m.is_empty()) {
         Some(m) => by.with_message(m),
         None => by,
@@ -682,7 +683,7 @@ fn save_plan(ctx: &Ctx<'_>, args: &Args) -> Result<Value, ToolError> {
         })?,
     };
     let c = repo(ctx)?
-        .save_plan(&name, &yaml, &change_by(args))
+        .save_plan(&name, &yaml, &change_by(ctx, args))
         .map_err(|e| cfg_err(e, Some(&yaml)))?;
     let mut v = to_json(&c)?;
     v["plan"] = json!(name);
@@ -692,7 +693,7 @@ fn save_plan(ctx: &Ctx<'_>, args: &Args) -> Result<Value, ToolError> {
 fn delete_plan(ctx: &Ctx<'_>, args: &Args) -> Result<Value, ToolError> {
     let name = required(args, "name")?;
     let c = repo(ctx)?
-        .delete_plan(&name, &change_by(args))
+        .delete_plan(&name, &change_by(ctx, args))
         .map_err(|e| cfg_err(e, None))?;
     to_json(&c)
 }
@@ -700,7 +701,7 @@ fn delete_plan(ctx: &Ctx<'_>, args: &Args) -> Result<Value, ToolError> {
 fn init_plans(ctx: &Ctx<'_>, args: &Args) -> Result<Value, ToolError> {
     let force = args.bool("force").unwrap_or(false);
     let out = repo(ctx)?
-        .init_builtins(force, &change_by(args))
+        .init_builtins(force, &change_by(ctx, args))
         .map_err(|e| cfg_err(e, None))?;
     to_json(&out)
 }
@@ -713,7 +714,7 @@ fn get_selector(ctx: &Ctx<'_>, _: &Args) -> Result<Value, ToolError> {
 fn save_selector(ctx: &Ctx<'_>, args: &Args) -> Result<Value, ToolError> {
     let yaml = args.s("yaml");
     let c = repo(ctx)?
-        .save_selector(&yaml, &change_by(args))
+        .save_selector(&yaml, &change_by(ctx, args))
         .map_err(|e| cfg_err(e, Some(&yaml)))?;
     to_json(&c)
 }
@@ -765,7 +766,7 @@ fn save_project(ctx: &Ctx<'_>, args: &Args) -> Result<Value, ToolError> {
     let project: ProjectSpec =
         serde_json::from_value(raw).map_err(|e| bad_args(format!("argument project: {e}")))?;
     let c = repo(ctx)?
-        .save_project(&project, &change_by(args))
+        .save_project(&project, &change_by(ctx, args))
         .map_err(|e| cfg_err(e, None))?;
     to_json(&c)
 }
@@ -773,7 +774,7 @@ fn save_project(ctx: &Ctx<'_>, args: &Args) -> Result<Value, ToolError> {
 fn delete_project(ctx: &Ctx<'_>, args: &Args) -> Result<Value, ToolError> {
     let name = required(args, "name")?;
     let c = repo(ctx)?
-        .delete_project(&name, &change_by(args))
+        .delete_project(&name, &change_by(ctx, args))
         .map_err(|e| cfg_err(e, None))?;
     to_json(&c)
 }
@@ -793,7 +794,7 @@ fn save_skill(ctx: &Ctx<'_>, args: &Args) -> Result<Value, ToolError> {
     let name = required(args, "name")?;
     let content = args.s("content");
     let c = repo(ctx)?
-        .save_skill(&name, &content, &change_by(args))
+        .save_skill(&name, &content, &change_by(ctx, args))
         .map_err(|e| cfg_err(e, None))?;
     to_json(&c)
 }
@@ -801,7 +802,7 @@ fn save_skill(ctx: &Ctx<'_>, args: &Args) -> Result<Value, ToolError> {
 fn delete_skill(ctx: &Ctx<'_>, args: &Args) -> Result<Value, ToolError> {
     let name = required(args, "name")?;
     let c = repo(ctx)?
-        .delete_skill(&name, &change_by(args))
+        .delete_skill(&name, &change_by(ctx, args))
         .map_err(|e| cfg_err(e, None))?;
     to_json(&c)
 }
@@ -835,7 +836,7 @@ fn config_rollback(ctx: &Ctx<'_>, args: &Args) -> Result<Value, ToolError> {
     let commit = required(args, "commit")?;
     let file = args.opt("file").map(str::trim).filter(|f| !f.is_empty());
     let c = repo(ctx)?
-        .rollback(&commit, file, &change_by(args))
+        .rollback(&commit, file, &change_by(ctx, args))
         .map_err(|e| cfg_err(e, None))?;
     to_json(&c)
 }

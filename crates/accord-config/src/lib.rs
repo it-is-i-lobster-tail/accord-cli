@@ -83,6 +83,7 @@ pub const MAX_MESSAGE_CHARS: usize = 2_000;
 
 pub(crate) const GITIGNORE: &str = ".gitignore";
 const GITIGNORE_TEXT: &str = "# Accord's temporary files (written, then renamed).\n.*.accord-tmp\n";
+const CREDENTIAL_TRAILER: &str = "Accord-Credential";
 const ACTOR_TRAILER: &str = "Accord-Actor";
 const LOCK_FILE: &str = "accord.lock";
 
@@ -136,6 +137,9 @@ impl Actor {
 pub struct ChangeBy {
     /// Who.
     pub actor: Actor,
+    /// Authenticated credential (owner or client:<name>) for MCP writes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential: Option<String>,
     /// Why.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
@@ -146,8 +150,17 @@ impl ChangeBy {
     pub fn new(actor: Actor) -> ChangeBy {
         ChangeBy {
             actor,
+            credential: None,
             message: None,
         }
+    }
+
+    /// The free text as it appears in the commit body.
+    pub fn sanitized_message(&self) -> Option<String> {
+        self.message
+            .as_deref()
+            .map(sanitize_message)
+            .filter(|text| !text.is_empty())
     }
 
     /// Adds a message.
@@ -560,13 +573,14 @@ impl ConfigRepo {
 pub(crate) fn commit_message(subject: &str, by: &ChangeBy) -> (String, String) {
     let subject = format!("{subject} (by {})", by.actor.label());
     let mut msg = subject.clone();
-    if let Some(text) = by.message.as_deref().map(sanitize_message)
-        && !text.is_empty()
-    {
+    if let Some(text) = by.sanitized_message() {
         msg.push_str("\n\n");
         msg.push_str(&text);
     }
     msg.push_str(&format!("\n\n{ACTOR_TRAILER}: {}\n", by.actor.as_str()));
+    if let Some(credential) = &by.credential {
+        msg.push_str(&format!("{CREDENTIAL_TRAILER}: {credential}\n"));
+    }
     (subject, msg)
 }
 
@@ -577,22 +591,24 @@ fn sanitize_message(text: &str) -> String {
         .take(MAX_MESSAGE_CHARS)
         .collect();
     // Keep the actor trailer ours: a line that looks like it is neutralised.
-    cleaned
+    let mut lines: Vec<_> = cleaned
         .lines()
+        .map(|line| line.trim_end_matches([' ', '\t']))
         .map(|l| {
-            if l.trim_start()
-                .to_ascii_lowercase()
-                .starts_with(&ACTOR_TRAILER.to_ascii_lowercase())
-            {
+            if [ACTOR_TRAILER, CREDENTIAL_TRAILER].iter().any(|key| {
+                l.trim_start()
+                    .to_ascii_lowercase()
+                    .starts_with(&key.to_ascii_lowercase())
+            }) {
                 format!("> {l}")
             } else {
                 l.to_owned()
             }
         })
-        .collect::<Vec<_>>()
-        .join("\n")
-        .trim()
-        .to_owned()
+        .collect();
+    // Match git commit --cleanup=whitespace so recovery compares the stored body.
+    lines.dedup_by(|a, b| a.is_empty() && b.is_empty());
+    lines.join("\n").trim().to_owned()
 }
 
 pub(crate) fn invalid_with_problems(

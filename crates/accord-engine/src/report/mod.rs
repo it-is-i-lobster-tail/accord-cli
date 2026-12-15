@@ -241,7 +241,9 @@ fn advisory_expected(op: Op) -> bool {
 pub(crate) fn report(inner: &Inner, who: &Identity, mut req: ReportRequest) -> Result<Receipt> {
     if req.request_id.is_empty() {
         match who {
-            Identity::User => return Err(Error::invalid("request_id is required")),
+            Identity::User | Identity::Client { .. } => {
+                return Err(Error::invalid("request_id is required"));
+            }
             Identity::Attempt { attempt_id, .. } => {
                 req.request_id = derived_request_id(attempt_id, &req.changes);
             }
@@ -249,7 +251,8 @@ pub(crate) fn report(inner: &Inner, who: &Identity, mut req: ReportRequest) -> R
     }
     let actor = who.actor();
     let actor_s = actor.to_string();
-    let hash = content_hash(&actor_s, &req);
+    let receipt_actor = who.receipt_actor();
+    let hash = content_hash(&receipt_actor, &req);
     let action = crate::effects::Action::Report(who.clone(), req.clone());
     inner.write_with_git(&req.objective_id,&action,|tx,git| {
         // 1. Authenticate.
@@ -432,7 +435,7 @@ pub(crate) fn report(inner: &Inner, who: &Identity, mut req: ReportRequest) -> R
         }
         let json = serde_json::to_string(&r)
             .map_err(|e| Error::internal(format!("encode receipt: {e}")))?;
-        tx.put_receipt(&req.request_id, &actor_s, &hash, &json)?;
+        tx.put_receipt(&req.request_id, &receipt_actor, &hash, &json)?;
         let c = committed(tx, start, &obj)?;
         Ok((r, c))
     })
