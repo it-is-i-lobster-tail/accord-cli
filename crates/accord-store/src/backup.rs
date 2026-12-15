@@ -13,6 +13,8 @@ use crate::{
 };
 
 const COMPLETE: &str = ".accord-complete";
+const MANAGED: &str = ".accord-managed";
+const MANAGED_MARKER: &str = "accord-retention-v1\n";
 const MARKER: &str = "accord-backup-v1\n";
 
 /// What [`Store::backup`] wrote.
@@ -51,14 +53,22 @@ impl Store {
     /// by that snapshot. Uncommitted uploads and unrelated files stay out.
     /// A concurrent removal of a required blob fails the entire backup.
     pub fn backup(&self, dest_dir: impl AsRef<Path>) -> Result<BackupInfo> {
-        let dest_dir = dest_dir.as_ref();
+        self.publish_backup(dest_dir.as_ref(), false)
+    }
+
+    /// Publish an automatically named snapshot eligible for retention.
+    pub fn backup_managed(&self, dest_dir: impl AsRef<Path>) -> Result<BackupInfo> {
+        self.publish_backup(dest_dir.as_ref(), true)
+    }
+
+    fn publish_backup(&self, dest_dir: &Path, managed: bool) -> Result<BackupInfo> {
         let parent = dest_dir
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or(Path::new("."));
         create_dir_private(parent).map_err(backup_err(parent.display()))?;
         let temp = parent.join(format!(".partial-{}", accord_core::ids::new_uuid()));
-        let result = self.stage_backup(&temp).and_then(|info| {
+        let result = self.stage_backup(&temp, managed).and_then(|info| {
             fs::rename(&temp, dest_dir).map_err(backup_err(dest_dir.display()))?;
             File::open(parent)
                 .and_then(|d| d.sync_all())
@@ -71,7 +81,7 @@ impl Store {
         result
     }
 
-    fn stage_backup(&self, dest_dir: &Path) -> Result<BackupInfo> {
+    fn stage_backup(&self, dest_dir: &Path, managed: bool) -> Result<BackupInfo> {
         create_dir_private(dest_dir).map_err(backup_err(dest_dir.display()))?;
         let mut ents = fs::read_dir(dest_dir).map_err(backup_err(dest_dir.display()))?;
         if ents.next().is_some() {
@@ -113,6 +123,12 @@ impl Store {
                 .and_then(|f| f.sync_all())
                 .map_err(backup_err("sync shard"))
         })?;
+        if managed {
+            let marker = dest_dir.join(MANAGED);
+            fs::write(&marker, MANAGED_MARKER)
+                .and_then(|()| File::open(&marker)?.sync_all())
+                .map_err(backup_err("retention marker"))?;
+        }
         let marker = dest_dir.join(COMPLETE);
         fs::write(&marker, MARKER).map_err(backup_err("completion marker"))?;
         for path in [&marker, &dst_arts, dest_dir] {
@@ -189,10 +205,20 @@ fn copy_file(src: &Path, dst: &Path) -> io::Result<()> {
 }
 
 /// Keeps the `keep` newest backups in `parent` (subdirectories that contain
-/// a verified completion marker and `accord.sqlite3`, ordered by name; see [`backup_dir_name`]) and
+/// a timestamp name, retention and completion markers and `accord.sqlite3`, ordered by name; see [`backup_dir_name`]) and
 /// removes the rest. Other entries are left alone. Returns the removed
 /// paths. A missing `parent` is not an error.
 pub fn prune_backups(parent: impl AsRef<Path>, keep: usize) -> Result<Vec<PathBuf>> {
+    prune_backups_preserving(parent, keep, None)
+}
+
+/// Prune timestamped snapshots, giving the just-published directory name
+/// priority over later timestamps after a wall-clock rollback.
+pub fn prune_backups_preserving(
+    parent: impl AsRef<Path>,
+    keep: usize,
+    published: Option<&std::ffi::OsStr>,
+) -> Result<Vec<PathBuf>> {
     let parent = parent.as_ref();
     let ents = match fs::read_dir(parent) {
         Ok(e) => e,
@@ -205,14 +231,23 @@ pub fn prune_backups(parent: impl AsRef<Path>, keep: usize) -> Result<Vec<PathBu
         if !e.file_type().is_ok_and(|t| t.is_dir()) {
             continue;
         }
-        if !e.file_name().to_string_lossy().starts_with(".partial-")
-            && e.path().join(DB_FILE).is_file()
+        let name = e.file_name();
+        let timestamp = time::macros::format_description!(
+            "[year][month][day]T[hour][minute][second].[subsecond digits:3]Z"
+        );
+        if name.to_str().is_some_and(|s| {
+            time::PrimitiveDateTime::parse(s, timestamp)
+                .is_ok_and(|t| backup_dir_name(t.assume_utc()) == s)
+        }) && e.path().join(DB_FILE).is_file()
+            && fs::read_to_string(e.path().join(MANAGED)).as_deref().ok() == Some(MANAGED_MARKER)
             && fs::read_to_string(e.path().join(COMPLETE)).as_deref().ok() == Some(MARKER)
         {
-            names.push(e.file_name());
+            names.push(name);
         }
     }
-    names.sort();
+    names.sort_by(|a, b| {
+        (Some(a.as_os_str()) == published, a).cmp(&(Some(b.as_os_str()) == published, b))
+    });
     if names.len() <= keep {
         return Ok(Vec::new());
     }

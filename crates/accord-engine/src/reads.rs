@@ -3,7 +3,7 @@
 //! transaction, re-validates the caller's identity inside it, and never
 //! schedules work. Uploads also index the blob and its objective.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use accord_core::record::{ArtifactRef, Kind, QuestionState};
 use accord_core::service::{
@@ -195,6 +195,10 @@ pub(crate) fn backup(inner: &Inner, who: &Identity, dest_dir: &str) -> Result<Ba
     if !who.is_user() {
         return Err(Error::forbidden("backups are user only"));
     }
+    let _guard = inner
+        .backup_lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let parent = inner.data_dir.join("backups");
     let dest: PathBuf = if dest_dir.is_empty() {
         parent.join(accord_store::backup_dir_name(inner.clock.now()))
@@ -203,14 +207,16 @@ pub(crate) fn backup(inner: &Inner, who: &Identity, dest_dir: &str) -> Result<Ba
     };
     let abs = std::path::absolute(&dest).map_err(|e| Error::invalid(e.to_string()))?;
     accord_core::storage::check(&abs)?;
-    let info = inner
-        .store
-        .backup(&abs)
-        .map_err(|e| Error::internal(e.to_string()))?;
+    let info = if dest_dir.is_empty() {
+        inner.store.backup_managed(&abs)
+    } else {
+        inner.store.backup(&abs)
+    }
+    .map_err(|e| Error::internal(e.to_string()))?;
     let keep = usize::try_from(inner.cfg.retention.keep_backups).unwrap_or(0);
     if keep > 0
-        && inside(&parent, &abs)
-        && let Err(e) = accord_store::prune_backups(&parent, keep)
+        && dest_dir.is_empty()
+        && let Err(e) = accord_store::prune_backups_preserving(&parent, keep, abs.file_name())
     {
         tracing::warn!(error = %e, "engine: prune backups");
     }
@@ -239,9 +245,4 @@ pub(crate) fn prune_artifacts(inner: &Inner) -> Result<usize> {
         );
     }
     Ok(n)
-}
-
-/// Whether `p` is strictly inside `parent`.
-fn inside(parent: &Path, p: &Path) -> bool {
-    std::path::absolute(parent).is_ok_and(|ap| p != ap && p.starts_with(&ap))
 }

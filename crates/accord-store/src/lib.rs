@@ -58,7 +58,7 @@ use rusqlite::{Connection, Params, Row};
 use time::OffsetDateTime;
 
 pub use artifact::ArtifactStore;
-pub use backup::{BackupInfo, backup_dir_name, prune_backups};
+pub use backup::{BackupInfo, backup_dir_name, prune_backups, prune_backups_preserving};
 pub use error::{Result, StoreError};
 pub use events::{Cursor, DEFAULT_EVENTS_LIMIT, StoredReceipt};
 
