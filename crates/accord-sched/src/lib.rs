@@ -133,6 +133,7 @@ struct Inflight {
 
 #[derive(Default)]
 struct State {
+    claim_cursors: [Option<(OffsetDateTime, String)>; 2],
     inflight: HashMap<String, Inflight>,
 }
 
