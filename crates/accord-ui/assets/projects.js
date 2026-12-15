@@ -5,7 +5,7 @@
 //   #/projects/new         a new project
 //   #/projects/file        the whole file: form and YAML side by side
 
-import { api } from './api.js';
+import { api, revision } from './api.js';
 import { h, clear, button, icon, errorState, badge, toast, dialog, emptyState, debounce, shortId } from './dom.js';
 import { docEditor, field, textInput, textArea, select, toggle, segmented, setKey, pruneEmpty, section, applyProblems } from './docedit.js';
 import { emit } from './yaml.js';
@@ -145,7 +145,7 @@ async function projectEditor(main, name) {
   const head = pageHead(isNew ? 'New project' : name, isNew ? 'Saved as one entry of projects.yaml.' : `Entry ${index + 1} of projects.yaml`, status, ...actions, saveBtn);
   head.prepend(h('a', { class: 'crumb', href: '#/projects' }, icon('back', 14), h('span', { text: 'Projects' })));
   const banner = h('div', { class: 'form-banners' });
-  const formHost = h('div', { class: 'form' });
+  const formHost = h('fieldset', { class: 'form form-root' });
   const body = h('div', { class: 'page-body project-page' }, banner, formHost);
 
   const dirty = () => JSON.stringify(model) !== saved;
@@ -170,9 +170,10 @@ async function projectEditor(main, name) {
           listed.map((p) => h('p', { text: p.path ? `${p.path}: ${p.message}` : p.message })))));
     }
     const valid = !problems.length && !others.length && !validating;
-    saveBtn.disabled = !valid || !dirty() || !model.name;
+    saveBtn.disabled = formHost.disabled || !valid || !dirty() || !model.name;
     clear(status);
-    if (problems.length || others.length) status.append(h('span', { class: 'status-bad' }, icon('alert', 14), h('span', { text: 'Invalid — cannot save' })));
+    if (formHost.disabled) status.append(h('span', { text: 'Saving…' }));
+    else if (problems.length || others.length) status.append(h('span', { class: 'status-bad' }, icon('alert', 14), h('span', { text: 'Invalid — cannot save' })));
     else if (validating) status.append(h('span', { class: 'muted', text: 'Checking…' }));
     else if (dirty()) status.append(h('span', { class: 'status-dirty', text: 'Unsaved changes' }));
   }
@@ -205,10 +206,20 @@ async function projectEditor(main, name) {
     const r = await saveFlow({
       file: 'projects.yaml',
       note: h('p', {}, 'Only the entry ', h('code', { text: target }), ' changes. The file is rewritten from its parsed form, so YAML comments in it are not kept.'),
-      save: (msg) => api.saveProject(target, model, msg),
+      save: (msg) => {
+        formHost.disabled = true;
+        for (const action of actions) action.disabled = true;
+        paint();
+        return api.saveProject(target, model, msg, isNew ? '' : (doc.project_revisions?.[name] ?? ''));
+      },
     });
-    if (!r) return;
-    navigate(editHref(target), { force: true });
+    if (!r) {
+      formHost.disabled = false;
+      for (const action of actions) action.disabled = false;
+      paint();
+      return;
+    }
+    if (formHost.isConnected) navigate(editHref(target), { force: true });
   }
 
   async function onDelete() {
@@ -220,7 +231,7 @@ async function projectEditor(main, name) {
     });
     if (!ok) return;
     try {
-      const r = await api.deleteProject(name);
+      const r = await api.deleteProject(name, (doc.project_revisions?.[name] ?? ''));
       toast(`Deleted · ${shortId(r.commit)}`, 'success');
       navigate('#/projects', { force: true });
     } catch (e) {
@@ -291,8 +302,9 @@ async function projectsFile(main) {
   });
   async function onSave() {
     const st = editor.state();
-    const r = await saveFlow({ file: 'projects.yaml', save: (msg) => api.saveProjects(st.yaml, msg) });
-    if (r) { doc.exists = true; editor.markSaved(st.yaml); }
+    const baseline = doc.exists ? doc.yaml : null;
+    const r = await saveFlow({ file: 'projects.yaml', save: async (msg) => api.saveProjects(st.yaml, msg, await revision(baseline)) });
+    if (r) { doc.exists = true; doc.yaml = st.yaml; editor.markSaved(st.yaml); }
   }
   clear(main).append(head, editor.el);
   return { dirty: () => editor.state().dirty };

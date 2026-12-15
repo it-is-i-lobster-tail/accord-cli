@@ -456,9 +456,13 @@ fn check_file(file: Option<&str>) -> Result<(), ApiError> {
     }
 }
 
-fn note(principal: &Principal, message: Option<String>) -> ChangeNote {
+fn note(
+    principal: &Principal,
+    message: Option<String>,
+    expected_sha256: Option<String>,
+) -> ChangeNote {
     ChangeNote {
-        expected_sha256: None,
+        expected_sha256,
         author: principal.0.clone(),
         via: "web editor".into(),
         message: message
@@ -485,6 +489,7 @@ struct SaveBody {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SkillBody {
+    expected_sha256: Option<String>,
     markdown: String,
     #[serde(default)]
     message: Option<String>,
@@ -493,6 +498,7 @@ struct SkillBody {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ProjectBody {
+    expected_sha256: Option<String>,
     project: serde_json::Value,
     #[serde(default)]
     message: Option<String>,
@@ -501,6 +507,7 @@ struct ProjectBody {
 #[derive(Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 struct MessageQuery {
+    expected_sha256: Option<String>,
     #[serde(default)]
     message: Option<String>,
 }
@@ -597,14 +604,7 @@ async fn save_plan(
 ) -> ApiResult {
     check_name(&name)?;
     ok(s.backend
-        .save_plan(
-            &name,
-            &b.yaml,
-            ChangeNote {
-                expected_sha256: b.expected_sha256,
-                ..note(&p, b.message)
-            },
-        )
+        .save_plan(&name, &b.yaml, note(&p, b.message, b.expected_sha256))
         .await?)
 }
 
@@ -615,8 +615,10 @@ async fn delete_plan(
     Query(q): Query<MessageQuery>,
 ) -> ApiResult {
     check_name(&name)?;
-    let msg = q.message;
-    ok(s.backend.delete_plan(&name, note(&p, msg)).await?)
+
+    ok(s.backend
+        .delete_plan(&name, note(&p, q.message, q.expected_sha256))
+        .await?)
 }
 
 async fn get_selector(State(s): State<AppState>) -> ApiResult {
@@ -633,7 +635,7 @@ async fn save_selector(
     Json(b): Json<SaveBody>,
 ) -> ApiResult {
     ok(s.backend
-        .save_selector(&b.yaml, note(&p, b.message))
+        .save_selector(&b.yaml, note(&p, b.message, b.expected_sha256))
         .await?)
 }
 
@@ -651,7 +653,7 @@ async fn save_projects(
     Json(b): Json<SaveBody>,
 ) -> ApiResult {
     ok(s.backend
-        .save_projects(&b.yaml, note(&p, b.message))
+        .save_projects(&b.yaml, note(&p, b.message, b.expected_sha256))
         .await?)
 }
 
@@ -666,7 +668,7 @@ async fn save_project(
         return Err(BackendError::BadRequest("project must be an object".into()).into());
     }
     ok(s.backend
-        .save_project(&name, b.project, note(&p, b.message))
+        .save_project(&name, b.project, note(&p, b.message, b.expected_sha256))
         .await?)
 }
 
@@ -677,7 +679,9 @@ async fn delete_project(
     Query(q): Query<MessageQuery>,
 ) -> ApiResult {
     check_name(&name)?;
-    ok(s.backend.delete_project(&name, note(&p, q.message)).await?)
+    ok(s.backend
+        .delete_project(&name, note(&p, q.message, q.expected_sha256))
+        .await?)
 }
 
 async fn status(State(s): State<AppState>) -> ApiResult {
@@ -701,7 +705,7 @@ async fn save_skill(
 ) -> ApiResult {
     check_name(&name)?;
     ok(s.backend
-        .save_skill(&name, &b.markdown, note(&p, b.message))
+        .save_skill(&name, &b.markdown, note(&p, b.message, b.expected_sha256))
         .await?)
 }
 
@@ -712,8 +716,10 @@ async fn delete_skill(
     Query(q): Query<MessageQuery>,
 ) -> ApiResult {
     check_name(&name)?;
-    let msg = q.message;
-    ok(s.backend.delete_skill(&name, note(&p, msg)).await?)
+
+    ok(s.backend
+        .delete_skill(&name, note(&p, q.message, q.expected_sha256))
+        .await?)
 }
 
 async fn list_profiles(State(s): State<AppState>) -> ApiResult {
@@ -748,7 +754,7 @@ async fn rollback(
     check_commit(&commit)?;
     check_file(b.file.as_deref())?;
     ok(s.backend
-        .rollback(&commit, b.file.as_deref(), note(&p, b.message))
+        .rollback(&commit, b.file.as_deref(), note(&p, b.message, None))
         .await?)
 }
 

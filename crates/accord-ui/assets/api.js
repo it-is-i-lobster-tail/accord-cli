@@ -62,6 +62,12 @@ const q = (params) => {
   return parts.length ? `?${parts.join('&')}` : '';
 };
 
+export async function revision(text) {
+  if (text == null) return '';
+  const bytes = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text));
+  return Array.from(new Uint8Array(bytes), b => b.toString(16).padStart(2, '0')).join('');
+}
+
 export const api = {
   session: () => request('GET', '/session'),
   plans: () => request('GET', '/plans'),
@@ -69,22 +75,22 @@ export const api = {
   validatePlan: (yaml) => request('POST', '/plans/validate', { yaml }),
   previewPlan: (yaml, skips) => request('POST', '/plans/preview', { yaml, skips: skips || [] }),
   savePlan: (name, yaml, message, expected_sha256) => request('PUT', `/plans/${enc(name)}`, { yaml, message, expected_sha256 }),
-  deletePlan: (name) => request('DELETE', `/plans/${enc(name)}`),
+  deletePlan: (name, expected_sha256) => request('DELETE', `/plans/${enc(name)}${expected_sha256 === undefined ? '' : `?expected_sha256=${enc(expected_sha256)}`}`),
   selector: () => request('GET', '/selector'),
   validateSelector: (yaml) => request('POST', '/selector/validate', { yaml }),
-  saveSelector: (yaml, message) => request('PUT', '/selector', { yaml, message }),
+  saveSelector: (yaml, message, expected_sha256) => request('PUT', '/selector', { yaml, message, expected_sha256 }),
   projects: () => request('GET', '/projects'),
   validateProjects: (yaml) => request('POST', '/projects/validate', { yaml }),
-  saveProjects: (yaml, message) => request('PUT', '/projects', { yaml, message }),
-  saveProject: (name, project, message) => request('PUT', `/projects/${enc(name)}`, { project, message }),
-  deleteProject: (name) => request('DELETE', `/projects/${enc(name)}`),
+  saveProjects: (yaml, message, expected_sha256) => request('PUT', '/projects', { yaml, message, expected_sha256 }),
+  saveProject: (name, project, message, expected_sha256) => request('PUT', `/projects/${enc(name)}`, { project, message, expected_sha256 }),
+  deleteProject: (name, expected_sha256) => request('DELETE', `/projects/${enc(name)}${expected_sha256 === undefined ? '' : `?expected_sha256=${enc(expected_sha256)}`}`),
   toolStatus: () => request('POST', '/tools/status'),
   tools: () => request('GET', '/tools'),
   status: () => request('GET', '/status'),
   skills: () => request('GET', '/skills'),
   skill: (name) => request('GET', `/skills/${enc(name)}`),
-  saveSkill: (name, markdown, message) => request('PUT', `/skills/${enc(name)}`, { markdown, message }),
-  deleteSkill: (name) => request('DELETE', `/skills/${enc(name)}`),
+  saveSkill: (name, markdown, message, expected_sha256) => request('PUT', `/skills/${enc(name)}`, { markdown, message, expected_sha256 }),
+  deleteSkill: (name, expected_sha256) => request('DELETE', `/skills/${enc(name)}${expected_sha256 === undefined ? '' : `?expected_sha256=${enc(expected_sha256)}`}`),
   profiles: () => request('GET', '/profiles'),
   schema: () => request('GET', '/schema'),
   history: (file) => request('GET', `/history${q({ file })}`),

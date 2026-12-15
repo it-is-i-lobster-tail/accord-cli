@@ -827,3 +827,64 @@ fn plan_edits_compare_the_exact_file_and_renames_are_create_only() {
         v2
     );
 }
+
+#[test]
+fn stale_configuration_edits_preserve_the_winning_version() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = open(dir.path());
+    let by = by(Actor::User);
+    let selector = repo.get_selector().unwrap().yaml;
+    repo.save_selector_checked(&selector, &by, Some(""))
+        .unwrap();
+    repo.save_projects_checked("version: 1\nprojects: []\n", &by, Some(""))
+        .unwrap();
+    repo.save_skill_checked("doc", "winner", &by, Some(""))
+        .unwrap();
+    repo.save_plan("one", &plan("one", None), &by).unwrap();
+    let head = repo.head().unwrap();
+    for stale in [
+        repo.save_selector_checked(&selector, &by, Some("")),
+        repo.save_projects_checked("version: 1\nprojects: []\n", &by, Some("")),
+        repo.save_skill_checked("doc", "loser", &by, Some("")),
+        repo.delete_skill_checked("doc", &by, Some("old")),
+        repo.delete_plan_checked("one", &by, Some("old")),
+    ] {
+        assert_eq!(stale.unwrap_err().code, Code::Conflict);
+    }
+    assert_eq!(repo.head().unwrap(), head);
+    let expected = accord_core::ids::sha256_hex("winner");
+    repo.delete_skill_checked("doc", &by, Some(&expected))
+        .unwrap();
+}
+
+#[test]
+fn project_preconditions_only_compare_the_target_entry() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = open(dir.path());
+    let by = by(Actor::User);
+    let initial =
+        "version: 1\nprojects:\n- name: one\n  repo: /src/one\n- name: two\n  repo: /src/two\n";
+    repo.save_projects(initial, &by).unwrap();
+    let mut projects = accord_plan::ProjectsSpec::from_yaml(initial).unwrap();
+    for p in &mut projects.projects {
+        let revision = p.revision();
+        p.notes = Some("edited".into());
+        repo.save_project_checked(p, &by, Some(&revision)).unwrap();
+        assert_eq!(
+            repo.save_project_checked(p, &by, Some(&revision))
+                .unwrap_err()
+                .code,
+            Code::Conflict
+        );
+        assert_eq!(
+            repo.delete_project_checked(&p.name, &by, Some(&revision))
+                .unwrap_err()
+                .code,
+            Code::Conflict
+        );
+    }
+    assert_eq!(
+        accord_plan::ProjectsSpec::from_yaml(&repo.get_projects().unwrap().yaml).unwrap(),
+        projects
+    );
+}

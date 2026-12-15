@@ -1,6 +1,6 @@
 // Selector: which plan runs, at which difficulty, with which skips.
 
-import { api } from './api.js';
+import { api, revision } from './api.js';
 import { h, clear, button, icon, errorState, badge } from './dom.js';
 import { docEditor, field, select, textArea, toggle, segmented, chipToggles, setKey, pruneEmpty, section } from './docedit.js';
 import { profileOptions, DIFFICULTIES } from './planform.js';
@@ -110,8 +110,9 @@ export async function selectorPage(main) {
   });
   async function onSave() {
     const st = editor.state();
-    const r = await saveFlow({ file: 'selector.yaml', save: (msg) => api.saveSelector(st.yaml, msg) });
-    if (r) { doc.exists = true; editor.markSaved(st.yaml); }
+    const baseline = doc.exists ? doc.yaml : null;
+    const r = await saveFlow({ file: 'selector.yaml', save: async (msg) => api.saveSelector(st.yaml, msg, await revision(baseline)) });
+    if (r) { doc.exists = true; doc.yaml = st.yaml; editor.markSaved(st.yaml); }
   }
   clear(main).append(head, editor.el);
   return { dirty: () => editor.state().dirty };
