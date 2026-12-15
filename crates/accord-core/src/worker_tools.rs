@@ -102,6 +102,9 @@ pub const RECORD_CANDIDATE: ToolSpec = ToolSpec {
     purpose: "records the integrated candidate: the service commits anything uncommitted in the integration worktree and records its HEAD",
 };
 
+/// Shared reading instructions for the implementation and review handoff.
+pub const TASK_HANDOFF_GUIDANCE: &str = "Use job.input.task_handoff in accord_checkin for the captured sources. Read selected fields in inputs and the review submission in task_submission when present. For a large or changed source, call accord_record with history=true and match its id and rev. Check task_handoff_status for changed dependencies before submitting. Recheck job.input.answers, tickets, guidance and rulings at the current cursor.";
+
 /// verify → `evidence.record` (once per verified criterion; not terminal).
 pub const RECORD_EVIDENCE: ToolSpec = ToolSpec {
     name: "accord_record_evidence",

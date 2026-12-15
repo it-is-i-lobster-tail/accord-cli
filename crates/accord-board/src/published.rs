@@ -124,7 +124,7 @@ impl Board {
 
     /// The submission subject of a phase-scoped phase's accepted result (a
     /// record id), if it has one.
-    fn accepted_subject(&self, phase: &ResolvedPhase) -> Option<String> {
+    pub(crate) fn accepted_subject(&self, phase: &ResolvedPhase) -> Option<String> {
         if !self.phase_result_done(phase) {
             return None;
         }

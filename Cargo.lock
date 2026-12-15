@@ -161,6 +161,7 @@ dependencies = [
  "accord-config",
  "accord-core",
  "accord-engine",
+ "accord-mcp",
  "accord-plan",
  "accord-provider",
  "accord-store",

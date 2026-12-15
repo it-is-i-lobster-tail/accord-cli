@@ -25,6 +25,8 @@ pub(crate) struct JobContext<'a> {
     pub(crate) board: Board,
     /// implement, review.
     pub(crate) task: Option<Task>,
+    /// One resolution of the job's captured references and live guidance.
+    pub(crate) task_handoff: Option<accord_board::TaskHandoff>,
     /// challenge: the baseline judged; others: the current approved baseline.
     pub(crate) baseline: Option<Baseline>,
     /// plan_check.

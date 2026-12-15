@@ -9,8 +9,8 @@
 //!
 //! ```json
 //! {
-//!   "hang_kinds":         ["research"],  // block forever after check-in
-//!   "hang_after_submit":  ["design"],    // submit the result, then block forever
+//!   "hang_kinds":         ["research"],  // block after check-in until killed or sandbox removal
+//!   "hang_after_submit":  ["design"],    // submit first, then block until killed or sandbox removal
 //!   "ask_in":             "research",    // ask one user question (once per control dir)
 //!   "delay_ms":           0,             // sleep before acting
 //!   "dump_token":         false,         // write the attempt token to token-<kind>.txt
@@ -138,17 +138,20 @@ async fn call(c: &Client, tool: &str, args: Value) -> Value {
     }
 }
 
-async fn hang(ctl_dir: &Path, kind: &str) -> ! {
+async fn hang(ctl_dir: &Path, kind: &str) {
     let _ = std::fs::write(
         ctl_dir.join(format!("hung-{kind}.pid")),
         std::process::id().to_string(),
     );
-    loop {
-        tokio::time::sleep(Duration::from_secs(3600)).await;
+    // The daemon may die during a restart test. Keep blocking through
+    // recovery, even if another worker replaces the PID marker. Once the
+    // fixture is gone its cleanup code can no longer find this process.
+    while !matches!(ctl_dir.try_exists(), Ok(false)) {
+        tokio::time::sleep(Duration::from_secs(1)).await;
     }
 }
 
-#[tokio::main]
+#[tokio::main(flavor = "current_thread")]
 async fn main() {
     let mut raw = String::new();
     let _ = std::io::stdin().read_to_string(&mut raw);
@@ -203,7 +206,7 @@ async fn main() {
                 "implemented by fakeworker\n",
             );
         }
-        hang(&ctl_dir, &kind).await;
+        return hang(&ctl_dir, &kind).await;
     }
     if ctl.delay_ms > 0 {
         tokio::time::sleep(Duration::from_millis(ctl.delay_ms)).await;
@@ -511,7 +514,7 @@ async fn main() {
     }
 
     if ctl.hang_after_submit.contains(&kind) {
-        hang(&ctl_dir, &kind).await;
+        return hang(&ctl_dir, &kind).await;
     }
     println!(
         "{}",
@@ -545,4 +548,29 @@ fn concurrent_workers_append_whole_records() {
         .flat_map(|worker| (0..32).map(move |seq| (worker, seq)))
         .collect();
     assert_eq!(records, expected);
+}
+
+#[tokio::test]
+async fn hung_worker_waits_through_marker_changes_but_exits_with_its_sandbox() {
+    use tokio::time::timeout;
+
+    let dir = tempfile::tempdir().unwrap();
+    let ctl = dir.path().to_owned();
+    let blocked = hang(&ctl, "research");
+    tokio::pin!(blocked);
+    assert!(
+        timeout(Duration::from_millis(20), &mut blocked)
+            .await
+            .is_err()
+    );
+    std::fs::remove_file(ctl.join("hung-research.pid")).unwrap();
+    assert!(
+        timeout(Duration::from_millis(1100), &mut blocked)
+            .await
+            .is_err()
+    );
+    dir.close().unwrap();
+    timeout(Duration::from_secs(5), blocked)
+        .await
+        .expect("a worker must stop after the fixture disappears");
 }

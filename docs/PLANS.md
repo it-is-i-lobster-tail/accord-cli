@@ -317,6 +317,29 @@ phases:
 - Conditions elsewhere in the plan (`human.when`, below) can test output
   fields.
 
+### Implementation and review handoff
+
+New implementation and review jobs store a version 1 manifest in
+`job.input.task_handoff`. It records the phase, role, plan decision, skill
+revision, task and criterion revisions, upstream field paths, dependencies
+and observed commits. The launch prompt describes these sources briefly.
+`accord_checkin` returns the same manifest and the selected values in
+`inputs`. For a changed source, read the captured revision with
+`accord_record` and `history: true`.
+
+`task_handoff_status` lists changed dependencies, new fields, missing values
+and updates since the captured cursor. Answers, tickets, rulings and manager
+guidance refresh at check-in. A user override replaces the earlier answer
+and retains its provenance in the question history. A pending field holds up
+only the requesting job when the request blocks its result.
+
+The engine rejects verdicts on changed review inputs. The next eligible
+attempt receives refreshed references. A sibling task publishing into the
+same record leaves this review valid when its own submission is unchanged.
+For jobs queued before this manifest existed, `legacy: true` indicates that
+the engine reconstructed the other references from the current board. The
+original task revision and review commit still apply.
+
 ### Verification handoff pilot
 
 New verification jobs store a version 1 snapshot in
@@ -338,11 +361,11 @@ input. A running pre-pilot job continues with its original input. Skipped and
 custom phases still follow the plan's input rules. Objective text, answers
 and earlier phases' typed values remain live context outside this snapshot.
 
-In the two-criterion custom-phase regression fixture, compact job input grew
-from 460 to 1,067 bytes. The snapshot adds 607 bytes including its field name.
-Both criterion bodies resolve from current records at dispatch. The legacy
-job input alone held neither criterion's check level or required flag. These
-figures measure serialized job input only, excluding prompt and record bodies.
+The verifier prompt prints the snapshot once. New jobs take each criterion
+revision from its snapshot entry. The older `criterion_revisions` map is
+read only for jobs without a snapshot. Removing that map lowered the
+two-criterion regression fixture’s serialized job input from 1,067 bytes to
+991 bytes, including 607 bytes for the snapshot.
 
 ### Who a phase may talk to
 
@@ -595,8 +618,8 @@ the checker, or the service. A plan that asks for more is invalid.
   parks (`accord_park`, with what it has done): the attempt ends as
   *waiting*, costs no attempt budget, and the job resumes in the same
   session when the answer arrives. Other jobs of the objective run on.
-- If nothing blocks the result, the agent submits normally; a later answer
-  that contradicts what was submitted becomes a finding on that phase.
+- If nothing blocks the result, the agent submits normally. Check
+  [late answers](#late-answers) against the submitted work.
 
 **Operation**
 
@@ -676,6 +699,28 @@ consultations and the manager were built):
   Each escalation stays in the inbox for its own decision, including
   phase approvals, acceptance and interface requests.
 
+### Late answers
+
+Suppose a planner asks “Split export by format?” with `blocks: nothing`.
+The plan can reach its checker before the user answers. The answer is
+recorded, but Accord does not detect a contradiction, open a finding or
+rerun the planner automatically. Compare the decision with the submitted
+plan and report any conflict while the objective is active.
+
+- The owner or a full client can use `accord_report_finding`. For a design
+  conflict, run `accord finding open --objective ID --route interface --title "Export design conflicts with the answer"`.
+  Replace `ID` with the objective ID. The default severity is blocking.
+  A [repository viewer](ARCHITECTURE.md#bearer-permissions) can read the
+  answer within its checkout but cannot file the finding.
+- A manager with `guide` can call `accord_manager_guide` with
+  `{"phase":"design","text":"The baseline contradicts the brief.","finding":true}`.
+  Name a phase or a task. Without `finding: true` the call only sends guidance.
+
+The [planner fixture](../crates/accord-engine/tests/answers.rs) checks that
+the planner runs once. The [finding](../crates/accord-engine/tests/findings.rs)
+and [manager](../crates/accord-engine/tests/manager.rs) fixtures cover the
+two ways to flag a design conflict.
+
 ### Acceptance
 
 | value | the objective completes when |
@@ -700,6 +745,8 @@ Agents can never remove a criterion or accept an exception, in any plan.
 
 - An agent's Accord tools come from the phase kind and its role (author or
   checker) and cannot be widened by a plan.
+- The provider determines the [inherited environment](ARCHITECTURE.md#worker-environment).
+  For example, only Claude inherits `ANTHROPIC_API_KEY` from the service.
 - `tools` (agent level, plus phase level and `check.tools`) add provider
   tools: for Claude Code they are appended to the allowed-tools list; for
   Codex, which has no per-tool allowlist, they are stated in the prompt and

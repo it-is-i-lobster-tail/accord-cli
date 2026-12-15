@@ -49,6 +49,40 @@ pub(crate) fn ticket_rules(kind: JobKind, x: &crate::planned::PlanExtras) -> Str
 /// the manager's guidance: appended to every agent prompt.
 pub(crate) fn received(jc: &JobContext<'_>) -> String {
     let mut s = String::new();
+    if let Some(handoff) = &jc.task_handoff {
+        let live = &handoff.live;
+        let _ = writeln!(s, "\n## Live guidance (cursor {})\n", live["cursor"]);
+        for (key, label) in [
+            ("updates", "Changes since dispatch"),
+            ("additions", "Inputs supplied since dispatch"),
+            ("omissions", "Inputs still missing"),
+            ("decisions", "Current decisions"),
+            ("tickets", "Your requests (tickets)"),
+            ("rulings", "Rulings on this phase's disputes"),
+            ("guidance", "Guidance from the manager"),
+        ] {
+            let Some(items) = live[key].as_array().filter(|items| !items.is_empty()) else {
+                continue;
+            };
+            let _ = writeln!(s, "### {label}\n");
+            for item in items {
+                let _ = writeln!(s, "- {item}");
+                if key == "tickets"
+                    && item["answer"]["answered_by"] == "manager"
+                    && !jc.extras.questions_forbidden
+                {
+                    let _ = writeln!(
+                        s,
+                        "  For human review, call `{}` with `insist` set to {}.",
+                        tools::ASK_QUESTION.name,
+                        item["id"]
+                    );
+                }
+            }
+        }
+        resume_note(&mut s, jc);
+        return s;
+    }
     let b = &jc.board;
     let tickets = b.job_tickets(&jc.job.id);
     if !tickets.is_empty() {
@@ -81,14 +115,7 @@ pub(crate) fn received(jc: &JobContext<'_>) -> String {
             }
         }
     }
-    let parked = parked_progress(jc);
-    if !parked.is_empty() {
-        let _ = write!(
-            s,
-            "\n## Where you left off\n\nYou parked this job waiting for answers; they have arrived (above). \
-             What you had done: {parked}\nContinue from there.\n"
-        );
-    }
+    resume_note(&mut s, jc);
     let phase = jc
         .extras
         .phase
@@ -125,6 +152,17 @@ pub(crate) fn received(jc: &JobContext<'_>) -> String {
         }
     }
     s
+}
+
+fn resume_note(s: &mut String, jc: &JobContext<'_>) {
+    let parked = parked_progress(jc);
+    if !parked.is_empty() {
+        let _ = write!(
+            s,
+            "\n## Where you left off\n\nYou parked this job waiting for answers; they have arrived (above). \
+             What you had done: {parked}\nContinue from there.\n"
+        );
+    }
 }
 
 /// What the agent recorded when it parked its latest attempt (empty when

@@ -1183,7 +1183,21 @@ fn views_marshal() {
         for &name in ViewName::ALL {
             let mut v = b.view(name).to_value().expect("encode");
             assert_eq!(v["view"], name.as_str(), "{bname}/{name}");
-            // Only the two optional command observations may publish null.
+            // These legacy tasks have no diff tied to their base and head.
+            // Unknown files must remain distinct from a confirmed empty diff.
+            if name == ViewName::Overview
+                && let Some(tasks) = v
+                    .pointer_mut("/published/implement/tasks")
+                    .and_then(|tasks| tasks.as_object_mut())
+            {
+                for task in tasks.values_mut() {
+                    assert_eq!(
+                        task.as_object_mut().unwrap().remove("files"),
+                        Some(serde_json::Value::Null)
+                    );
+                }
+            }
+            // The two optional command observations can also publish null.
             if name == ViewName::Overview
                 && let Some(criteria) = v
                     .pointer_mut("/published/verify/criteria")
