@@ -501,7 +501,25 @@ fn active_worktree_round_trip_preserves_owned_history_index_and_selected_files()
     use accord_core::trust::grant;
     use accord_worktree::active::{Spec, capture, restore};
 
-    let f = new_repo();
+    use std::os::unix::fs::PermissionsExt;
+    let mut f = new_repo();
+    // Cross an object batch boundary with distinct unchanged blobs.
+    for n in 0..520 {
+        write(
+            &f.repo.path().join(format!("tree/{n}")),
+            &format!("base {n}"),
+        );
+    }
+    for n in 0..2 {
+        std::fs::write(
+            f.repo.path().join(format!("tree/large-{n}")),
+            vec![n; 8 * 1024 * 1024 + 1],
+        )
+        .unwrap();
+    }
+    run(f.repo.path(), &["add", "--", "tree"]);
+    run(f.repo.path(), &["commit", "-qm", "synthetic tree"]);
+    f.base = head_of(f.repo.path()).unwrap();
     let root = f._tmp.path();
     let target_repo = clone_before_task(&f);
     let source_home = root.join("source home");
@@ -521,8 +539,16 @@ fn active_worktree_round_trip_preserves_owned_history_index_and_selected_files()
     write(&source.join("a.txt"), "staged version\n");
     run(&source, &["add", "--", "a.txt"]);
     write(&source.join("a.txt"), "working version\n");
+    for n in 0..520 {
+        write(&source.join(format!("tree/{n}")), &format!("changed {n}"));
+    }
     let binary = [0, 1, 0xff, 0x80, 0, b'\n'];
     std::fs::write(source.join("raw data.bin"), binary).unwrap();
+    std::fs::set_permissions(
+        source.join("raw data.bin"),
+        std::fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
     write(&source.join("build/untracked.bin"), "ignored build output");
     let status = |dir: &Path| run(dir, &["status", "--porcelain", "--untracked-files=all"]);
     let original_status = status(&source);
@@ -582,6 +608,26 @@ fn active_worktree_round_trip_preserves_owned_history_index_and_selected_files()
         std::fs::read(restored.join("raw data.bin")).unwrap(),
         binary
     );
+    assert_eq!(
+        std::fs::metadata(restored.join("raw data.bin"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o755
+    );
+    for n in 0..520 {
+        assert_eq!(
+            read(&restored.join(format!("tree/{n}"))),
+            format!("changed {n}")
+        );
+    }
+    for n in 0..2 {
+        assert_eq!(
+            std::fs::read(restored.join(format!("tree/large-{n}"))).unwrap(),
+            vec![n; 8 * 1024 * 1024 + 1]
+        );
+    }
     assert!(!restored.join("build/untracked.bin").exists());
     assert_eq!(status(&restored), original_status);
     assert_eq!(main_state(&target), before);

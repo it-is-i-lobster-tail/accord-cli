@@ -2,7 +2,7 @@
 use super::*;
 use std::process::{Command, Stdio};
 
-pub(super) fn run(dir: &Path, args: &[&str], input: Option<&[u8]>) -> Result<Vec<u8>> {
+fn command(dir: &Path, args: &[&str]) -> Command {
     let mut cmd = Command::new("git");
     for (key, _) in std::env::vars_os() {
         if key.as_os_str().as_bytes().starts_with(b"GIT_") {
@@ -38,7 +38,15 @@ pub(super) fn run(dir: &Path, args: &[&str], input: Option<&[u8]>) -> Result<Vec
         .args(args)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    crate::git_output(cmd, args.iter().map(|s| s.to_string()).collect(), input)
+    cmd
+}
+
+pub(super) fn run(dir: &Path, args: &[&str], input: Option<&[u8]>) -> Result<Vec<u8>> {
+    crate::git_output(
+        command(dir, args),
+        args.iter().map(|s| s.to_string()).collect(),
+        input,
+    )
 }
 
 pub(super) fn string(dir: &Path, args: &[&str]) -> Result<String> {
@@ -149,17 +157,129 @@ pub(super) fn index(dir: &Path) -> Result<Index> {
     Ok(map)
 }
 
-pub(super) fn object(dir: &Path, kind: &str, id: &str) -> Result<Vec<u8>> {
-    oid(id)?;
-    let size = string(dir, &["cat-file", "-s", id])?
-        .parse::<u64>()
-        .map_err(|_| invalid("invalid object size"))?;
-    if size > MAX_FILE {
-        return Err(invalid(format!(
-            "object {id} exceeds the active-work file limit"
-        )));
+pub(super) enum ObjectFormat {
+    Sha1,
+    Sha256,
+}
+
+impl ObjectFormat {
+    pub(super) fn detect(dir: &Path) -> Result<Self> {
+        match string(dir, &["rev-parse", "--show-object-format"])?.as_str() {
+            "sha1" => Ok(Self::Sha1),
+            "sha256" => Ok(Self::Sha256),
+            _ => Err(invalid("unsupported Git object format")),
+        }
     }
-    run(dir, &["cat-file", kind, id], None)
+
+    pub(super) fn blob(&self, bytes: &[u8]) -> String {
+        use sha2::Digest;
+        let header = format!("blob {}\0", bytes.len());
+        match self {
+            Self::Sha1 => format!(
+                "{:x}",
+                sha1::Sha1::new()
+                    .chain_update(header)
+                    .chain_update(bytes)
+                    .finalize()
+            ),
+            Self::Sha256 => format!(
+                "{:x}",
+                sha2::Sha256::new()
+                    .chain_update(header)
+                    .chain_update(bytes)
+                    .finalize()
+            ),
+        }
+    }
+}
+
+// Check sizes first so a batch never buffers an entire checkout. Content
+// records are length-delimited; blobs and raw tree objects can contain NULs.
+pub(super) fn objects<'a>(
+    dir: &Path,
+    scratch: &Path,
+    ids: impl Iterator<Item = &'a str>,
+    mut consume: impl FnMut(&str, &str, &[u8]) -> Result<()>,
+) -> Result<()> {
+    let ids: Vec<_> = ids.collect();
+    for group in ids.chunks(512) {
+        for id in group {
+            oid(id)?;
+        }
+        let request = format!("{}\n", group.join("\n"));
+        let check = run(
+            dir,
+            &["cat-file", "--batch-check"],
+            Some(request.as_bytes()),
+        )?;
+        let mut lines = utf8(&check)?.lines();
+        let mut records = Vec::new();
+        for &id in group {
+            let line = lines
+                .next()
+                .ok_or_else(|| invalid("missing Git object header"))?;
+            let fields: Vec<_> = line.split(' ').collect();
+            let [actual, kind @ ("blob" | "tree" | "commit"), size] = fields.as_slice() else {
+                return Err(invalid(format!("missing or unsupported Git object {id}")));
+            };
+            let size: usize = size
+                .parse()
+                .map_err(|_| invalid("invalid Git object size"))?;
+            if *actual != id || size as u64 > MAX_FILE {
+                return Err(invalid(format!("unexpected or oversized Git object {id}")));
+            }
+            records.push((id, *kind, size, line));
+        }
+        if lines.next().is_some() {
+            return Err(invalid("unexpected Git object header"));
+        }
+        let mut pending = records.as_slice();
+        while !pending.is_empty() {
+            let mut size = 0;
+            let mut count = 0;
+            for record in pending {
+                if count > 0 && size + record.2 > 512 * 1024 * 1024 {
+                    break;
+                }
+                size += record.2;
+                count += 1;
+            }
+            let (batch, rest) = pending.split_at(count);
+            pending = rest;
+            let mut request = String::new();
+            for (id, ..) in batch {
+                request.push_str(id);
+                request.push('\n');
+            }
+            use std::io::{BufRead, BufReader, Seek};
+            let mut spool = tempfile::tempfile_in(scratch).map_err(io)?;
+            let args = ["cat-file", "--batch"];
+            let mut cmd = command(dir, &args);
+            cmd.stdout(spool.try_clone().map_err(io)?);
+            crate::git_output(cmd, args.map(String::from).into(), Some(request.as_bytes()))?;
+            spool.rewind().map_err(io)?;
+            let mut reader = BufReader::new(spool);
+            for &(id, kind, size, header) in batch {
+                let mut actual = vec![0; header.len() + 1];
+                reader.read_exact(&mut actual).map_err(io)?;
+                if actual.strip_suffix(b"\n") != Some(header.as_bytes()) {
+                    return Err(invalid("unexpected Git object header"));
+                }
+                let mut bytes = vec![0; size];
+                reader.read_exact(&mut bytes).map_err(io)?;
+                let mut delimiter = [0];
+                reader.read_exact(&mut delimiter).map_err(io)?;
+                if delimiter != *b"\n" {
+                    return Err(invalid("invalid Git object delimiter"));
+                }
+                consume(id, kind, &bytes)?;
+            }
+            if !reader.fill_buf().map_err(io)?.is_empty() {
+                return Err(invalid("unexpected Git object data"));
+            }
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn check_history(dir: &Path, spec: &Spec) -> Result<BTreeSet<String>> {

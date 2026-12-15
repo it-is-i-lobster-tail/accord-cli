@@ -1,19 +1,71 @@
 use super::*;
 
-fn import(dir: &Path, objdir: &Path, objects: &BTreeMap<String, String>) -> Result<()> {
+// Git's --stdin-paths accepts C-quoted pathnames. Octal escapes preserve
+// every filesystem byte, including newlines in the private staging path.
+fn import_paths(path: &Path, list: &mut Vec<u8>) -> Result<()> {
+    list.push(b'"');
+    for byte in path.as_os_str().as_bytes() {
+        write!(list, "\\{byte:03o}").map_err(io)?;
+    }
+    list.extend_from_slice(b"\"\n");
+    Ok(())
+}
+
+fn import(
+    dir: &Path,
+    scratch: &Path,
+    objdir: &Path,
+    objects: &BTreeMap<String, String>,
+) -> Result<()> {
+    let mut groups = BTreeMap::new();
     for (id, kind) in objects {
         git::oid(id)?;
         if !matches!(kind.as_str(), "blob" | "tree" | "commit") {
             return Err(invalid("unsupported recovery object type"));
         }
-        let bytes = read_regular(&objdir.join(id), MAX_FILE)?;
-        let hash = git::run(
-            dir,
-            &["hash-object", "-w", "-t", kind, "--stdin"],
-            Some(&bytes),
-        )?;
-        if git::utf8(&hash)?.trim_end() != id {
-            return Err(invalid(format!("Git object checksum mismatch for {id}")));
+        groups.entry(kind).or_insert_with(Vec::new).push(id);
+    }
+    for (kind, ids) in groups {
+        let mut pending = ids.as_slice();
+        while !pending.is_empty() {
+            let staging = tempfile::Builder::new()
+                .permissions(fs::Permissions::from_mode(0o700))
+                .tempdir_in(scratch)
+                .map_err(io)?;
+            let mut paths = Vec::new();
+            let mut staged_bytes = 0;
+            let mut count = 0;
+            for &id in pending.iter().take(512) {
+                let bytes = read_regular(&objdir.join(id), MAX_FILE)?;
+                let path = staging.path().join(id);
+                staged_bytes += bytes.len();
+                private_write(&path, &bytes)?;
+                import_paths(&path, &mut paths)?;
+                count += 1;
+                if staged_bytes >= 512 * 1024 * 1024 {
+                    break;
+                }
+            }
+            let (group, rest) = pending.split_at(count);
+            pending = rest;
+            let hashes = git::run(
+                dir,
+                &[
+                    "hash-object",
+                    "-w",
+                    "--no-filters",
+                    "-t",
+                    kind,
+                    "--stdin-paths",
+                ],
+                Some(&paths),
+            )?;
+            if !git::utf8(&hashes)?
+                .lines()
+                .eq(group.iter().map(|id| id.as_str()))
+            {
+                return Err(invalid("Git object checksum mismatch during batch import"));
+            }
         }
     }
     Ok(())
@@ -103,6 +155,7 @@ fn overlay(
 
 fn populate(
     dir: &Path,
+    scratch: &Path,
     index: &Index,
     files: &BTreeMap<String, Stage>,
     m: &Manifest,
@@ -125,22 +178,34 @@ fn populate(
     if git::index(dir)? != *index {
         return Err(invalid("restored index differs from the snapshot"));
     }
+    let mut paths = BTreeMap::new();
     for (name, s) in files {
-        let p = dir.join(name);
-        if let Some(parent) = p.parent() {
-            fs::create_dir_all(parent).map_err(io)?;
-        }
-        let bytes = git::object(dir, "blob", &s.id)?;
-        let mut f = fs::OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .mode(s.mode & 0o777)
-            .open(&p)
-            .map_err(io)?;
-        f.write_all(&bytes).map_err(io)?;
-        f.set_permissions(fs::Permissions::from_mode(s.mode & 0o777))
-            .map_err(io)?;
+        paths
+            .entry(s.id.as_str())
+            .or_insert_with(Vec::new)
+            .push((name, s.mode));
     }
+    git::objects(dir, scratch, paths.keys().copied(), |id, kind, bytes| {
+        if kind != "blob" {
+            return Err(invalid("working file requires a blob"));
+        }
+        for &(name, mode) in &paths[id] {
+            let p = dir.join(name);
+            if let Some(parent) = p.parent() {
+                fs::create_dir_all(parent).map_err(io)?;
+            }
+            let mut f = fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .mode(mode & 0o777)
+                .open(&p)
+                .map_err(io)?;
+            f.write_all(bytes).map_err(io)?;
+            f.set_permissions(fs::Permissions::from_mode(mode & 0o777))
+                .map_err(io)?;
+        }
+        Ok(())
+    })?;
     if let Some(msg) = &m.merge_message {
         let private = resolve_git_path(dir, "--absolute-git-dir")?;
         let heads = format!("{}\n", m.spec.merge_tips.join("\n"));
@@ -220,7 +285,10 @@ pub fn restore(
         }
     }
     // Keep quarantine on the verified local storage selected by the owner.
-    let quarantine = tempfile::tempdir_in(home).map_err(io)?;
+    let quarantine = tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir_in(home.canonicalize().map_err(io)?)
+        .map_err(io)?;
     let format = format!(
         "--object-format={}",
         git::string(&root, &["rev-parse", "--show-object-format"])?
@@ -239,13 +307,13 @@ pub fn restore(
         &quarantine.path().join("objects/info/alternates"),
         format!("{object_path}\n").as_bytes(),
     )?;
-    import(quarantine.path(), &objdir, &m.objects)?;
+    import(quarantine.path(), quarantine.path(), &objdir, &m.objects)?;
     let owned = git::check_history(quarantine.path(), spec)?;
     let head = git::tree(quarantine.path(), &spec.tip)?;
     let (index, files) = overlay(&head, &m, owned)?;
     // Import the verified bytes, checking the object IDs again on the way
     // into the target. Only the newly created branch and worktree are used.
-    import(&root, &objdir, &m.objects)?;
+    import(&root, quarantine.path(), &objdir, &m.objects)?;
     let path = git::strpath(worktree)?;
     if let Some(parent) = worktree.parent() {
         fs::create_dir_all(parent).map_err(io)?;
@@ -272,7 +340,7 @@ pub fn restore(
     }
     let result = trust::require_worktree(home, &root, worktree)
         .map_err(gate)
-        .and_then(|verified| populate(&verified, &index, &files, &m));
+        .and_then(|verified| populate(&verified, quarantine.path(), &index, &files, &m));
     if result.is_err()
         && git::run(&root, &["worktree", "remove", "--force", "--", path], None).is_ok()
     {

@@ -350,6 +350,7 @@ fn capture_into(dir: &Path, spec: &Spec, dest: &Path) -> Result<()> {
     private_dir(&objdir)?;
     let known: BTreeSet<_> = head.values().flatten().map(|s| s.id.as_str()).collect();
     let mut stored = owned;
+    let format = git::ObjectFormat::detect(dir)?;
     for name in names {
         let original = head.get(&name);
         let staged = index.get(&name);
@@ -369,13 +370,7 @@ fn capture_into(dir: &Path, spec: &Spec, dest: &Path) -> Result<()> {
             None
         };
         let current = if let Some((bytes, mode)) = data {
-            let hash = git::run(
-                dir,
-                &["hash-object", "--no-filters", "--stdin"],
-                Some(&bytes),
-            )?;
-            let id = git::utf8(&hash)?.trim_end().to_string();
-            git::oid(&id)?;
+            let id = format.blob(&bytes);
             if !known.contains(id.as_str()) && !manifest.objects.contains_key(&id) {
                 private_write(&objdir.join(&id), &bytes)?;
                 manifest.objects.insert(id.clone(), "blob".into());
@@ -388,17 +383,17 @@ fn capture_into(dir: &Path, spec: &Spec, dest: &Path) -> Result<()> {
             manifest.work.insert(name, current);
         }
     }
-    for id in stored {
-        if manifest.objects.contains_key(&id) {
-            continue;
-        }
-        let kind = git::string(dir, &["cat-file", "-t", &id])?;
-        if !matches!(kind.as_str(), "blob" | "commit" | "tree") {
-            return Err(invalid("unexpected owned Git object type"));
-        }
-        private_write(&objdir.join(&id), &git::object(dir, &kind, &id)?)?;
-        manifest.objects.insert(id, kind);
-    }
+    stored.retain(|id| !manifest.objects.contains_key(id));
+    git::objects(
+        dir,
+        dest,
+        stored.iter().map(String::as_str),
+        |id, kind, bytes| {
+            private_write(&objdir.join(id), bytes)?;
+            manifest.objects.insert(id.to_owned(), kind.to_owned());
+            Ok(())
+        },
+    )?;
     if git::string(dir, &["rev-parse", "HEAD"])? != spec.tip
         || git::string(dir, &["symbolic-ref", "HEAD"])? != branch
         || index != git::index(dir)?
