@@ -1,6 +1,6 @@
 //! Streamable HTTP transport on loopback with bearer authentication.
 
-use std::{io, net::SocketAddr, sync::Arc, time::Duration};
+use std::{future::IntoFuture, io, net::SocketAddr, sync::Arc, time::Duration};
 
 use axum::{
     Router,
@@ -40,7 +40,9 @@ pub struct HttpOptions {
     /// Reserved for embedded servers. The Accord daemon stays on loopback.
     pub allow_non_loopback: bool,
     /// After `shutdown` is cancelled, in-flight requests get this long to
-    /// finish before their responses are cut off (default 10s).
+    /// finish before their responses are cut off (default 10s). Connections
+    /// still open one second later are dropped, so a stalled client cannot
+    /// hold the server open.
     pub shutdown_grace: Duration,
     /// This service start's secret (`endpoint.json` `instance_key`). When
     /// set, `GET <path>/instance?nonce=<hex>` answers, without
@@ -48,6 +50,10 @@ pub struct HttpOptions {
     /// can check who listens at a URL before sending a token.
     pub instance_key: Option<String>,
 }
+
+/// After the grace period cut off in-flight responses, connections get this
+/// long to close before the server stops waiting for them.
+const SHUTDOWN_CLOSE_MARGIN: Duration = Duration::from_secs(1);
 
 /// Appended to the endpoint path for the instance proof route.
 pub const INSTANCE_ROUTE_SUFFIX: &str = "/instance";
@@ -74,7 +80,7 @@ pub struct BoundServer {
     /// `http://<local_addr><path>`, the URL to give clients.
     pub url: String,
     /// Completes after `shutdown` is cancelled and in-flight requests have
-    /// finished.
+    /// finished, or shortly after `shutdown_grace` if a connection stays open.
     pub join: JoinHandle<io::Result<()>>,
 }
 
@@ -243,20 +249,32 @@ pub async fn serve_http_with<B: ToolBackend>(
     let url = format!("http://{local_addr}{}", opts.path);
     let grace = opts.shutdown_grace;
     let join = tokio::spawn(async move {
+        let serve = axum::serve(listener, app)
+            .with_graceful_shutdown(shutdown.clone().cancelled_owned())
+            .into_future();
+        // axum's graceful shutdown waits for every open connection, and a
+        // connection that never finishes sending its request head is never
+        // idle. Without a deadline one stalled client keeps the server (and
+        // the daemon behind it) alive for as long as it holds the socket.
         let deadline = {
-            let shutdown = shutdown.clone();
             let rmcp_ct = rmcp_ct.clone();
-            tokio::spawn(async move {
+            async move {
                 shutdown.cancelled().await;
                 tokio::time::sleep(grace).await;
                 rmcp_ct.cancel();
-            })
+                tokio::time::sleep(SHUTDOWN_CLOSE_MARGIN).await;
+            }
         };
-        let result = axum::serve(listener, app)
-            .with_graceful_shutdown(shutdown.cancelled_owned())
-            .await;
+        let result = tokio::select! {
+            result = serve => result,
+            () = deadline => {
+                tracing::warn!(
+                    "connections still open after the shutdown grace period; no longer waiting for them"
+                );
+                Ok(())
+            }
+        };
         rmcp_ct.cancel();
-        deadline.abort();
         result
     });
     Ok(BoundServer {
