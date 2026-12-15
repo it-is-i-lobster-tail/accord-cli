@@ -1270,6 +1270,21 @@ fn integrate(jc: &JobContext<'_>) -> String {
         );
     }
     b.task(&text);
+    if let Some(rejection) = jc
+        .job
+        .input
+        .as_ref()
+        .and_then(|input| input.get("rejection"))
+        && let (Some(candidate), Some(feedback)) = (
+            rejection["candidate_id"].as_str(),
+            rejection["feedback"].as_str(),
+        )
+    {
+        b.section("User rejection");
+        b.line(format!(
+            "Address the user's feedback on candidate {candidate}: {feedback}"
+        ));
+    }
     b.objective(jc);
     b.section("Approved tasks and commits (dependency order)");
     for tc in &ws.approved {

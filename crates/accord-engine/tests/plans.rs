@@ -666,6 +666,46 @@ fn human_approve_gate() {
     }
 }
 
+#[test]
+fn integration_retry_carries_only_its_rejected_candidates_feedback() {
+    let mut h = Harness::new("integration_retry_guidance");
+    h.add_plan(
+        "gated",
+        "version: 1
+name: gated
+acceptance: none
+agents: {worker: {profile: claude}}
+phases:
+  - {id: implement, kind: implement, agent: worker}
+  - {id: assemble, kind: integrate, agent: worker, human: {approve: true}}
+",
+    );
+    h.create_with(vec![], Some("gated"), None, None).unwrap();
+    for feedback in [
+        "preserve the offline manifest",
+        "rebuild the translation catalog",
+    ] {
+        h.run_all();
+        let question = &h.open_questions()[0];
+        let candidate = h.board().current_candidate().unwrap().rec.id.clone();
+        h.answer(
+            &question.rec.id,
+            Answer {
+                option_key: accord_board::OPT_REJECT.into(),
+                text: feedback.into(),
+                ..Default::default()
+            },
+        );
+        let jobs = h.queued();
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].kind, JobKind::Integrate);
+        assert_eq!(
+            job_input(&jobs[0])["rejection"],
+            serde_json::json!({"candidate_id": candidate, "feedback": feedback})
+        );
+    }
+}
+
 // ---------------------------------------------------------------- selection
 
 const SELECTOR_AGENT: &str = "version: 1

@@ -1081,7 +1081,7 @@ fn instructions(kind: JobKind) -> &'static str {
             "You are the reviewer of task job.subject_id. Review its candidate commit (your checkout is disposable) against the task, the design and the criteria; build and run the tests. Approve or challenge it with accord_submit_verdict; report problems outside the task with accord_report_finding."
         }
         JobKind::Integrate => {
-            "You are the integrator. Merge every approved task commit (job.input.tasks) into the integration worktree, resolve conflicts, build and test, then call accord_record_candidate with the build command and result."
+            "You are the integrator. Address the user's feedback on the rejected candidate when job.input.rejection is present. Merge every approved task commit (job.input.tasks) into the integration worktree, resolve conflicts, build and test, then call accord_record_candidate with the build command and result."
         }
         JobKind::Verify => {
             "You are the tester. For every criterion in job.input.criteria, check it against the candidate (job.subject_id) in your fresh worktree and call accord_record_evidence (pass or fail, with the procedure). Then call accord_complete_verification."
