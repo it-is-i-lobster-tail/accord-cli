@@ -229,39 +229,6 @@ pub struct Loaded {
     pub problems: Vec<FileProblems>,
 }
 
-/// Removes the `*.lock` files git leaves behind when killed (`index.lock`,
-/// `HEAD.lock`, ref locks, ...) directly in `git_dir` and under its `refs/`
-/// (regular files only, no symbolic links followed; Accord's own lock
-/// file is kept). Called with the repository lock held.
-fn remove_stale_git_locks(git_dir: &Path) {
-    fn visit(dir: &Path, recurse: bool) {
-        let Ok(entries) = fs::read_dir(dir) else {
-            return;
-        };
-        for e in entries.flatten() {
-            let Ok(ft) = e.file_type() else { continue };
-            let path = e.path();
-            if ft.is_dir() && recurse {
-                visit(&path, true);
-            } else if ft.is_file()
-                && e.file_name() != LOCK_FILE
-                && path.extension().is_some_and(|x| x == "lock")
-            {
-                match fs::remove_file(&path) {
-                    Ok(()) => {
-                        tracing::warn!(path = %path.display(), "configuration repository: removed a stale git lock file")
-                    }
-                    Err(err) => {
-                        tracing::warn!(path = %path.display(), error = %err, "configuration repository: cannot remove a stale git lock file")
-                    }
-                }
-            }
-        }
-    }
-    visit(git_dir, false);
-    visit(&git_dir.join("refs"), true);
-}
-
 /// Per-repository locks, so concurrent operations in one process
 /// serialise.
 static LOCKS: LazyLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> =
@@ -269,7 +236,6 @@ static LOCKS: LazyLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> =
 
 struct Inner {
     root: PathBuf,
-    git: Git,
     config: RwLock<accord_core::Config>,
     clock: Arc<dyn Clock>,
     lock: Arc<Mutex<()>>,
@@ -278,6 +244,7 @@ struct Inner {
 /// The configuration repository `<data>/config`. Cheap to clone.
 #[derive(Clone)]
 pub struct ConfigRepo {
+    git: Git,
     inner: Arc<Inner>,
 }
 
@@ -292,7 +259,78 @@ impl std::fmt::Debug for ConfigRepo {
 /// Held while an operation runs: the process mutex and the file lock.
 pub(crate) struct Guard<'a> {
     _mutex: MutexGuard<'a, ()>,
-    _file: Option<fs::File>,
+    _file: fs::File,
+}
+
+/// Prepare changes using an isolated index. Take Git's real index lock only
+/// to validate the original index and publish the prepared commit.
+struct IndexTransaction {
+    repo: ConfigRepo,
+    original: Option<Vec<u8>>,
+    dir: tempfile::TempDir,
+}
+
+fn index_bytes(path: &Path) -> Result<Option<Vec<u8>>> {
+    match fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(fsutil::io_error(path, &e)),
+    }
+}
+
+impl IndexTransaction {
+    fn begin(repo: &ConfigRepo) -> Result<Self> {
+        let git = repo.root().join(".git");
+        let lock = git.join("index.lock");
+        if lock.try_exists().map_err(|e| fsutil::io_error(&lock, &e))? {
+            return Err(Error::conflict(format!(
+                "configuration repository: {} exists",
+                lock.display()
+            )));
+        }
+        let dir = tempfile::tempdir_in(&git).map_err(|e| fsutil::io_error(&git, &e))?;
+        let index = dir.path().join("index");
+        let original = index_bytes(&git.join("index"))?;
+        if let Some(bytes) = &original {
+            fs::write(&index, bytes).map_err(|e| fsutil::io_error(&index, &e))?;
+        }
+        let mut repo = repo.clone();
+        repo.git.index = Some(index);
+        Ok(Self {
+            repo,
+            original,
+            dir,
+        })
+    }
+
+    fn commit(&self, message: &str) -> Result<String> {
+        self.publish(|| self.repo.git_commit(message))
+    }
+
+    fn publish<T>(&self, finish: impl FnOnce() -> Result<T>) -> Result<T> {
+        let git = self.repo.root().join(".git");
+        let index = git.join("index");
+        let lock = git.join("index.lock");
+        // No random suffix: create_new reserves Git's actual lock name.
+        let mut held = tempfile::Builder::new()
+            .prefix("index.lock")
+            .rand_bytes(0)
+            .tempfile_in(&git)
+            .map_err(|e| fsutil::io_error(&lock, &e))?;
+        if index_bytes(&index)? != self.original {
+            return Err(Error::conflict(
+                "configuration repository index changed during write",
+            ));
+        }
+        let source = self.dir.path().join("index");
+        let mut prepared = fs::File::open(&source).map_err(|e| fsutil::io_error(&source, &e))?;
+        std::io::copy(&mut prepared, held.as_file_mut())
+            .map_err(|e| fsutil::io_error(&lock, &e))?;
+        let result = finish()?;
+        held.persist(&index)
+            .map_err(|e| fsutil::io_error(&index, &e.error))?;
+        Ok(result)
+    }
 }
 
 impl ConfigRepo {
@@ -319,8 +357,8 @@ impl ConfigRepo {
             map.entry(root.clone()).or_default().clone()
         };
         let repo = ConfigRepo {
+            git: Git::new(root.clone()),
             inner: Arc::new(Inner {
-                git: Git::new(root.clone()),
                 root,
                 config: RwLock::new(config.clone()),
                 clock,
@@ -328,11 +366,9 @@ impl ConfigRepo {
             }),
         };
         {
-            let _m = repo
-                .inner
-                .lock
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
+            let git_dir = repo.root().join(".git");
+            fsutil::create_private_dir(&git_dir).map_err(|e| fsutil::io_error(&git_dir, &e))?;
+            let _guard = repo.guard()?;
             repo.initialise()?;
         }
         Ok(repo)
@@ -363,19 +399,18 @@ impl ConfigRepo {
     }
 
     pub(crate) fn git(&self) -> &Git {
-        &self.inner.git
+        &self.git
     }
 
     fn initialise(&self) -> Result<()> {
         let root = &self.inner.root;
         let git_dir = root.join(".git");
-        if !git_dir.exists() {
+        if !git_dir
+            .join("HEAD")
+            .try_exists()
+            .map_err(|e| fsutil::io_error(&git_dir, &e))?
+        {
             self.git().init()?;
-        } else if !git_dir.is_dir() {
-            return Err(Error::internal(format!(
-                "configuration repository: {} is not a directory",
-                git_dir.display()
-            )));
         }
         fsutil::make_private(&git_dir, true).map_err(|e| fsutil::io_error(&git_dir, &e))?;
         if self.head_opt()?.is_some() {
@@ -395,14 +430,15 @@ impl ConfigRepo {
                 .map_err(|e| fsutil::io_error(&gi, &e))?;
         }
         fsutil::privatise_tree(root).map_err(|e| fsutil::io_error(root, &e))?;
-        self.git().run(&["add", "-A"])?;
+        let tx = IndexTransaction::begin(self)?;
+        tx.repo.git().run(&["add", "-A"])?;
         let msg = format!("Initialise the configuration repository\n\n{ACTOR_TRAILER}: accord\n");
-        self.git_commit(&msg)?;
+        tx.commit(&msg)?;
         Ok(())
     }
 
     /// Takes the repository lock.
-    pub(crate) fn guard(&self) -> Guard<'_> {
+    pub(crate) fn guard(&self) -> Result<Guard<'_>> {
         let m = self
             .inner
             .lock
@@ -414,19 +450,12 @@ impl ConfigRepo {
             .truncate(false)
             .write(true)
             .open(&path)
-            .ok()
-            .and_then(|f| f.lock().ok().map(|()| f));
-        if file.is_none() {
-            tracing::warn!(path = %path.display(), "configuration repository: no file lock; serialising within this process only");
-        } else {
-            // Every Accord git command runs under this lock, so a git lock
-            // file present now was left by a killed git.
-            remove_stale_git_locks(&self.inner.root.join(".git"));
-        }
-        Guard {
+            .map_err(|e| fsutil::io_error(&path, &e))?;
+        file.lock().map_err(|e| fsutil::io_error(&path, &e))?;
+        Ok(Guard {
             _mutex: m,
             _file: file,
-        }
+        })
     }
 
     /// The HEAD commit id, `None` before the first commit.
@@ -444,7 +473,7 @@ impl ConfigRepo {
 
     /// The HEAD commit id.
     pub fn head(&self) -> Result<String> {
-        let _g = self.guard();
+        let _g = self.guard()?;
         self.head_locked()
     }
 
@@ -484,10 +513,18 @@ impl ConfigRepo {
         self.head_locked()
     }
 
-    /// Stages everything (or `paths`) and lists the staged files.
-    pub(crate) fn stage(&self, paths: Option<&[String]>) -> Result<Vec<String>> {
+    /// Stages everything (or just `paths`).
+    pub(crate) fn stage(&self, paths: Option<&[String]>) -> Result<()> {
         let mut add: Vec<&str> = vec!["add", "-A", "--"];
-        let mut diff: Vec<&str> = vec![
+        if let Some(p) = paths {
+            add.extend(p.iter().map(String::as_str));
+        }
+        self.git().run(&add)?;
+        Ok(())
+    }
+
+    fn staged_files(&self, paths: Option<&[String]>) -> Result<Vec<String>> {
+        let mut diff = vec![
             "diff",
             "--cached",
             "--name-only",
@@ -496,10 +533,8 @@ impl ConfigRepo {
             "--",
         ];
         if let Some(p) = paths {
-            add.extend(p.iter().map(String::as_str));
             diff.extend(p.iter().map(String::as_str));
         }
-        self.git().run(&add)?;
         let out = self.git().run(&diff)?;
         Ok(out
             .split('\0')
@@ -513,13 +548,19 @@ impl ConfigRepo {
     /// the problems of what was committed. `None` when the tree was clean.
     /// Every other operation does this first.
     pub fn sync(&self) -> Result<Option<SyncReport>> {
-        let _g = self.guard();
+        let _g = self.guard()?;
         self.sync_locked()
     }
 
     pub(crate) fn sync_locked(&self) -> Result<Option<SyncReport>> {
-        let files = self.stage(None)?;
+        let tx = IndexTransaction::begin(self)?;
+        tx.repo.stage(None)?;
+        let files = tx.repo.staged_files(None)?;
         if files.is_empty() {
+            // Even with a clean work tree, add can unstage outside index edits.
+            if index_bytes(&tx.dir.path().join("index"))? != tx.original {
+                tx.publish(|| Ok(()))?;
+            }
             return Ok(None);
         }
         fsutil::privatise_tree(&self.inner.root)
@@ -529,7 +570,7 @@ impl ConfigRepo {
         if files.len() > shown.len() {
             subject.push_str(&format!(" and {} more", files.len() - shown.len()));
         }
-        let commit = self.git_commit(&format!("{subject}\n\n{ACTOR_TRAILER}: outside\n"))?;
+        let commit = tx.commit(&format!("{subject}\n\n{ACTOR_TRAILER}: outside\n"))?;
         let state = self.read_state()?;
         let problems = state.evaluate(&self.config()).affected(&files, &state);
         if !problems.is_empty() {
@@ -554,7 +595,7 @@ impl ConfigRepo {
     /// The configuration as of now (after [`ConfigRepo::sync`]) and the
     /// HEAD commit it was read at, for planning an objective.
     pub fn loaded(&self) -> Result<Loaded> {
-        let _g = self.guard();
+        let _g = self.guard()?;
         self.sync_locked()?;
         let state = self.read_state()?;
         let ev = state.evaluate(&self.config());
