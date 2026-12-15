@@ -658,7 +658,14 @@ impl Board {
                 };
             }
             ObjectiveState::Paused => {
-                return "Paused by you; resume the objective to continue.".to_owned();
+                // Accord pauses objectives too (their repository lost its
+                // trust grant or changed identity): say why, not "by you".
+                let reason = self.obj.status_reason.trim().trim_end_matches('.');
+                return if reason.is_empty() || reason == crate::PAUSED_BY_USER {
+                    "Paused by you; resume the objective to continue.".to_owned()
+                } else {
+                    format!("Paused: {reason}. Resume the objective to continue.")
+                };
             }
             ObjectiveState::Failed => {
                 return format!(
