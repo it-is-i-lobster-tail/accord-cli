@@ -128,7 +128,7 @@ impl Board {
         if phase.is_document() {
             return self
                 .output_for_phase(&phase.id)
-                .and_then(|o| o.data.data.clone())
+                .and_then(|o| o.data.custom_data())
                 .unwrap_or_else(|| json!({}));
         }
         p.and_then(|p| p.data.submitted.get(&subject))
@@ -245,20 +245,20 @@ impl Board {
                 out.insert(TASKS_KEY.into(), Value::Object(tasks));
             }
         } else if phase.kind.builtin() != Some(PhaseKind::Integrate) {
-            if phase.is_document()
-                && done
-                && let Some(o) = self.output_for_phase(&phase.id)
-            {
-                out.insert("title".into(), json!(o.data.title));
-                out.insert("summary".into(), json!(o.data.summary));
-                out.insert("body".into(), json!(o.data.body));
-            }
             merge(&mut out, Some(&declared));
         }
         if let Some(p) = p {
             for (k, v) in &p.data.supplied {
                 out.insert(k.clone(), v.clone());
             }
+        }
+        if phase.is_document()
+            && done
+            && let Some(o) = self.output_for_phase(&phase.id)
+        {
+            out.insert("title".into(), json!(o.data.title));
+            out.insert("summary".into(), json!(o.data.summary));
+            out.insert("body".into(), json!(o.data.body));
         }
         Value::Object(out)
     }
