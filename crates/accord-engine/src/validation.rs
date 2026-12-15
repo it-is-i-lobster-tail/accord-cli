@@ -340,7 +340,7 @@ pub struct PlanDecision {
 /// `plan.propose`: requires a current approved baseline and no approved
 /// current plan; every active required criterion covered; deps acyclic and
 /// within the plan. Earlier tasks with the same key and content are carried
-/// over; the other live non-corrective tasks are cancelled.
+/// over; the other live non-corrective planning tasks are cancelled.
 pub fn plan_propose(b: &Board, p: &PlanPropose) -> Result<PlanDecision> {
     let ab = b.approved_baseline();
     if ab.is_none() && b.binds_baseline() {
@@ -420,14 +420,14 @@ pub fn plan_propose(b: &Board, p: &PlanPropose) -> Result<PlanDecision> {
         }
     }
     let round = b.latest_plan().map_or(1, |lp| lp.data.round + 1);
-    // Carry-over candidates: the newest live non-corrective task per planner key.
+    let mut used_keys: BTreeSet<String> = b.tasks().iter().map(|t| t.rec.key.clone()).collect();
+    let planning_tasks: Vec<_> = b
+        .work_tasks()
+        .into_iter()
+        .filter(|t| t.data.corrects_finding.is_empty())
+        .collect();
     let mut existing: HashMap<String, &accord_board::Task> = HashMap::new();
-    let mut used_keys: BTreeSet<String> = BTreeSet::new();
-    for t in b.tasks() {
-        used_keys.insert(t.rec.key.clone());
-        if t.state == TaskState::Cancelled || !t.data.corrects_finding.is_empty() {
-            continue;
-        }
+    for &t in &planning_tasks {
         existing.insert(plan_key(&t.rec.key).to_owned(), t);
     }
     let mut id_by_key: HashMap<String, String> = HashMap::new();
@@ -483,10 +483,9 @@ pub fn plan_propose(b: &Board, p: &PlanPropose) -> Result<PlanDecision> {
             },
         ));
     }
-    let cancel = b
-        .live_tasks()
+    let cancel = planning_tasks
         .into_iter()
-        .filter(|t| t.data.corrects_finding.is_empty() && !kept.contains(&t.rec.id))
+        .filter(|t| !kept.contains(&t.rec.id))
         .map(|t| t.rec.id.clone())
         .collect();
     Ok(PlanDecision {
