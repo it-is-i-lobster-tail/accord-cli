@@ -1519,3 +1519,39 @@ fn stored_context_cannot_hide_or_answer_distinct_decisions() {
     assert_eq!(propagated.len(), 1);
     assert_eq!(propagated[0].rec.id, "duplicate");
 }
+
+#[test]
+fn context_replacements_keep_open_duplicates_reachable() {
+    let mut f = Fx::new();
+    for id in ["a", "b", "c"] {
+        f.question(id, &[]);
+        f.rec(id).data["title"] = json!("Which separator?");
+    }
+    let note = |f: &mut Fx, id, target, merges: &[&str]| {
+        f.put(
+            Kind::ManagerNote,
+            id,
+            "",
+            "recorded",
+            json!({"kind":"context","target":target,"merges":merges}),
+        );
+    };
+    note(&mut f, "n1", "a", &["b"]);
+    note(&mut f, "n2", "b", &["c"]);
+    let board = f.board();
+    assert!(board.merge_would_cycle("c", &["a".into()]));
+    note(&mut f, "legacy_cycle", "c", &["a"]);
+    let board = f.board();
+    assert_eq!(board.inbox().len(), 1);
+    assert_eq!(board.inbox()[0].1.merged, ["b", "c"]);
+    assert_eq!(board.merged_open("a").len(), 2);
+    note(&mut f, "n4", "a", &["c", "c"]);
+    assert_eq!(f.board().merged_into("c").as_deref(), Some("a"));
+    note(&mut f, "n5", "a", &[]);
+    assert_eq!(f.board().inbox().len(), 3);
+    note(&mut f, "n6", "b", &["c"]);
+    f.rec("b").state = "answered".into();
+    assert_eq!(f.board().inbox().len(), 2);
+    f.rec("b").state = "open".into();
+    assert_eq!(f.board().merged_into("c").as_deref(), Some("b"));
+}

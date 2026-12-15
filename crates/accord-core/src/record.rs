@@ -1648,6 +1648,9 @@ string_enum! {
 /// Something the manager said or did.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct ManagerNote {
+    /// Objective-wide creation order for context edits. Older records use record order.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_sequence: Option<u64>,
     /// The ability used (empty: the thin role, e.g. a reply).
     #[serde(default)]
     pub ability: String,
