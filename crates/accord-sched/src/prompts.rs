@@ -837,6 +837,7 @@ impl P {
                 .unwrap_or_default();
             let pending = a.supply_pending(&jc.board);
             let mut line = match a.outcome.as_str() {
+                "superseded" => continue,
                 "" => format!("- {}: {target} — waiting for the user", q.rec.id),
                 "added" | "saved" => {
                     let mut l = format!("- {}: {target} — added to the plan", q.rec.id);
