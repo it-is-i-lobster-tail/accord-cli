@@ -343,6 +343,7 @@ impl Wtx<'_, '_> {
             file: None,
             file_note: String::new(),
             supplier_finished: false,
+            source_revision: Vec::new(),
             outcome: String::new(),
             commit: String::new(),
             supplied: false,
@@ -469,10 +470,13 @@ impl Wtx<'_, '_> {
                 );
             }
         }
-        if let InterfaceRequest::Field { from_phase, .. } = &req {
-            ask.supplier_finished = plan
+        if let InterfaceRequest::Field {
+            from_phase, name, ..
+        } = &req
+        {
+            ask.supplier_finished = amended
                 .phase_by_id(from_phase)
-                .is_some_and(|s| b.phase_result_done(s));
+                .is_some_and(|s| b.can_supply(s, name));
         }
         self.raise_interface_question(&b, &a, &phase, ask, used + 1, ticket)
     }
@@ -602,15 +606,14 @@ impl Wtx<'_, '_> {
                 // Whether the supplier still has to run is decided now: a
                 // phase reopened since the request publishes the field as
                 // part of its result instead of in a supply job.
-                if let Some((from, _)) = ask.field_target() {
-                    let b = self.board()?;
-                    ask.supplier_finished = b
-                        .plan()
-                        .and_then(|pl| pl.phase_by_id(from))
-                        .is_some_and(|s| b.phase_result_done(s));
-                }
                 let mut plan: ResolvedPlan = serde_json::from_value(ask.resolved.clone())
                     .map_err(|e| Error::internal(format!("interface request {qid}: {e}")))?;
+                if let Some((from, name)) = ask.field_target() {
+                    let b = self.board()?;
+                    let phase = plan.phase_by_id(from).filter(|s| b.can_supply(s, name));
+                    ask.source_revision = phase.map(|s| b.supply_revision(s)).unwrap_or_default();
+                    ask.supplier_finished = !ask.source_revision.is_empty();
+                }
                 plan.source = SelectionSource::User;
                 let (_, od) = self.objective()?;
                 if ask.base_decision.is_empty()
@@ -786,6 +789,17 @@ impl Wtx<'_, '_> {
                 "phase {phase_id} no longer declares field {name:?}"
             )));
         };
+        let revision = b.supply_revision(&phase);
+        let owed = b.interface_asks().into_iter().any(|(q, ask)| {
+            q.rec.id == qid
+                && ask.field_target() == Some((phase_id.as_str(), name.as_str()))
+                && ask.supply_pending(&b)
+        });
+        if !owed || input["source_revision"] != json!(revision) {
+            return Err(Error::gate(
+                "the accepted result no longer needs this field",
+            ));
+        }
         let problems = validate_value(&spec, &p.value, &name);
         if !problems.is_empty() {
             return Err(validation_error(
@@ -799,6 +813,10 @@ impl Wtx<'_, '_> {
         )?;
         let value = p.value.clone();
         self.store_published(&phase_id, |d| {
+            if d.supplied_revision != revision {
+                d.supplied.clear();
+                d.supplied_revision = revision;
+            }
             d.supplied.insert(name.clone(), value);
         })?;
         // Mark the request supplied: the asker's job runs again.
@@ -930,13 +948,13 @@ fn build_request(p: &RequestOp, asker: &str) -> Result<InterfaceRequest> {
 pub(crate) fn supply_pending_for(b: &Board, phase_id: &str) -> bool {
     b.interface_asks()
         .iter()
-        .any(|(_, a)| a.asker_phase == phase_id && a.supply_pending())
+        .any(|(_, a)| a.asker_phase == phase_id && a.supply_pending(b))
 }
 
 /// Keep the agreed interface while its consumer still needs to run, including
 /// fields that a reopened supplier publishes through its normal result.
 fn field_still_needed(b: &Board, ask: &InterfaceAsk) -> bool {
-    ask.supply_pending()
+    ask.supply_pending(b)
         || (ask.field_target().is_some()
             && matches!(ask.outcome.as_str(), OUT_ADDED | OUT_SAVED)
             && b.plan()

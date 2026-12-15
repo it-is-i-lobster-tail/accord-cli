@@ -658,6 +658,10 @@ fn old_human_approve_true_still_gates() {
 
 /// threats (finished, no `api_url`) → notes (the asker) → implement → verify.
 fn ask_setup(name: &str, max: Option<u32>) -> (Harness, Job) {
+    ask_setup_inputs(name, max, "")
+}
+
+fn ask_setup_inputs(name: &str, max: Option<u32>, inputs: &str) -> (Harness, Job) {
     let mut h = Harness::new(name);
     let limit = max
         .map(|m| format!("    max_interface_requests: {m}\n"))
@@ -665,7 +669,7 @@ fn ask_setup(name: &str, max: Option<u32>) -> (Harness, Job) {
     typed_plan(
         &mut h,
         "asks",
-        &format!("{THREATS}{NOTES}{limit}{IMPLEMENT}{VERIFY}"),
+        &format!("{THREATS}{NOTES}{inputs}{limit}{IMPLEMENT}{VERIFY}"),
     );
     h.on.insert(
         JobKind::Custom,
@@ -747,6 +751,44 @@ fn already_available_returns_the_path() {
     assert_eq!(d["kind"], "already_available");
     assert_eq!(d["path"], "inputs.threats.risk_level");
     assert!(interface_questions(&h).is_empty());
+}
+
+#[test]
+fn input_only_amendment_reuses_the_approved_value() {
+    let (mut h, j) = ask_setup_inputs("typed_input_only", None, "    inputs: [objective]\n");
+    let (c, r) = report_in(
+        &mut h,
+        &j,
+        vec![request(
+            "field",
+            "threats",
+            "risk_level",
+            json!({"type":"enum","values":["low","medium","high"]}),
+        )],
+    );
+    r.expect("request accepted");
+    h.finish(&c, accord_engine::OutcomeKind::Succeeded, "", "");
+    h.answer(&interface_questions(&h)[0].rec.id, answer_key("add"));
+    assert!(!kinds_of(&h).contains(&JobKind::Supply));
+    let b = h.board();
+    let notes = b.plan().unwrap().phase_by_id("notes");
+    assert_eq!(
+        b.job_inputs(notes, false).value["threats"]["risk_level"],
+        "low"
+    );
+}
+
+#[test]
+fn reopened_result_retires_the_supplement() {
+    let (mut h, j) = ask_setup("typed_retire_supply", None);
+    let qid = raise(&mut h, &j);
+    h.answer(&qid, answer_key("add"));
+    let supply = h.queued()[0].clone();
+    h.run_job(&supply).expect("supply");
+    reopen_threats(&mut h);
+    let b = h.board();
+    let threats = b.plan().unwrap().phase_by_id("threats").unwrap();
+    assert_eq!(b.published_field(threats, "api_url"), None);
 }
 
 /// Raises the `api_url` request from the notes author and finishes the
@@ -1353,4 +1395,121 @@ fn verification_requires_valid_outputs_before_conditional_approval() {
         }
         assert_eq!(h.obj_state().0, ObjectiveState::Completed);
     }
+}
+
+#[test]
+fn reviewer_approved_values_beat_late_values() {
+    let (mut h, j) = ask_setup("review13_precedence", None);
+    let qid = raise(&mut h, &j);
+    h.answer(&qid, answer_key("add"));
+    h.run_job(&h.queued()[0].clone()).expect("supply");
+    let p = h.board().published_for("threats").unwrap().rec.clone();
+    h.store
+        .write::<_, accord_store::StoreError, _>(|tx| {
+            let mut data = p.data.clone();
+            data["supplied"]["risk_level"] = json!("high");
+            data["supplied"]["title"] = json!("incorrect title");
+            tx.update_record(&p.id, Some(p.rev), "", Some(&data), "test", "review13")?;
+            Ok(())
+        })
+        .expect("inject conflicting supplement");
+
+    let b = h.board();
+    let phase = b.plan().unwrap().phase_by_id("threats").unwrap();
+    assert_eq!(b.published_field(phase, "risk_level"), Some(json!("low")));
+    assert_ne!(
+        b.published_field(phase, "title"),
+        Some(json!("incorrect title"))
+    );
+    assert_eq!(
+        b.published_field(phase, "api_url"),
+        Some(json!("https://example.com/x"))
+    );
+}
+
+#[test]
+fn reviewer_task_resubmission_with_same_commit_retires_supplement() {
+    let mut h = Harness::new("review13_task_revision");
+    let implement = format!("{IMPLEMENT}      tracker: {{type: url, required: false}}\n");
+    typed_plan(
+        &mut h,
+        "asks",
+        &format!("{implement}{NOTES}    inputs: [objective]\n{VERIFY}"),
+    );
+    h.on.insert(
+        JobKind::Implement,
+        implement_data(json!({"migration_needed": false})),
+    );
+    h.create_with(vec![], Some("asks"), None, None)
+        .expect("create");
+    let j = h.run_until(JobKind::Custom);
+    let (c, r) = report_in(
+        &mut h,
+        &j,
+        vec![request("field", "implement", "tracker", url_field())],
+    );
+    r.expect("request");
+    h.finish(&c, accord_engine::OutcomeKind::Succeeded, "", "");
+    h.answer(&interface_questions(&h)[0].rec.id, answer_key("add"));
+    let supply = h
+        .queued()
+        .into_iter()
+        .find(|j| j.kind == JobKind::Supply)
+        .expect("supply job");
+    let (c, r) = report_in(
+        &mut h,
+        &supply,
+        vec![ch(
+            Op::FieldSupply,
+            &FieldSupply {
+                name: "tracker".into(),
+                value: json!("https://example.com/stale"),
+            },
+        )],
+    );
+    r.expect("supply");
+    h.finish(&c, accord_engine::OutcomeKind::Succeeded, "", "");
+
+    let b = h.board();
+    let phase = b.plan().unwrap().phase_by_id("implement").unwrap();
+    assert_eq!(
+        b.published_field(phase, "tracker"),
+        Some(json!("https://example.com/stale"))
+    );
+    let task = b.work_tasks()[0].rec.clone();
+    let mut replacement = task.data.clone();
+    replacement["summary"] = json!("replacement approved task, same commit");
+    h.store
+        .write::<_, accord_store::StoreError, _>(|tx| {
+            tx.update_record(
+                &task.id,
+                Some(task.rev),
+                "implementing",
+                None,
+                "test",
+                "review13-reopen",
+            )?;
+            Ok(())
+        })
+        .expect("reopen task");
+    let b = h.board();
+    let phase = b.plan().unwrap().phase_by_id("implement").unwrap();
+    assert_eq!(b.published_field(phase, "tracker"), None);
+    h.store
+        .write::<_, accord_store::StoreError, _>(|tx| {
+            tx.update_record(
+                &task.id,
+                Some(task.rev + 1),
+                "approved",
+                Some(&replacement),
+                "test",
+                "review13-reapprove",
+            )?;
+            Ok(())
+        })
+        .expect("approve replacement");
+    let b = h.board();
+    let phase = b.plan().unwrap().phase_by_id("implement").unwrap();
+    assert!(b.phase_result_done(phase));
+    assert_eq!(b.published_field(phase, "tracker"), None);
 }
