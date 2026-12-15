@@ -101,6 +101,10 @@ fn git_raw<S: AsRef<str>>(dir: &Path, args: &[S]) -> Result<String> {
 }
 
 fn git_with_input<S: AsRef<str>>(dir: &Path, args: &[S], input: Option<&[u8]>) -> Result<String> {
+    Ok(String::from_utf8_lossy(&git_bytes(dir, args, input)?).into_owned())
+}
+
+fn git_bytes<S: AsRef<str>>(dir: &Path, args: &[S], input: Option<&[u8]>) -> Result<Vec<u8>> {
     let args: Vec<String> = args.iter().map(|a| a.as_ref().to_string()).collect();
     let mut cmd = Command::new("git");
     for k in [
@@ -121,7 +125,7 @@ fn git_with_input<S: AsRef<str>>(dir: &Path, args: &[S], input: Option<&[u8]>) -
         .envs(GIT_ENV.iter().copied())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    Ok(String::from_utf8_lossy(&git_output(cmd, args, input)?).into_owned())
+    git_output(cmd, args, input)
 }
 
 fn git_output(mut cmd: Command, args: Vec<String>, input: Option<&[u8]>) -> Result<Vec<u8>> {
@@ -163,9 +167,11 @@ fn git_output(mut cmd: Command, args: Vec<String>, input: Option<&[u8]>) -> Resu
                 }
             }
         };
-        let stdout = out_reader.map(join_reader).unwrap_or_default();
-        let stderr =
-            String::from_utf8_lossy(&err_reader.map(join_reader).unwrap_or_default()).into_owned();
+        // Backup commands redirect stdout to a file. A piped stream that
+        // failed to read must still propagate the error to its caller.
+        let stdout = out_reader.map(join_reader).transpose()?.unwrap_or_default();
+        let stderr = err_reader.map(join_reader).transpose()?.unwrap_or_default();
+        let stderr = String::from_utf8_lossy(&stderr).into_owned();
         if let Some(w) = writer {
             let result = w
                 .join()
@@ -190,16 +196,18 @@ fn git_output(mut cmd: Command, args: Vec<String>, input: Option<&[u8]>) -> Resu
     })
 }
 
-fn spawn_reader<R: Read + Send + 'static>(mut r: R) -> thread::JoinHandle<Vec<u8>> {
+fn spawn_reader<R: Read + Send + 'static>(mut r: R) -> thread::JoinHandle<io::Result<Vec<u8>>> {
     thread::spawn(move || {
         let mut buf = Vec::new();
-        let _ = r.read_to_end(&mut buf);
-        buf
+        r.read_to_end(&mut buf)?;
+        Ok(buf)
     })
 }
 
-fn join_reader(h: thread::JoinHandle<Vec<u8>>) -> Vec<u8> {
-    h.join().unwrap_or_default()
+fn join_reader(h: thread::JoinHandle<io::Result<Vec<u8>>>) -> Result<Vec<u8>> {
+    h.join()
+        .map_err(|_| Error::Invalid("Git output reader panicked".into()))?
+        .map_err(io_err("read Git output"))
 }
 
 fn exit_code(e: &Error) -> Option<i32> {
@@ -860,25 +868,51 @@ pub fn commit_exists(repo_dir: impl AsRef<Path>, commit: &str) -> Result<bool> {
     }
 }
 
-/// The paths changed between `base` and `head` (`git diff --name-only`).
+/// Paths changed between `base` and `head`. If a name is not UTF-8 the list
+/// cannot be represented faithfully in JSON and is unavailable.
 pub fn changed_files(repo_dir: impl AsRef<Path>, base: &str, head: &str) -> Result<Vec<String>> {
     check_ref("ref", base)?;
     check_ref("ref", head)?;
-    let out = git(
+    let out = git_bytes(
         repo_dir.as_ref(),
-        &["diff", "--name-only", "--no-color", base, head, "--"],
+        &["diff", "--name-only", "-z", "--no-color", base, head, "--"],
+        None,
     )?;
-    Ok(out
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .map(str::to_owned)
-        .collect())
+    changed_paths(&out)
+}
+
+fn changed_paths(out: &[u8]) -> Result<Vec<String>> {
+    if !out.is_empty() && !out.ends_with(&[0]) {
+        return Err(Error::Invalid("incomplete Git path list".into()));
+    }
+    let paths = std::str::from_utf8(out)
+        .map_err(|_| Error::Invalid("a changed path is not valid UTF-8".into()))?;
+    Ok(paths.split_terminator('\0').map(str::to_owned).collect())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn changed_paths_reject_unrepresentable_names() {
+        assert!(changed_paths(b"valid\0invalid\xff\0").is_err());
+        assert!(changed_paths(b"valid\0truncated").is_err());
+    }
+
+    #[test]
+    fn unreadable_git_output_is_not_an_empty_diff() {
+        struct Unreadable;
+        impl Read for Unreadable {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                Err(io::Error::other("broken pipe"))
+            }
+        }
+        assert!(matches!(
+            join_reader(spawn_reader(Unreadable)),
+            Err(Error::Io { .. })
+        ));
+    }
 
     #[test]
     fn clean_and_canonical() {

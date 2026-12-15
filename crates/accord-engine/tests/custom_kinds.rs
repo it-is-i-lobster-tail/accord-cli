@@ -317,6 +317,45 @@ fn document_rounds_exhausted_ask_the_user() {
     assert_eq!(qs.len(), 1);
     assert_eq!(qs[0].data.escalation, Some(Escalation::OutputRounds));
     assert_eq!(h.obj_state().0, ObjectiveState::WaitingInput);
+    assert!(qs[0].data.accepts_text_only());
+    let guidance = |text: &str| {
+        ch_id(
+            Op::QuestionAnswer,
+            &qs[0].rec.id,
+            &Answer {
+                text: text.into(),
+                ..Default::default()
+            },
+        )
+    };
+    want_code(h.user(vec![guidance("  ")]), Code::Invalid);
+    let request = accord_core::ReportRequest {
+        objective_id: h.obj.clone(),
+        request_id: h.req_id(),
+        changes: vec![guidance("Include the data retention policy")],
+        ..Default::default()
+    };
+    h.eng
+        .report(&accord_core::Identity::User, request.clone())
+        .unwrap();
+    assert!(
+        h.eng
+            .report(&accord_core::Identity::User, request)
+            .unwrap()
+            .replayed
+    );
+    let jobs = h.queued();
+    assert_eq!(jobs.len(), 1);
+    assert_eq!(jobs[0].kind, JobKind::Custom);
+    assert_eq!(jobs[0].round, 2);
+    assert_eq!(
+        job_input(&jobs[0])["answers"][0]["answer"]["text"],
+        "Include the data retention policy"
+    );
+    h.run_all();
+    let qs = h.open_questions();
+    assert_eq!(qs.len(), 1);
+    assert_eq!(qs[0].data.escalation, Some(Escalation::OutputRounds));
     // Continue grants another round.
     let qid = qs[0].rec.id.clone();
     h.answer(&qid, answer_opt(OPT_CONTINUE));

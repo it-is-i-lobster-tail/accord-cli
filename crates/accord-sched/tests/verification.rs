@@ -14,7 +14,7 @@ async fn tester_prompt_and_checkin_agree_after_setup_change_and_partial_retry() 
     fx.add_plan("withchecks", |yaml| {
         yaml.replace(
             "    kind: verify\n",
-            "    kind: verify\n    handoff: [objective, criteria, evidence]\n",
+            "    kind: verify\n    questions: forbidden\n    handoff: [objective, criteria, evidence]\n",
         )
     });
     let obj = fx.create_plan("withchecks");
@@ -89,6 +89,8 @@ async fn tester_prompt_and_checkin_agree_after_setup_change_and_partial_retry() 
     let calls = fx.calls_of(JobKind::Verify);
     assert_eq!(calls.len(), 2);
     let fresh_prompt = &calls[0].inv.prompt;
+    assert!(fresh_prompt.contains(&accord_core::worker_tools::verification_guidance(false)));
+    assert!(!fresh_prompt.contains("accord_ask_question"));
     assert!(!fresh_prompt.contains("Already verified"));
     assert!(!fresh_prompt.contains("Verification evidence on candidate"));
     assert!(fresh_prompt.contains("prints hello") && fresh_prompt.contains("has tests"));

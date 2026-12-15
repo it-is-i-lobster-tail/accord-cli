@@ -268,11 +268,23 @@ impl<B: ToolBackend> ServerHandler for ToolServer<B> {
             return Err(unknown_tool_error(&name));
         }
         let args = Value::Object(request.arguments.unwrap_or_default());
-        // Run on a separate task so that a dropped request (client
-        // disconnect) never aborts a backend mutation half-way.
+        // Shield ordinary mutations from a dropped transport. A backend
+        // may opt in to cancellation for calls that own an idle wait.
         let backend = self.backend.clone();
         let task_name = name.clone();
-        let joined = tokio::spawn(async move { backend.call(&who, &task_name, args).await }).await;
+        let cancel = context.ct.child_token();
+        let _disconnect = cancel.clone().drop_guard();
+        let joined = tokio::spawn(async move {
+            let call = backend.call(&who, &task_name, args);
+            if backend.cancel_on_disconnect(&task_name) {
+                tokio::select! {
+                    result = call => result,
+                    _ = cancel.cancelled() => Err(ToolError::new(codes::UNAVAILABLE, "request cancelled")),
+                }
+            } else {
+                call.await
+            }
+        }).await;
         let result = match joined {
             Ok(Ok(value)) => success_result(value),
             Ok(Err(err)) => error_result(&err),

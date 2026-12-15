@@ -262,6 +262,9 @@ fn plan_changes(
             if !files::is_valid_name(name) {
                 return refuse(format!("field name {name:?} {}", files::NAME_RULE));
             }
+            if let Some(message) = supplier.service_scope().group_conflict(name) {
+                return refuse(message);
+            }
             let ps = field.check(&format!("field.{name}"));
             if !ps.is_empty() {
                 return Err(ps);

@@ -28,6 +28,42 @@ fn open_test() -> (Store, TempDir) {
     open_with(Arc::new(accord_core::SystemClock))
 }
 
+#[test]
+fn open_question_count_uses_a_covering_partial_index_after_upgrade() {
+    let (s, dir) = open_test();
+    // Model an older database with a large closed history, then reopen it.
+    w(&s, |tx| {
+        tx.exec("DROP INDEX records_open_questions", [])?;
+        tx.exec("WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x < 20000)
+            INSERT INTO records(id, kind, objective_id, rev, state, data, created_at, updated_at, updated_by)
+            SELECT 'q_' || x, 'question', 'obj', 1, 'answered', '{}', '', '', 'test' FROM n", [])?;
+        for (id, kind) in [
+            ("parent", Kind::Question),
+            ("child", Kind::Question),
+            ("finding", Kind::Finding),
+        ] {
+            tx.create_record(rec(id, kind, "obj", "", "open", json!({})), "test", "seed")?;
+        }
+        Ok(())
+    });
+    s.close().unwrap();
+    let reopened = Store::open(dir.path(), Arc::new(accord_core::SystemClock)).unwrap();
+    r(&reopened, |tx| {
+        let plan = tx.query_all(
+            &format!("EXPLAIN QUERY PLAN {}", records::COUNT_OPEN_QUESTIONS),
+            [],
+            |row| Ok(row.get::<_, String>(3)?),
+        )?;
+        assert!(
+            plan.iter()
+                .any(|step| step.contains("COVERING INDEX records_open_questions")),
+            "{plan:?}"
+        );
+        assert_eq!(tx.count_open_questions()?, 2);
+        Ok(())
+    });
+}
+
 fn w<T>(s: &Store, f: impl FnOnce(&mut WriteTx<'_>) -> Result<T>) -> T {
     s.write(f).unwrap()
 }

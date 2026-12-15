@@ -56,6 +56,7 @@ use crate::report::attempt_log;
 use crate::wtx::{COORDINATOR, Wtx};
 
 pub(crate) use jobs::grants;
+pub use jobs::refresh_job_answers;
 pub use planning::{OPT_ACCEPT_PROPOSAL, OPT_PLAN_PREFIX};
 pub use steps::{ACCEPTED_NO_ACCORD, MERGE_CONFLICT, NO_CHECK, OPT_ACCEPT_LATEST};
 

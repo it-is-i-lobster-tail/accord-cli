@@ -212,6 +212,19 @@ impl Wtx<'_, '_> {
         rationale: &str,
         actor: &str,
     ) -> Result<()> {
+        self.apply_plan_pinned(plan, commit, commit, rationale, actor)
+    }
+
+    /// Saving an interface amendment advances the plan-file comparison
+    /// point while leaving the previously selected skills unchanged.
+    pub(crate) fn apply_plan_pinned(
+        &mut self,
+        plan: &ResolvedPlan,
+        commit: &str,
+        skill_commit: &str,
+        rationale: &str,
+        actor: &str,
+    ) -> Result<()> {
         let dec = Decision {
             subject: "plan".into(),
             plan: plan.plan.clone(),
@@ -235,6 +248,7 @@ impl Wtx<'_, '_> {
         let op = ObjectivePlan {
             resolved: to_value(&plan)?,
             config_commit: commit.to_owned(),
+            skill_commit: (skill_commit != commit).then(|| skill_commit.to_owned()),
             decision_id: id,
         };
         self.set_objective(None, actor, |o| {

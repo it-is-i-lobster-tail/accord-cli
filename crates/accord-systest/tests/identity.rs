@@ -6,7 +6,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::time::Duration;
 
 use accord_mcp::Client;
-use accord_systest::{Daemon, Sandbox, cli, cli_env, http, records_of};
+use accord_systest::{Daemon, Sandbox, StdioMcp, cli, cli_env, http, records_of};
 use serde_json::{Value, json};
 
 fn mode(p: &std::path::Path) -> u32 {
@@ -172,6 +172,78 @@ async fn named_clients_rotate_and_revoke_without_interrupting_other_clients() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn blank_credentials_are_rejected_before_discovery_or_autostart() {
+    let sb = Sandbox::new();
+    let home = sb.home();
+    for command in ["status", "mcp", "ui"] {
+        for value in ["", " \t "] {
+            for result in [
+                cli(&home, &["--token", value, command]).await,
+                cli_env(&home, &[("ACCORD_TOKEN", value)], &[command]).await,
+            ] {
+                assert_eq!(result.code, 2, "{command}: {}", result.stderr);
+                assert!(result.stderr.contains("must not be blank"));
+                assert!(result.stdout.is_empty());
+            }
+        }
+    }
+    assert!(!home.join("user.token").exists());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn implicit_owner_requires_a_matching_endpoint_with_instance_proof() {
+    let sb = Sandbox::new();
+    let mut d = Daemon::start(&sb.home(), &["--no-scheduler"]).await;
+    let home = d.home.clone();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let unknown = format!("http://{}/mcp", listener.local_addr().unwrap());
+    for command in ["status", "ui"] {
+        let denied = cli(&home, &["--url", &unknown, command]).await;
+        assert_eq!(denied.code, 3);
+        assert!(denied.stderr.contains("explicit client token"));
+        assert!(!denied.stderr.contains(&d.token()));
+    }
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    let mut bridge = StdioMcp::spawn(&sb, &home);
+    bridge.handshake().await;
+    bridge.tool("accord_status", json!({})).await.ok("initial");
+    assert_eq!(cli(&home, &["--url", &d.url(), "status"]).await.code, 0);
+
+    // Older endpoint files omit the instance key. No cached connection
+    // should keep using an implicit token once proof becomes unavailable.
+    let legacy = json!({"url": d.url(), "pid": d.pid()});
+    std::fs::write(home.join("endpoint.json"), legacy.to_string()).unwrap();
+    for command in ["status", "ui"] {
+        let denied = cli(&home, &[command]).await;
+        assert_eq!(denied.code, 3);
+        assert!(denied.stderr.contains("restart accordd"));
+    }
+    let err = bridge.tool("accord_status", json!({})).await;
+    assert_eq!(err.err().0, "unavailable");
+    assert!(err.err().1.contains("restart accordd"));
+    let manual = cli_env(
+        &home,
+        &[("ACCORD_TOKEN", &d.token())],
+        &["--url", &d.url(), "status"],
+    )
+    .await;
+    assert_eq!(manual.code, 0, "{}", manual.stderr);
+
+    d.kill9().await;
+    d.restart(&["--no-scheduler"]).await;
+    bridge
+        .tool("accord_status", json!({}))
+        .await
+        .ok("after restart");
+    assert_eq!(cli(&home, &["--url", &d.url(), "status"]).await.code, 0);
+    assert!(bridge.close().await.unwrap().success());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn bad_credentials_never_act_as_the_user() {
     let sb = Sandbox::new();
     let d = Daemon::start(&sb.home(), &["--no-scheduler"]).await;
@@ -179,6 +251,25 @@ async fn bad_credentials_never_act_as_the_user() {
     let (obj, _) = api
         .start_objective(&sb.trusted_repo(&d.home).await, "perm-seed", &["seed"])
         .await;
+    assert_eq!(cli(&d.home, &["status"]).await.code, 0);
+    let issued = cli(&d.home, &["client", "issue", "reader", "--read-only"]).await;
+    let viewer = issued.json()["token"].as_str().unwrap().to_owned();
+    let r = cli_env(
+        &d.home,
+        &[("ACCORD_TOKEN", &viewer)],
+        &["criterion", "add", "--objective", &obj, "--text", "sneaky"],
+    )
+    .await;
+    assert_ne!(r.code, 0);
+    assert!(!r.stderr.contains(&viewer));
+    let r = cli_env(
+        &d.home,
+        &[("ACCORD_TOKEN", &viewer)],
+        &["--token", "", "status"],
+    )
+    .await;
+    assert_eq!(r.code, 2);
+    assert!(!r.stderr.contains(&viewer));
     // The CLI honours ACCORD_TOKEN; a bogus one must never fall back to the
     // user token in <home>/user.token.
     let r = cli_env(&d.home, &[("ACCORD_TOKEN", "abc")], &["status"]).await;

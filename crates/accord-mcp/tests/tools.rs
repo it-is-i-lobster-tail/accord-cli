@@ -959,6 +959,8 @@ async fn play(env: &Env, obj: &str, c: &Claimed, commits: &mut u32) {
             .await
         }
         JobKind::Verify => {
+            let guidance = accord_core::worker_tools::verification_guidance(names(&w).await.contains("accord_ask_question"));
+            assert!(ci["instructions"].as_str().unwrap().contains(&guidance));
             let want: Vec<String> = ci["job"]["input"]["criteria"]
                 .as_array()
                 .expect("criteria input")
@@ -987,6 +989,7 @@ async fn play(env: &Env, obj: &str, c: &Claimed, commits: &mut u32) {
                 }
                 let r = Env::call(&w, "accord_record_evidence", args).await;
                 assert_eq!(r["terminal"], false);
+                assert_eq!(r["next"], guidance);
             }
             Env::call(&w, "accord_complete_verification", json!({"summary": "all pass"})).await
         }
@@ -1416,6 +1419,204 @@ phases:
     let worker = env.client(&claimed.token).await;
     let checkin = Env::call(&worker, "accord_checkin", json!({})).await;
     assert_eq!(checkin["job"]["input"]["rejection"], rejection);
+}
+
+#[tokio::test]
+async fn nested_inbox_groups_rank_all_open_jobs_across_objectives() {
+    use accord_core::Kind;
+    let env = Env::new().await;
+    let user = env.user().await;
+    let obj = env.start(&user).await;
+    let other = env.start(&user).await;
+    env.eng
+        .exec(|tx| {
+            for (id, objective, ticket) in [
+                (
+                    "q_parent",
+                    &obj,
+                    json!({"job_id":"job_a","blocks":"nothing"}),
+                ),
+                (
+                    "q_child",
+                    &obj,
+                    json!({"job_id":"job_b","blocks":"part","part":"CSV headers"}),
+                ),
+                ("q_leaf", &obj, json!({"job_id":"job_c","blocks":"result"})),
+                ("q_other", &other, Value::Null),
+            ] {
+                let mut r = tx.get_record(objective)?;
+                r.id = id.into();
+                r.key.clear();
+                r.kind = Kind::Question;
+                r.state = "open".into();
+                r.data = json!({"title":"Use commas?", "ticket":ticket});
+                tx.create_record(r, "test", "requests")?;
+            }
+            for (parent, child) in [("q_parent", "q_child"), ("q_child", "q_leaf")] {
+                let mut note = tx.get_record(parent)?;
+                note.id = format!("note_{parent}");
+                note.kind = Kind::ManagerNote;
+                note.state = "recorded".into();
+                note.data = json!({"kind":"context","target":parent,"merges":[child]});
+                tx.create_record(note, "test", "merges")?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    let open = Env::call(&user, "accord_questions", json!({})).await;
+    // The service counter includes open children even when the inbox groups them.
+    assert_eq!(env.eng.status(&Identity::User).unwrap().open_questions, 4);
+    Env::call(
+        &user,
+        "accord_ask_manager",
+        json!({"objective_id":obj, "question":"What is pending?", "wait_seconds":0}),
+    )
+    .await;
+    let job = env
+        .queued(&obj)
+        .into_iter()
+        .find(|j| j.kind == JobKind::Manage)
+        .unwrap();
+    let manager = env.claim(&job.id);
+    assert!(env.eng.inbox_board(&manager.who, &other, false).is_err());
+    let manager = env.client(&manager.token).await;
+    let own = Env::call(&manager, "accord_questions", json!({})).await;
+    assert_eq!(own["questions"].as_array().unwrap().len(), 1);
+    assert_eq!(own["questions"][0]["id"], "q_parent");
+    let group = &open["questions"][0];
+    assert_eq!(group["id"], "q_parent");
+    assert_eq!(group["blocking"]["what"], "result");
+    assert_eq!(group["blocking"]["job"], "job_c");
+    assert_eq!(
+        group["blocking"]["affected"],
+        json!([
+            {"question_id":"q_leaf","job":"job_c","what":"result"},
+            {"question_id":"q_child","job":"job_b","what":"part","part":"CSV headers"},
+            {"question_id":"q_parent","job":"job_a","what":"nothing"}
+        ])
+    );
+    Env::call(
+        &user,
+        "accord_answer_question",
+        json!({"question_id":"q_leaf","text":"yes"}),
+    )
+    .await;
+    let next = Env::call(&user, "accord_questions", json!({})).await;
+    assert_eq!(env.eng.status(&Identity::User).unwrap().open_questions, 3);
+    assert_eq!(next["questions"][0]["id"], "q_other");
+    assert_eq!(next["questions"][1]["blocking"]["what"], "part");
+    assert_eq!(next["questions"][1]["blocking"]["part"], "CSV headers");
+    Env::call(
+        &user,
+        "accord_answer_question",
+        json!({"question_id":"q_parent","text":"no"}),
+    )
+    .await;
+    assert_eq!(env.eng.status(&Identity::User).unwrap().open_questions, 1);
+    let history = Env::call(
+        &user,
+        "accord_questions",
+        json!({"objective_id":obj,"include_closed":true}),
+    )
+    .await;
+    assert_eq!(history["questions"].as_array().unwrap().len(), 3);
+    let board = env.eng.board(&obj).unwrap();
+    for (id, answer) in [("q_parent", "no"), ("q_child", "no"), ("q_leaf", "yes")] {
+        let q = board.question_by_id(id).unwrap();
+        assert_eq!(q.rec.rev, 2);
+        assert_eq!(q.data.answer.as_ref().unwrap().text, answer);
+    }
+}
+
+#[tokio::test]
+async fn evidence_metadata_stays_with_its_repository_and_worker() {
+    let mut env = Env::new().await;
+    let user = env.user().await;
+    let other = engine_env::git_repo();
+    let second = other.path().join("repo");
+    accord_core::trust::grant(env.dir.path(), &second).unwrap();
+    let mut readers = Vec::new();
+    let mut digest = String::new();
+    for (name, mime) in [("first", "text/plain"), ("second", "text/csv")] {
+        let obj = env.start(&user).await;
+        let token =
+            accord_core::client_token::issue_viewer(env.dir.path(), name, Some(env.repo.as_ref()))
+                .unwrap();
+        let viewer = env.client(&token).await;
+        let mut claimed = env.claim(&env.queued(&obj)[0].id);
+        let worker = env.client(&claimed.token).await;
+        if !digest.is_empty() {
+            for reader in [&viewer, &worker] {
+                assert!(
+                    reader
+                        .call("accord_evidence", json!({"sha256": digest}))
+                        .await
+                        .is_err()
+                );
+            }
+        }
+        let upload = Env::call(
+            &worker,
+            "accord_put_artifact",
+            json!({
+                "name":name, "media_type":mime, "content":"identical"
+            }),
+        )
+        .await;
+        let log: accord_core::record::ArtifactRef = serde_json::from_value(upload).unwrap();
+        if digest.is_empty() {
+            digest.clone_from(&log.sha256);
+        }
+        assert_eq!(log.sha256, digest);
+        let own = Env::call(&worker, "accord_evidence", json!({"sha256": digest})).await;
+        assert_eq!(own["name"], name);
+        assert_eq!(own["media_type"], mime);
+        // The upload alone permits the worker, while a viewer needs a reference.
+        assert!(
+            viewer
+                .call("accord_evidence", json!({"sha256":digest}))
+                .await
+                .is_err()
+        );
+        claimed.attempt.log = Some(log);
+        env.eng
+            .exec(|tx| Ok(tx.update_attempt(&claimed.attempt)?))
+            .unwrap();
+        readers.push((viewer, worker, name, mime, obj));
+        env.repo = second.display().to_string();
+    }
+    for (viewer, worker, name, mime, _) in &readers {
+        for reader in [viewer, worker] {
+            let result = Env::call(reader, "accord_evidence", json!({"sha256": digest})).await;
+            assert_eq!(result["text"], "identical");
+            assert_eq!(result["name"], *name);
+            assert_eq!(result["media_type"], *mime);
+        }
+    }
+    // A second reference within the same scope disagrees only on filename.
+    let (viewer, worker, _, mime, obj) = &readers[1];
+    env.eng
+        .exec(|tx| {
+            let mut r = tx.get_record(obj)?;
+            r.id = "evidence_alias".into();
+            r.key.clear();
+            r.kind = accord_core::Kind::Evidence;
+            r.state = "recorded".into();
+            r.data = json!({"artifacts":[{"sha256":digest,"name":"alias","media_type":mime}]});
+            tx.create_record(r, "test", "alias")?;
+            Ok(())
+        })
+        .unwrap();
+    for reader in [viewer, worker] {
+        let result = Env::call(
+            reader,
+            "accord_evidence",
+            json!({"sha256": digest, "raw":true}),
+        )
+        .await;
+        assert!(result.get("name").is_none());
+        assert_eq!(result["media_type"], *mime);
+    }
 }
 
 #[tokio::test]

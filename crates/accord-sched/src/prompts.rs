@@ -484,7 +484,6 @@ impl P {
         }
         let mut lines = Vec::new();
         for q in jc.board.questions() {
-            let Some(ans) = &q.data.answer else { continue };
             if q.state != accord_core::record::QuestionState::Answered {
                 continue;
             }
@@ -500,26 +499,15 @@ impl P {
             if !ok {
                 continue;
             }
-            let mut a = format!("- {}: {}", q.rec.id, q.data.title);
-            for o in &q.data.options {
-                if o.key == ans.option_key {
-                    let _ = write!(a, "\n  chosen option: {}", o.label);
-                    if !o.consequences.is_empty() {
-                        let _ = write!(a, " (consequences: {})", o.consequences);
-                    }
-                }
+            if let Some(answer) = accord_board::question_answer(q) {
+                lines.push(answer_guidance(&q.data.title, &answer));
             }
-            let t = ans.text.trim();
-            if !t.is_empty() {
-                let _ = write!(a, "\n  the user wrote: {t}");
-            }
-            lines.push(a);
         }
         if lines.is_empty() {
             return;
         }
-        self.section("Decisions made by the user");
-        self.line("These answers are binding requirements; follow them.");
+        self.section("Current answers");
+        self.line("Follow direct user decisions. Check each manager interpretation against its cited records.");
         for l in lines {
             self.line(l);
         }
@@ -884,6 +872,42 @@ impl P {
         let spec = serde_json::to_string_pretty(&phase.outputs.declared).unwrap_or_default();
         self.line(format!("```json\n{spec}\n```"));
     }
+}
+
+fn answer_guidance(title: &str, answer: &serde_json::Value) -> String {
+    let field = |name: &str| answer[name].as_str().unwrap_or_default();
+    let mut line = format!(
+        "- {}@{} — {title}",
+        field("question_id"),
+        answer["question_rev"]
+    );
+    if field("answered_by") == "manager" {
+        let _ = write!(
+            line,
+            "\n  Manager interpretation using {}. Cited records {}",
+            field("ability"),
+            answer["based_on"]
+        );
+    } else if answer["overrode_manager"] == true {
+        line.push_str("\n  User decision replacing the manager's answer.");
+    } else {
+        line.push_str("\n  User decision.");
+    }
+    if !field("option_key").is_empty() {
+        let _ = write!(
+            line,
+            "\n  Chosen option {} ({})",
+            field("option_key"),
+            field("option_label")
+        );
+        if !field("consequences").is_empty() {
+            let _ = write!(line, " — {}", field("consequences"));
+        }
+    }
+    if !field("text").trim().is_empty() {
+        let _ = write!(line, "\n  {}", field("text").trim());
+    }
+    line
 }
 
 fn approvals_for<'b>(jc: &'b JobContext<'_>, id: &str) -> Vec<&'b ApprovalData> {
@@ -1297,16 +1321,11 @@ fn verify(jc: &JobContext<'_>) -> String {
         return String::new();
     };
     b.task(&format!(
-        "Verify candidate {} (commit {}), checked out in the working directory, against the acceptance criteria by \
-         actually exercising it (build, run, test end to end as each criterion's check level demands). Call `{}` once \
-         per criterion you verified, using its exact ID, with a repeatable procedure and the observed result. For command-line checks include the actual command and observed exit_code when known. A \
-         criterion you could not verify gets no evidence; explain why in your summary. Do not fix code; report each \
-         failure as a finding with `{}` naming the criterion IDs (blocking for required criteria). Then call `{}`.",
+        "Verify candidate {} (commit {}) in the working directory. Build, run and test end to end as each criterion's check level demands. \
+         For command-line checks include the actual command and observed exit_code when known. Do not fix code. {}",
         c.rec.id,
         c.data.commit,
-        tools::RECORD_EVIDENCE.name,
-        tools::REPORT_FINDING.name,
-        tools::COMPLETE_VERIFICATION.name
+        tools::verification_guidance(!jc.extras.questions_forbidden)
     ));
     if let Some(handoff) = jc
         .job
@@ -1575,4 +1594,45 @@ fn select(jc: &JobContext<'_>) -> String {
         b.line(jc.extras.instructions.trim());
     }
     b.finish(jc)
+}
+
+#[cfg(test)]
+mod answer_tests {
+    use super::answer_guidance;
+    use serde_json::json;
+
+    #[test]
+    fn answer_guidance_attributes_current_choice_to_its_source() {
+        let mut answer = json!({
+            "question_id":"q_separator", "question_rev":2, "answered_by":"manager",
+            "ability":"answer_from_record", "based_on":["cr_export", "plan:implement"],
+            "option_key":"tab", "option_label":"Tab", "consequences":"Use TSV"
+        });
+        let manager = answer_guidance("Separator?", &answer);
+        for expected in [
+            "q_separator@2",
+            "Manager interpretation",
+            "answer_from_record",
+            "cr_export",
+            "plan:implement",
+            "tab (Tab)",
+            "Use TSV",
+        ] {
+            assert!(manager.contains(expected), "{manager}");
+        }
+        assert!(!manager.contains("User decision"));
+        answer = json!({
+            "question_id":"q_separator", "question_rev":3, "answered_by":"user",
+            "overrode_manager":true, "text":"Use a comma"
+        });
+        let override_text = answer_guidance("Separator?", &answer);
+        assert!(override_text.contains("q_separator@3"));
+        assert!(override_text.contains("User decision replacing the manager"));
+        assert!(override_text.contains("Use a comma"));
+        assert!(!override_text.contains("TSV"));
+        answer["overrode_manager"] = json!(false);
+        let direct = answer_guidance("Separator?", &answer);
+        assert!(direct.contains("User decision."));
+        assert!(!direct.contains("manager"));
+    }
 }

@@ -310,8 +310,21 @@ impl ResolvedPhase {
         }
     }
 
+    /// Scope of service fields. Verification groups evidence by criterion
+    /// while declared verification fields belong to the entire phase.
+    pub fn service_scope(&self) -> OutputScope {
+        if self.outputs.builtin.fields.is_empty() {
+            self.builtin_outputs().scope
+        } else {
+            self.outputs.builtin.scope
+        }
+    }
+
     /// A field this phase publishes, with who fills it in.
     pub fn published_field(&self, name: &str) -> Option<(FieldSpec, FieldSource)> {
+        if self.service_scope().group_key() == Some(name) {
+            return None;
+        }
         if let Some(f) = self.outputs.declared.get(name) {
             return Some((f.clone(), FieldSource::Agent));
         }

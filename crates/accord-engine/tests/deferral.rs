@@ -630,6 +630,41 @@ fn optional_checks_still_require_a_final_report() {
 }
 
 #[test]
+fn tester_without_questions_explains_a_missing_prerequisite_with_a_finding() {
+    let mut h = Harness::new("verify_no_questions");
+    h.add_full_variant("noquestions", |yaml| {
+        yaml.replace(
+            "    kind: verify\n",
+            "    kind: verify\n    questions: forbidden\n",
+        )
+    });
+    h.create_with(vec![], Some("noquestions"), None, None)
+        .unwrap();
+    let job = h.run_until(JobKind::Verify);
+    let worker = h.claim(&job.id);
+    let ops = h.eng.allowed_ops(&worker.who);
+    assert!(!ops.contains(&Op::QuestionAsk));
+    let guidance = accord_core::worker_tools::verification_guidance(ops.contains(&Op::QuestionAsk));
+    assert!(!guidance.contains("accord_ask_question"));
+    assert!(guidance.contains("accord_report_finding"));
+    let ids = h.crit_ids();
+    let checks = vec![evidence(&ids[0], CheckResult::Pass), complete()];
+    want_code(rep(&mut h, &worker.who, "summary-only", checks), Code::Gate);
+    rep(
+        &mut h,
+        &worker.who,
+        "missing-prerequisite",
+        vec![
+            evidence(&ids[0], CheckResult::Pass),
+            blocking_finding("Sample file missing", &ids[1]),
+            complete(),
+        ],
+    )
+    .unwrap();
+    assert!(h.board().evidence_for(&ids[1]).is_empty());
+}
+
+#[test]
 fn stale_criterion_rejects_both_evidence_and_final_report() {
     let mut h = Harness::new("stale_checks");
     h.create(vec![]);

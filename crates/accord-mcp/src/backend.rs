@@ -239,6 +239,12 @@ pub trait ToolBackend: Send + Sync + 'static {
     async fn call(&self, who: &Self::Identity, tool: &str, args: Value)
     -> Result<Value, ToolError>;
 
+    /// Whether a disconnected client may drop the call future. A backend
+    /// opting in must finish any already-started mutation independently.
+    fn cancel_on_disconnect(&self, _tool: &str) -> bool {
+        false
+    }
+
     /// `serverInfo` / `instructions`.
     fn server_info(&self) -> ServerMeta;
 

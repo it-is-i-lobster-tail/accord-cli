@@ -1854,3 +1854,142 @@ fn refresh_within_batch_when_first_request_saves() {
     assert_eq!(saved.len(), 2);
     assert!(saved[1].1.yaml.contains("api_url") && saved[1].1.yaml.contains("owner"));
 }
+
+#[test]
+fn saving_interface_amendments_keeps_skills_at_the_approved_revision() {
+    let mut h = Harness::new("typed_saved_skills");
+    let dir = tempfile::tempdir().unwrap();
+    let repo = std::sync::Arc::new(
+        accord_config::ConfigRepo::open(dir.path(), &h.cfg, h.clock.clone()).unwrap(),
+    );
+    let by = accord_config::ChangeBy::new(accord_config::Actor::User);
+    repo.save_skill("guide", "Original instructions", &by)
+        .unwrap();
+    let yaml = plan(
+        "asks",
+        &format!("{THREATS}{NOTES}    max_interface_requests: 2\n{IMPLEMENT}{VERIFY}"),
+    )
+    .replace(
+        "writer: {profile: claude}",
+        "writer: {profile: claude, skills: [guide]}",
+    );
+    let original = repo.save_plan("asks", &yaml, &by).unwrap().commit;
+    h.eng.set_plan_source(repo.clone());
+    h.create_with(vec![], Some("asks"), None, None).unwrap();
+    h.on.insert(JobKind::Custom, author_data(good_threats));
+    h.run_job(&h.queued()[0]).unwrap();
+    let notes = h.queued().remove(0);
+    let (first, second) = two_interface_requests(&mut h, &notes);
+    repo.save_skill("guide", "New instructions", &by).unwrap();
+
+    let check = |h: &Harness, expected: &str| {
+        let b = h.board();
+        let plan = b.objective_data().plan.as_ref().unwrap();
+        let skill = &b
+            .plan()
+            .unwrap()
+            .phase_by_id("notes")
+            .unwrap()
+            .author
+            .skills[0];
+        let content = h
+            .eng
+            .skill_at(skill, plan.skill_revision())
+            .unwrap()
+            .unwrap();
+        assert_eq!(content.trim(), expected);
+        assert_eq!(plan.config_commit, h.eng.plan_snapshot().unwrap().commit);
+        plan.clone()
+    };
+    h.answer(&first.rec.id, answer_key("add_and_save"));
+    let one = check(&h, "Original instructions");
+    assert_eq!(one.skill_revision(), original);
+    // The second proposal is regenerated against the first saved plan.
+    h.answer(&second.rec.id, answer_key("add_and_save"));
+    let refreshed = h
+        .open_questions()
+        .into_iter()
+        .find(|q| q.data.title.contains("owner"))
+        .unwrap();
+    h.answer(&refreshed.rec.id, answer_key("add_and_save"));
+    let two = check(&h, "Original instructions");
+    assert_ne!(one.config_commit, two.config_commit);
+    assert_eq!(two.skill_revision(), original);
+
+    h.create_with(vec![], Some("asks"), None, None).unwrap();
+    let fresh = check(&h, "New instructions");
+    assert_eq!(fresh.skill_revision(), two.config_commit);
+}
+
+#[test]
+fn submission_cannot_supply_service_group_keys() {
+    let mut h = Harness::new("typed_reserved_groups");
+    h.create_with(vec![], Some("quick"), None, None).unwrap();
+    let job = h.run_until(JobKind::Implement);
+    let mut changes = default_behavior(&mut h, &job);
+    changes[0].data.as_mut().unwrap()["data"] = json!({"tasks":"shadow"});
+    let (_, result) = report_in(&mut h, &job, changes);
+    let error = want_code(result, Code::Invalid);
+    assert_eq!(validation_problems(&error), ["data.tasks"]);
+    assert!(h.board().published_for("implement").is_none());
+}
+
+#[test]
+fn legacy_grouped_outputs_preserve_service_projections() {
+    let mut h = Harness::new("typed_legacy_groups");
+    typed_plan(
+        &mut h,
+        "groups",
+        &format!(
+            "{IMPLEMENT}{VERIFY}    outputs:\n      details: {{type: text}}\n{NOTES}    inputs: [implement, verify]\n"
+        ),
+    );
+    h.on.insert(
+        JobKind::Implement,
+        implement_data(json!({"migration_needed": false})),
+    );
+    h.on.insert(
+        JobKind::Verify,
+        Box::new(|_, j| {
+            let mut changes = verify_changes(j, &[]);
+            changes.last_mut().unwrap().data.as_mut().unwrap()["data"] = json!({"details": "ok"});
+            changes
+        }),
+    );
+    h.create_with(vec![], Some("groups"), None, None).unwrap();
+    h.run_until(JobKind::Custom);
+    for (phase, key) in [("verify", "criteria"), ("implement", "tasks")] {
+        let p = h.board().published_for(phase).unwrap().clone();
+        let mut data = p.rec.data;
+        for values in data["submitted"].as_object_mut().unwrap().values_mut() {
+            values[key] = json!("legacy text");
+            if phase == "implement" {
+                values["head"] = json!("forged");
+            }
+        }
+        h.eng
+            .exec(|tx| {
+                tx.update_record(&p.rec.id, None, "", Some(&data), "fixture", "legacy")?;
+                Ok(())
+            })
+            .unwrap();
+    }
+    let b = h.board();
+    let plan = b.plan().unwrap();
+    let whole = b.job_inputs(plan.phase_by_id("notes"), false).value;
+    let verify = plan.phase_by_id("verify").unwrap();
+    let results = b.published_field(verify, "result").unwrap();
+    for id in h.crit_ids() {
+        assert_eq!(whole["verify"]["criteria"][&id]["result"], "pass");
+        assert_eq!(results[&id], "pass");
+    }
+    let task = b.work_tasks()[0];
+    let imp = plan.phase_by_id("implement").unwrap();
+    let per_task = &whole["implement"]["tasks"][&task.rec.id];
+    assert_eq!(per_task["head"], task.data.candidate_commit);
+    assert!(per_task.get("tasks").is_none());
+    assert_eq!(
+        b.published_field(imp, "head").unwrap()[&task.rec.id],
+        task.data.candidate_commit
+    );
+}

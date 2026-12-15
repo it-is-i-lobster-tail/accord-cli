@@ -113,8 +113,23 @@ pub const RECORD_EVIDENCE: ToolSpec = ToolSpec {
 pub const COMPLETE_VERIFICATION: ToolSpec = ToolSpec {
     name: "accord_complete_verification",
     args: "{summary, data}",
-    purpose: "ends verification after all evidence is recorded",
+    purpose: "ends verification once every required check has current evidence or an explanation in a finding or question from this attempt, and no result blocker remains",
 };
+
+/// Consistent next steps for the tester's prompt, check-in and evidence receipts.
+pub fn verification_guidance(may_ask: bool) -> String {
+    let question = if may_ask {
+        " If you need the user's decision, you can instead call accord_ask_question in this attempt. Name the affected criterion IDs in context and set blocks to result if you need the answer before submitting."
+    } else {
+        ""
+    };
+    format!(
+        "Use job.input.criteria in accord_checkin. Call accord_record_evidence only for checks you ran, once per criterion, with the observed pass or fail and a repeatable procedure. \
+         Report failures with accord_report_finding. If a prerequisite prevents a required check, report the missing prerequisite in a finding during this attempt. \
+         Include the affected IDs in criteria and use blocking severity for required checks. A summary alone cannot explain a missing check.{question} \
+         Finish independent work. If a ticket still blocks the result, call accord_park and resume when answered. Otherwise call accord_complete_verification."
+    )
+}
 
 /// select → `plan.select`.
 pub const SELECT_PLAN: ToolSpec = ToolSpec {

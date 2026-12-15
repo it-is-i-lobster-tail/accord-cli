@@ -56,6 +56,21 @@ impl TicketView {
     }
 }
 
+/// One open request that shares an answer with the other requests in an inbox item.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct InboxBlock {
+    /// The request's record ID.
+    pub question_id: String,
+    /// What this request blocks.
+    pub what: String,
+    /// The asking job, when a worker asked.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub job: String,
+    /// The affected part of that job, for a partial blocker.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub part: String,
+}
+
 /// One item of the manager's inbox (what `accord_questions` returns).
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct InboxItem {
@@ -71,6 +86,8 @@ pub struct InboxItem {
     /// Questions merged into this one (answering it answers them).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub merged: Vec<String>,
+    /// The original question and its open descendants, most urgent first.
+    pub affected: Vec<InboxBlock>,
     /// The manager's order (0: none).
     #[serde(skip_serializing_if = "is_zero")]
     pub order: i64,
@@ -116,13 +133,22 @@ impl MergeParents<'_> {
     }
 }
 
-/// The typed answer of an answered question: `{question_id, option_key?,
-/// text?, value?, answered_by, based_on?}`.
+/// The current answer shared by job inputs, check-in tickets and prompts.
 pub fn question_answer(q: &Question) -> Option<Value> {
+    if q.state != QuestionState::Answered {
+        return None;
+    }
     let a = q.data.answer.as_ref()?;
-    let mut v = json!({"question_id": q.rec.id, "answered_by": "user"});
+    let mut v = json!({
+        "question_id": q.rec.id, "question_rev": q.rec.rev,
+        "answered_by": "user", "overrode_manager": q.data.overridden_manager.is_some()
+    });
     if !a.option_key.is_empty() {
         v["option_key"] = json!(a.option_key);
+        if let Some(option) = q.data.options.iter().find(|o| o.key == a.option_key) {
+            v["option_label"] = json!(option.label);
+            v["consequences"] = json!(option.consequences);
+        }
     }
     if !a.text.is_empty() {
         v["text"] = json!(a.text);
@@ -463,12 +489,12 @@ impl Board {
     pub fn inbox(&self) -> Vec<(&Question, InboxItem)> {
         let rank = inbox_rank;
         let parents = self.merge_parents();
-        let mut descendants: HashMap<&str, Vec<String>> = HashMap::new();
+        let mut descendants: HashMap<&str, Vec<&Question>> = HashMap::new();
         for question in self.open_questions() {
             let id = question.rec.id.as_str();
             let root = parents.root(id);
             if root != id {
-                descendants.entry(root).or_default().push(id.to_owned());
+                descendants.entry(root).or_default().push(question);
             }
         }
         let mut items: Vec<(&Question, InboxItem)> = self
@@ -477,11 +503,26 @@ impl Board {
             .filter(|q| !parents.0.contains_key(q.rec.id.as_str()))
             .map(|q| {
                 let note = self.context_for(&q.rec.id);
+                let children = descendants.remove(q.rec.id.as_str()).unwrap_or_default();
+                let mut affected: Vec<_> = std::iter::once(q)
+                    .chain(children.iter().copied())
+                    .map(|request| {
+                        let ticket = request.data.ticket.as_ref();
+                        InboxBlock {
+                            question_id: request.rec.id.clone(),
+                            what: self.question_blocks(request),
+                            job: ticket.map(|t| t.job_id.clone()).unwrap_or_default(),
+                            part: ticket.map(|t| t.part.clone()).unwrap_or_default(),
+                        }
+                    })
+                    .collect();
+                affected.sort_by_key(|request| rank(&request.what));
                 let item = InboxItem {
                     question_id: q.rec.id.clone(),
-                    blocks: self.question_blocks(q),
+                    blocks: affected[0].what.clone(),
                     manager_summary: note.map(|n| n.data.text.clone()),
-                    merged: descendants.remove(q.rec.id.as_str()).unwrap_or_default(),
+                    merged: children.iter().map(|child| child.rec.id.clone()).collect(),
+                    affected,
                     order: note.map_or(0, |n| n.data.order),
                 };
                 (q, item)

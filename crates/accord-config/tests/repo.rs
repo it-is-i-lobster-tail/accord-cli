@@ -162,6 +162,11 @@ fn invalid_save_is_refused_and_nothing_is_written() {
     assert!(!d.path().join("config/projects.yaml").exists());
     // Empty skill.
     assert!(r.save_skill("s", "  \n", &by(Actor::User)).is_err());
+    // The supported per-skill size is checked before a plan can launch it.
+    let large = "s".repeat(accord_config::MAX_SKILL_BYTES + 1);
+    let e = r.save_skill("s", &large, &by(Actor::User)).unwrap_err();
+    assert!(e.is(Code::Invalid));
+    assert!(e.details.unwrap().to_string().contains("at most 262144"));
     assert!(!d.path().join("config/skills").exists());
     assert_eq!(r.head().unwrap(), head);
     assert_eq!(count(&r), 1);

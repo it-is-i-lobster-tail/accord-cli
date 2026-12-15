@@ -569,6 +569,10 @@ impl Wtx<'_, '_> {
     fn no_accord_question(&self, b: &Board, what: &NoAccord) -> Question {
         let mut q = self.no_accord_question_text(what);
         q.escalation = Some(what.escalation());
+        if q.accepts_text_only() {
+            q.context
+                .push_str(" Answer with text alone to hand the author guidance for another round.");
+        }
         if let NoAccord::Correction { finding_id, .. } = what {
             super::correction::describe_exception(b, &mut q, finding_id);
         }
@@ -578,12 +582,11 @@ impl Wtx<'_, '_> {
     fn no_accord_question_text(&self, what: &NoAccord) -> Question {
         let n = what.limit();
         let options = no_accord_options(what.what(), n);
-        let guidance = " Answer with text alone to hand the author guidance for another round.";
         match what {
             NoAccord::Design { done, .. } => Question {
                 title: "Design rounds exhausted".into(),
                 context: format!(
-                    "The architect and challenger have not converged after {done} design rounds. Both positions are in the design and decisions views.{guidance}"
+                    "The architect and challenger have not converged after {done} design rounds. Both positions are in the design and decisions views."
                 ),
                 options,
                 recommendation: "Read the latest challenge; continue if the disagreement looks resolvable, otherwise stop.".into(),
@@ -594,7 +597,7 @@ impl Wtx<'_, '_> {
             NoAccord::Breakdown { done, .. } => Question {
                 title: "Plan rounds exhausted".into(),
                 context: format!(
-                    "The planner and architect have not agreed on a plan after {done} rounds.{guidance}"
+                    "The planner and architect have not agreed on a plan after {done} rounds."
                 ),
                 options,
                 recommendation: "Read the architect's latest challenge; continue if it looks resolvable.".into(),
@@ -605,7 +608,7 @@ impl Wtx<'_, '_> {
             NoAccord::Review { task_id, cycles, .. } => Question {
                 title: format!("Task {task_id} reached its review-cycle limit"),
                 context: format!(
-                    "Task {task_id} has been challenged in review {cycles} times. The latest dissent is in the decisions view.{guidance}"
+                    "Task {task_id} has been challenged in review {cycles} times. The latest dissent is in the decisions view."
                 ),
                 options,
                 recommendation: "Read the reviewer's latest challenge; continue if the remaining disagreement looks resolvable.".into(),
@@ -616,7 +619,7 @@ impl Wtx<'_, '_> {
             NoAccord::Output { phase, done, .. } => Question {
                 title: format!("Phase {phase}: document rounds exhausted"),
                 context: format!(
-                    "The author and checker of phase {phase} have not converged after {done} rounds. The latest document and the checker's challenge are in the design and decisions views.{guidance}"
+                    "The author and checker of phase {phase} have not converged after {done} rounds. The latest document and the checker's challenge are in the design and decisions views."
                 ),
                 options,
                 recommendation: "Read the checker's latest challenge; continue if the disagreement looks resolvable, otherwise accept the latest document or stop.".into(),
@@ -629,7 +632,7 @@ impl Wtx<'_, '_> {
             } => Question {
                 title: "Correction rounds exhausted".into(),
                 context: format!(
-                    "Verification has sent work back for correction {rounds} times; finding {finding_id} needs another round.{guidance}"
+                    "Verification has sent work back for correction {rounds} times; finding {finding_id} needs another round."
                 ),
                 options,
                 recommendation: "Look at the failing criteria in the acceptance view; continue if the failures look fixable, or accept an exception.".into(),

@@ -440,6 +440,7 @@ impl Engine {
             let objective = &agent.assignment.objective_id;
             let mut records = tx.list_records(objective, kinds(agent.job.kind))?;
             let board = wtx::load_board(tx, &self.inner, objective, false)?;
+            workflow::refresh_job_answers(&board, &mut agent.job);
             if agent.job.kind == accord_core::JobKind::Verify {
                 // A running job may have reported more evidence since launch.
                 // Refresh just its work list, keeping the pinned handoff intact.
@@ -499,6 +500,17 @@ impl Engine {
         reads::get_record(&self.inner, who, req)
     }
 
+    /// Authorized partial board for rendering the inbox only. Includes
+    /// questions, context notes and asking jobs. None if no questions match.
+    pub fn inbox_board(
+        &self,
+        who: &Identity,
+        objective_id: &str,
+        include_closed: bool,
+    ) -> Result<Option<accord_board::Board>> {
+        reads::inbox_board(&self.inner, who, objective_id, include_closed)
+    }
+
     /// An objective's assignments, jobs and attempts.
     pub fn activity(&self, who: &Identity, objective_id: &str) -> Result<Activity> {
         reads::activity(&self.inner, who, objective_id)
@@ -511,6 +523,16 @@ impl Engine {
 
     /// An artifact's bytes.
     pub fn get_artifact(&self, who: &Identity, sha256: &str) -> Result<Vec<u8>> {
+        self.get_artifact_with_metadata(who, sha256)
+            .map(|(bytes, _)| bytes)
+    }
+
+    /// Read an artifact and display metadata visible in the same grant.
+    pub fn get_artifact_with_metadata(
+        &self,
+        who: &Identity,
+        sha256: &str,
+    ) -> Result<(Vec<u8>, ArtifactRef)> {
         reads::get_artifact(&self.inner, who, sha256)
     }
 

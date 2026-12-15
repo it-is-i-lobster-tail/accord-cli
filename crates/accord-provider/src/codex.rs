@@ -247,6 +247,16 @@ pub(crate) struct CodexStream {
 }
 
 impl CodexStream {
+    fn attach(spec: &mut ProcSpec) -> Arc<Mutex<Self>> {
+        let stream = Arc::new(Mutex::new(Self::default()));
+        let sink = stream.clone();
+        spec.capture_stdout = false;
+        spec.on_line = Some(Box::new(move |b| {
+            sink.lock().unwrap_or_else(|e| e.into_inner()).line(b)
+        }));
+        stream
+    }
+
     pub fn line(&mut self, b: &[u8]) {
         let b = b.trim_ascii();
         if !b.starts_with(b"{") {
@@ -310,8 +320,6 @@ impl Provider for CodexProvider {
             &[&self.cfg.env, &inv.env, &token_env],
         );
 
-        let stream = Arc::new(Mutex::new(CodexStream::default()));
-        let s2 = stream.clone();
         let mut spec = ProcSpec::new(
             &self.cfg.binary,
             codex_args(&self.cfg, &inv, last_msg_s),
@@ -322,9 +330,7 @@ impl Provider for CodexProvider {
         spec.log_path = inv.log_path.clone();
         spec.timeout = inv.timeout;
         spec.secrets = vec![token.clone()];
-        spec.on_line = Some(Box::new(move |b| {
-            s2.lock().unwrap_or_else(|e| e.into_inner()).line(b)
-        }));
+        let stream = CodexStream::attach(&mut spec);
         let (pr, end) = run_process(spec, &cancel).await?;
 
         let st = std::mem::take(&mut *stream.lock().unwrap_or_else(|e| e.into_inner()));
@@ -416,5 +422,43 @@ mod tests {
         s.line(br#"{"type":"turn.failed","error":{"message":"rate limited"}}"#);
         assert!(s.turn_failed);
         assert_eq!(s.err_msg, "rate limited");
+    }
+
+    #[tokio::test]
+    async fn large_stream_reaches_the_parser_without_buffered_stdout() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = r#"
+            printf '%s\n' '{"type":"thread.started","thread_id":"session"}'
+            /bin/dd if=/dev/zero bs=65536 count=1040 2>/dev/null || exit 1
+            printf '\n%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"last"}}'
+            printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":12,"output_tokens":5}}'
+            printf '%s' '{"type":"turn.failed","error":{"message":"stream error"}}'
+            printf 'diagnostic' >&2
+        "#;
+        let mut spec = ProcSpec::new(
+            "/bin/sh",
+            vec!["-c".into(), script.into()],
+            dir.path(),
+            BTreeMap::new(),
+        );
+        let log = dir.path().join("stream.log");
+        spec.log_path = log.clone();
+        let stream = CodexStream::attach(&mut spec);
+        let (result, end) = run_process(spec, &CancellationToken::new()).await.unwrap();
+        assert_eq!(end, ProcEnd::Exited);
+        assert_eq!(result.exit_code, 0);
+        assert_eq!(result.stdout.capacity(), 0);
+        assert!(!result.truncated);
+        assert_eq!(result.stderr_tail(), "diagnostic");
+        let s = stream.lock().unwrap();
+        assert_eq!(s.thread_id, "session");
+        assert_eq!(s.last_message, "last");
+        assert_eq!((s.input_tokens, s.output_tokens), (12, 5));
+        assert!(s.turn_failed);
+        assert_eq!(s.err_msg, "stream error");
+        let bytes = std::fs::read_to_string(log).unwrap();
+        assert!(bytes.len() <= crate::process::MAX_LOG_BYTES);
+        assert!(bytes.contains("bytes omitted by Accord"));
+        assert!(bytes.contains("stream error"));
     }
 }

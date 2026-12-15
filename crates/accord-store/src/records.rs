@@ -11,6 +11,10 @@ use crate::{
 const RECORD_COLS: &str =
     "id, kind, objective_id, key, rev, state, data, created_at, updated_at, updated_by";
 
+// Keep the literal predicate aligned with the partial index in schema.sql.
+pub(crate) const COUNT_OPEN_QUESTIONS: &str =
+    "SELECT COUNT(*) FROM records WHERE kind = 'question' AND state = 'open'";
+
 fn scan_record(r: &Row<'_>) -> Result<Record> {
     let id: String = r.get(0)?;
     let key: Option<String> = r.get(3)?;
@@ -67,6 +71,14 @@ fn scan_revision(r: &Row<'_>) -> Result<Revision> {
 }
 
 impl ReadTx<'_> {
+    /// The service-wide count of open question records, including merged children.
+    pub fn count_open_questions(&self) -> Result<i64> {
+        Ok(self
+            .conn
+            .prepare_cached(COUNT_OPEN_QUESTIONS)?
+            .query_row([], |row| row.get(0))?)
+    }
+
     /// The current record `id`, or [`StoreError::NotFound`].
     pub fn get_record(&self, id: &str) -> Result<Record> {
         self.query_one(
@@ -114,6 +126,46 @@ impl ReadTx<'_> {
         }
         q.push_str(" ORDER BY created_at, id");
         self.query_all(&q, rusqlite::params_from_iter(args), scan_record)
+    }
+
+    /// Only the questions and manager context needed to replay inbox groups.
+    pub fn inbox_records(&self, objective_id: &str, include_closed: bool) -> Result<Vec<Record>> {
+        let filter = if include_closed {
+            ""
+        } else {
+            "AND state = 'open'"
+        };
+        let mut records = self.query_all(
+            &format!(
+                "SELECT {RECORD_COLS} FROM records
+                WHERE objective_id = ?1 AND kind = 'question' {filter}"
+            ),
+            [objective_id],
+            scan_record,
+        )?;
+        if records.is_empty() {
+            return Ok(records);
+        }
+        // A now-closed parent may have taken a duplicate from another parent.
+        // Keep those relationships when replaying context notes in Board::inbox.
+        let history = if include_closed {
+            String::new()
+        } else {
+            format!("UNION ALL SELECT {RECORD_COLS} FROM records WHERE objective_id = ?1 AND kind = 'question'
+             AND state != 'open' AND id IN (
+                 SELECT json_extract(data, '$.target') FROM context_notes
+                 UNION SELECT item.value FROM context_notes c, json_each(c.data, '$.merges') item)")
+        };
+        records.extend(self.query_all(
+            &format!(
+                "WITH context_notes AS (SELECT {RECORD_COLS} FROM records WHERE objective_id = ?1
+                AND kind = 'manager_note' AND json_extract(data, '$.kind') = 'context')
+                SELECT {RECORD_COLS} FROM context_notes {history}"
+            ),
+            [objective_id],
+            scan_record,
+        )?);
+        Ok(records)
     }
 
     /// All objective records ordered by (created_at, id).

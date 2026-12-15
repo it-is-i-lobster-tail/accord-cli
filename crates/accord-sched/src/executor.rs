@@ -168,6 +168,7 @@ fn prepare_attempt(
         ws: Workspace::default(),
         extras,
     };
+    accord_engine::workflow::refresh_job_answers(&jc.board, &mut jc.job);
     // 2. Workspace.
     match prepare(layout, insp, &jc) {
         Ok(ws) => jc.ws = ws,

@@ -30,9 +30,9 @@ use crate::board::{Board, Published, Task};
 use crate::interface::{InterfaceAsk, OPT_ANSWER};
 
 /// Key of the per-task objects in a task-scoped phase's published data.
-pub const TASKS_KEY: &str = "tasks";
+pub const TASKS_KEY: &str = OutputScope::TASKS_KEY;
 /// Key of the per-criterion objects in verify's published data.
-pub const CRITERIA_KEY: &str = "criteria";
+pub const CRITERIA_KEY: &str = OutputScope::CRITERIA_KEY;
 
 /// What a job receives: the JSON object of typed inputs and one-line notes
 /// about inputs that are not there.
@@ -69,10 +69,8 @@ impl Inputs {
         } else {
             source.outputs.scope
         };
-        let group = match scope {
-            OutputScope::Task => TASKS_KEY,
-            OutputScope::Criterion => CRITERIA_KEY,
-            OutputScope::Phase => return Vec::new(),
+        let Some(group) = scope.group_key() else {
+            return Vec::new();
         };
         phase[group]
             .as_object()
@@ -88,10 +86,13 @@ fn obj() -> Map<String, Value> {
     Map::new()
 }
 
-fn merge(into: &mut Map<String, Value>, from: Option<&Value>) {
+fn merge(into: &mut Map<String, Value>, from: Option<&Value>, scope: OutputScope) {
     if let Some(Value::Object(m)) = from {
         for (k, v) in m {
-            into.insert(k.clone(), v.clone());
+            // Legacy plans could declare the grouping key as a field.
+            if scope.group_key() != Some(k.as_str()) {
+                into.entry(k.clone()).or_insert_with(|| v.clone());
+            }
         }
     }
 }
@@ -232,7 +233,6 @@ impl Board {
                         c.data.tasks.iter().map(|t| t.commit.as_str()).collect();
                     out.insert("merged".into(), json!(merged));
                 }
-                merge(&mut out, Some(&declared));
             }
             Some(PhaseKind::Verify) if done => {
                 let mut crits = obj();
@@ -273,18 +273,25 @@ impl Board {
                 m.insert("head".into(), json!(t.data.candidate_commit));
                 let files = p
                     .and_then(|p| p.data.service.get(&t.rec.id))
+                    .filter(|s| {
+                        s["base"] == t.data.base_commit && s["head"] == t.data.candidate_commit
+                    })
                     .and_then(|s| s.get("files"))
                     .cloned()
-                    .unwrap_or_else(|| json!([]));
+                    .unwrap_or(Value::Null);
                 m.insert("files".into(), files);
-                merge(&mut m, p.and_then(|p| p.data.submitted.get(&t.rec.id)));
+                merge(
+                    &mut m,
+                    p.and_then(|p| p.data.submitted.get(&t.rec.id)),
+                    OutputScope::Task,
+                );
                 tasks.insert(t.rec.id.clone(), Value::Object(m));
             }
             if !tasks.is_empty() {
                 out.insert(TASKS_KEY.into(), Value::Object(tasks));
             }
-        } else if phase.kind.builtin() != Some(PhaseKind::Integrate) {
-            merge(&mut out, Some(&declared));
+        } else {
+            merge(&mut out, Some(&declared), phase.service_scope());
         }
         if let Some(p) = p
             && done

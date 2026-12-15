@@ -501,7 +501,7 @@ pub(crate) fn apply(w: &mut Wtx<'_, '_>, i: usize, ch: &Change) -> Result<()> {
             let p: TaskSubmit = ch.decode()?;
             let phase = b.task_phase(t).cloned();
             let data = match &phase {
-                Some(ph) if w.agent.is_some() => w.check_outputs(ph, p.data.as_ref())?,
+                Some(ph) => w.check_outputs(ph, p.data.as_ref())?,
                 _ => p.data.clone(),
             };
             let obs = match w.eng.inspector() {
@@ -531,9 +531,16 @@ pub(crate) fn apply(w: &mut Wtx<'_, '_>, i: usize, ch: &Change) -> Result<()> {
                             pb.submitted.remove(&tid);
                         }
                     }
-                    if let Some(f) = files {
-                        pb.service.insert(tid, serde_json::json!({ "files": f }));
-                    }
+                    // Always replace the previous snapshot, including when
+                    // inspection is unavailable for this submission.
+                    pb.service.insert(
+                        tid,
+                        serde_json::json!({
+                            "base": d.base_commit,
+                            "head": d.candidate_commit,
+                            "files": files,
+                        }),
+                    );
                 })?;
             }
             Ok(())
@@ -729,7 +736,7 @@ pub(crate) fn apply(w: &mut Wtx<'_, '_>, i: usize, ch: &Change) -> Result<()> {
             let mut d = q.data.clone();
             d.answer = Some(ans.clone());
             if overriding {
-                d.manager = None;
+                d.overridden_manager = d.manager.take();
             }
             w.update(&r.id, QuestionState::Answered.as_str(), &d, &actor)?;
             w.on_answer(&r.id, &d)?;

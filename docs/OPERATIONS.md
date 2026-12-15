@@ -65,6 +65,12 @@ outcome in a private report to the maintainer.
 
 ## Sign-in and model discovery
 
+For Claude workers, use Claude Code 2.1.257 or later. Accord supplies
+instructions and skills through a private file with `--append-system-prompt-file`
+and uses `--system-prompt-snapshot off` to refresh them on resume. If the
+CLI rejects either [system prompt flag](https://code.claude.com/docs/en/cli-reference#system-prompt-flags),
+update the `claude` binary used by the service.
+
 Opening **Local tools** or selecting **Check again** runs
 `claude auth status --json` and `codex login status` for detected tools
 under the service account. A timeout or unfamiliar response shows an

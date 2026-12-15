@@ -361,6 +361,87 @@ fn worker_checkin_consistent_during_answer() {
 }
 
 #[test]
+fn board_activity_and_inbox_have_bounded_query_counts() {
+    use accord_core::Identity;
+    use accord_store::reader_statement_count;
+    let mut h = Harness::new("inbox_history");
+    let obj = h.create(vec![]);
+    let job = h.queued().remove(0);
+    assert!(
+        h.eng
+            .inbox_board(&Identity::User, &obj, false)
+            .unwrap()
+            .is_none()
+    );
+    let claimed = h.claim(&job.id);
+    h.report_as(&claimed.who, vec![wide_question("format?", None)])
+        .unwrap();
+    let measure = |jobs| {
+        let before = reader_statement_count();
+        let board = h.eng.board(&obj).unwrap();
+        let first = reader_statement_count();
+        let activity = h.eng.activity(&Identity::User, &obj).unwrap();
+        let second = reader_statement_count();
+        let inbox = h
+            .eng
+            .inbox_board(&Identity::User, &obj, false)
+            .unwrap()
+            .unwrap();
+        let counts = [
+            first - before,
+            second - first,
+            reader_statement_count() - second,
+        ];
+        assert!(counts.iter().all(|n| *n > 0));
+        eprintln!("{jobs} jobs, reader statements for board, activity, inbox {counts:?}");
+        assert_eq!(board.jobs().len(), jobs);
+        assert_eq!(board.attempts(), activity.attempts);
+        let expected = h
+            .eng
+            .query(|tx| {
+                let mut ordered = Vec::new();
+                for j in &activity.jobs {
+                    ordered.extend(tx.list_attempts_by_job(&j.id)?);
+                }
+                Ok(ordered)
+            })
+            .unwrap();
+        assert_eq!(activity.attempts, expected);
+        assert!(inbox.attempts().is_empty());
+        assert_eq!(inbox.questions(), board.questions());
+        assert_eq!(inbox.jobs().len(), 1);
+        assert_eq!(inbox.jobs()[0].id, job.id);
+        counts
+    };
+    let one = measure(1);
+    h.eng
+        .exec(|tx| {
+            for i in 1..120 {
+                let mut copy = job.clone();
+                copy.id = format!("job_extra_{i}");
+                copy.dedupe_key = copy.id.clone();
+                assert!(tx.insert_job(&copy)?);
+                // Empty jobs, running attempts and retries inserted out of order.
+                for n in (1..=i % 3).rev() {
+                    let mut attempt = claimed.attempt.clone();
+                    attempt.n = n;
+                    attempt.job_id = copy.id.clone();
+                    attempt.id = accord_core::ids::attempt_id(&copy.id, n);
+                    attempt.request_id = accord_core::ids::attempt_request_id(&attempt.id);
+                    attempt.token_hash.clear();
+                    if n == 1 && i % 3 == 2 {
+                        attempt.state = accord_core::AttemptState::Abandoned;
+                    }
+                    tx.create_attempt(&attempt)?;
+                }
+            }
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(measure(120), one);
+}
+
+#[test]
 fn worker_checkin_query_count_is_constant() {
     let mut h = Harness::new("worker_checkin_query_count_is_constant");
     h.create(vec![]);

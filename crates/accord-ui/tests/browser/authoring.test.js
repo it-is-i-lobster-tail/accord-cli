@@ -385,6 +385,32 @@ async function saveDialog(page, message) {
     await page.waitForFunction(() => document.querySelector('.code-text').value.includes('inputs: [objective, design.risk]'));
     check(true, 'choosing items and a field writes `inputs`');
 
+    const tVerify = tcards.nth(3);
+    await tVerify.locator('.pgroup-summary', { hasText: 'Data' }).click();
+    const inputs = tVerify.getByRole('radiogroup', { name: 'Author inputs' });
+    const expectInputs = async (mode, value) => {
+      await page.waitForFunction((wanted) => {
+        const phase = document.querySelector('.code-text').value.split('  - id: verify\n').at(-1);
+        return (phase.match(/^    inputs: (.+)$/m)?.[1] || null) === wanted;
+      }, value);
+      await waitValid(page);
+      check(await inputs.getByRole('radio', { name: mode }).isChecked(), `the picker shows ${mode} for ${value || 'omitted inputs'}`);
+    };
+    await expectInputs('Default', null);
+    await inputs.getByText('None', { exact: true }).click();
+    await expectInputs('None', '[]');
+    await tVerify.getByLabel('Add a field of an earlier phase').selectOption('implement.head');
+    await expectInputs('Custom', '[implement.head]');
+    await tVerify.getByRole('button', { name: 'Remove implement.head' }).click();
+    await expectInputs('None', '[]');
+    await inputs.getByText('Custom', { exact: true }).click();
+    await tVerify.getByLabel('Add a field of an earlier phase').selectOption('implement.head');
+    await expectInputs('Custom', '[$defaults, implement.head]');
+    check(!(await tVerify.textContent()).includes('Also listed: $defaults'), 'defaults are recognized alongside explicit fields');
+    await H.shot(page, 'a06d-custom-inputs');
+    await inputs.getByText('Default', { exact: true }).click();
+    await expectInputs('Default', null);
+
     await tImpl.locator('.pgroup-summary', { hasText: 'Communication' }).click();
     await tImpl.getByRole('button', { name: 'Add contact' }).click();
     await tImpl.getByLabel('Contact 1', { exact: true }).selectOption('design');
@@ -443,6 +469,11 @@ async function saveDialog(page, message) {
     const chainShown = await implDetail.locator('.pv-chain').first().textContent();
     check(chainShown.startsWith('consult design → consult the manager → fail') && chainShown.includes('passed over: consult research'), `the preview shows the effective chain after the skip (${chainShown})`);
     check((await implDetail.textContent()).includes('design → risk'), 'the preview lists the inputs');
+    check((await implDetail.textContent()).includes('Checker fields') && (await implDetail.textContent()).includes('design → breaking'), 'checker defaults remain independent of author inputs');
+    const verifierDetail = page.locator('.pv-detail', { has: page.locator('.pv-detail-id', { hasText: /^verify$/ }) });
+    await verifierDetail.locator('summary').click();
+    const verifierFields = await verifierDetail.textContent();
+    check(verifierFields.includes('design → risk') && !verifierFields.includes('implement → head'), 'the default verifier preview excludes implementation fields');
     await H.shot(page, 'a06c-typed-preview');
     await page.getByRole('tab', { name: 'Flow' }).click();
     await page.locator('.flow-svg').waitFor();

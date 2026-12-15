@@ -79,20 +79,24 @@ fn is_job_escalation(q: &Question) -> bool {
     )
 }
 
-/// Answered questions naming `id` (blocks or subject), excluding job-retry
-/// escalations.
+/// Answers naming a task plus objective-wide agent and product decisions.
 fn answers_for(b: &Board, id: &str) -> Vec<Value> {
     b.questions()
         .iter()
         .filter(|q| q.state == QuestionState::Answered && !is_job_escalation(&q.data))
-        .filter(|q| q.data.subject_id == id || q.data.blocks.iter().any(|x| x == id))
-        .map(|q| json!({"question_id": q.rec.id, "title": q.data.title, "answer": q.data.answer}))
+        .filter(|q| {
+            q.data.subject_id == id
+                || q.data.blocks.iter().any(|x| x == id)
+                || (q.data.blocks.is_empty()
+                    && matches!(q.data.escalation, None | Some(Escalation::ProductFinding)))
+        })
+        .filter_map(answer_context)
         .collect()
 }
 
 /// Answered objective-wide agent / product questions.
 fn objective_answers(b: &Board) -> Vec<Value> {
-    // The user's answers and guidance: plain and product questions, plus
+    // Answers and guidance: plain and product questions, plus
     // round, approval and acceptance escalations answered with text.
     b.questions()
         .iter()
@@ -112,8 +116,25 @@ fn objective_answers(b: &Board) -> Vec<Value> {
                     _ => false,
                 }
         })
-        .map(|q| json!({"question_id": q.rec.id, "title": q.data.title, "answer": q.data.answer}))
+        .filter_map(answer_context)
         .collect()
+}
+
+fn answer_context(q: &accord_board::Question) -> Option<Value> {
+    let answer = accord_board::question_answer(q)?;
+    Some(json!({"question_id": q.rec.id, "title": q.data.title, "answer": answer}))
+}
+
+/// Refresh mutable guidance at launch and check-in, preserving the rest
+/// of the queued input and any pinned handoff.
+pub fn refresh_job_answers(b: &Board, job: &mut Job) {
+    let Some(slot) = job.input.as_mut().and_then(|v| v.get_mut("answers")) else {
+        return;
+    };
+    *slot = Value::Array(match job.kind {
+        JobKind::Implement | JobKind::Review => answers_for(b, &job.subject_id),
+        _ => objective_answers(b),
+    });
 }
 
 fn task_suffix(b: &Board, task_id: &str) -> String {
@@ -1242,6 +1263,16 @@ impl Wtx<'_, '_> {
                     }
                 }
                 match j.state {
+                    JobState::Queued
+                        if wt.input.get("answers").is_some()
+                            && j.input.as_ref().and_then(|input| input.get("answers"))
+                                != wt.input.get("answers") =>
+                    {
+                        if let Some(input) = j.input.as_mut() {
+                            input["answers"] = wt.input["answers"].clone();
+                            self.tx.update_job(&j)?;
+                        }
+                    }
                     // A queued verify retry carries what is still lacking.
                     JobState::Queued
                         if j.kind == JobKind::Verify && j.input.as_ref() != Some(&wt.input) =>
