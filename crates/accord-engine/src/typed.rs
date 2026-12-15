@@ -174,10 +174,6 @@ impl Wtx<'_, '_> {
             ));
         }
         let declared = &phase.outputs.declared;
-        if declared.is_empty() && phase.is_document() {
-            // A document kind without declared outputs: free-form data.
-            return Ok(data.cloned());
-        }
         let mut problems = Vec::new();
         let builtin = phase.builtin_outputs();
         if let Some(Value::Object(m)) = data {
@@ -189,6 +185,14 @@ impl Wtx<'_, '_> {
                     ));
                 }
             }
+        }
+        if declared.is_empty() && phase.is_document() {
+            // Free-form document fields must still respect the built-in names.
+            return if problems.is_empty() {
+                Ok(data.cloned())
+            } else {
+                Err(validation_error("data is invalid", &problems))
+            };
         }
         let v = data.cloned().unwrap_or(Value::Null);
         for p in validate_outputs(declared, &v) {
