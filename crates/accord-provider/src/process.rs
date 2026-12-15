@@ -255,6 +255,7 @@ fn open_log(path: &Path, secrets: &[Vec<u8>]) -> Result<LogFile, ProviderError> 
     }
     let f = std::fs::OpenOptions::new()
         .create(true)
+        .truncate(false)
         .read(true)
         .write(true)
         .mode(0o600)
