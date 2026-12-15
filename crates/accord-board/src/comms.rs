@@ -7,6 +7,8 @@
 //! back (the agent may not submit and parks); `nothing` and `part` tickets
 //! block no scheduling at all.
 
+use std::collections::HashMap;
+
 use accord_core::record::{ConsultationState, Escalation, QuestionState, Ticket, TicketBlocks};
 use accord_core::{Job, JobState};
 use accord_plan::ResolvedPhase;
@@ -88,6 +90,30 @@ pub fn inbox_rank(blocks: &str) -> usize {
 
 fn is_zero(n: &i64) -> bool {
     *n == 0
+}
+
+#[derive(Default)]
+struct MergeParents<'a>(HashMap<&'a str, &'a str>);
+
+impl MergeParents<'_> {
+    fn descends_from<'a>(&'a self, mut id: &'a str, ancestor: &str) -> bool {
+        loop {
+            if id == ancestor {
+                return true;
+            }
+            let Some(parent) = self.0.get(id) else {
+                return false;
+            };
+            id = parent;
+        }
+    }
+
+    fn root<'a>(&'a self, mut id: &'a str) -> &'a str {
+        while let Some(parent) = self.0.get(id) {
+            id = parent;
+        }
+        id
+    }
 }
 
 /// The typed answer of an answered question: `{question_id, option_key?,
@@ -324,7 +350,8 @@ impl Board {
     fn context_for(&self, qid: &str) -> Option<&crate::board::ManagerNote> {
         self.manager_notes()
             .iter()
-            .rfind(|n| n.data.kind == "context" && n.data.target == qid)
+            .filter(|n| n.data.kind == "context" && n.data.target == qid)
+            .max_by_key(|n| n.data.context_sequence)
     }
 
     /// Manager-identified duplicates can share an answer only when both are
@@ -344,33 +371,65 @@ impl Board {
             && a.data.options == b.data.options
     }
 
-    /// The question `qid` was merged into by the manager, if any.
-    pub fn merged_into(&self, qid: &str) -> Option<String> {
-        self.manager_notes()
+    /// Replay context replacements in creation order. Reassignment transfers
+    /// ownership permanently, even if the new parent later drops the child.
+    fn recorded_merge_parents(&self) -> MergeParents<'_> {
+        let mut parents = MergeParents::default();
+        let mut notes: Vec<_> = self
+            .manager_notes()
             .iter()
-            .filter(|n| n.data.kind == "context" && n.data.merges.iter().any(|m| m == qid))
-            .map(|n| n.data.target.clone())
-            .next_back()
-            .filter(|parent| self.can_merge_questions(parent, qid))
+            .filter(|n| n.data.kind == "context")
+            .collect();
+        // Stable sorting keeps the board's record order among legacy notes.
+        notes.sort_by_key(|n| n.data.context_sequence);
+        for note in notes {
+            let target = note.data.target.as_str();
+            parents.0.retain(|_, parent| *parent != target);
+            for child in &note.data.merges {
+                if self.can_merge_questions(target, child) && !parents.descends_from(target, child)
+                {
+                    parents.0.insert(child, target);
+                }
+            }
+        }
+        parents
     }
 
-    /// Whether open question `q` was merged by the manager into another
-    /// question that is still open: it is then not an inbox item of its
-    /// own (it is listed under that item's `merged`, and answering that
-    /// item answers it).
+    fn merge_parents(&self) -> MergeParents<'_> {
+        let mut parents = self.recorded_merge_parents();
+        parents.0.retain(|child, parent| {
+            [child, parent].iter().all(|id| {
+                self.question_by_id(id)
+                    .is_some_and(|q| q.state == QuestionState::Open)
+            })
+        });
+        parents
+    }
+
+    /// Would attaching any of these children make the target its own ancestor?
+    pub fn merge_would_cycle(&self, target: &str, children: &[String]) -> bool {
+        let parents = self.recorded_merge_parents();
+        children
+            .iter()
+            .any(|child| parents.descends_from(target, child))
+    }
+
+    /// The current open parent of a merged question.
+    pub fn merged_into(&self, qid: &str) -> Option<String> {
+        self.merge_parents().0.get(qid).map(|id| (*id).to_owned())
+    }
+
+    /// Whether this question is displayed under an open ancestor in the inbox.
     pub fn merged_away(&self, q: &Question) -> bool {
-        q.state == QuestionState::Open
-            && self
-                .merged_into(&q.rec.id)
-                .and_then(|p| self.question_by_id(&p))
-                .is_some_and(|p| p.state == QuestionState::Open)
+        self.merged_into(&q.rec.id).is_some()
     }
 
-    /// The open questions merged into `qid` (they share its answer).
+    /// All open descendants share an answer, including nested duplicates.
     pub fn merged_open(&self, qid: &str) -> Vec<&Question> {
+        let parents = self.merge_parents();
         self.open_questions()
             .into_iter()
-            .filter(|q| self.merged_into(&q.rec.id).as_deref() == Some(qid))
+            .filter(|q| q.rec.id != qid && parents.descends_from(&q.rec.id, qid))
             .collect()
     }
 
@@ -403,26 +462,26 @@ impl Board {
     /// manager's rewrite is attached.
     pub fn inbox(&self) -> Vec<(&Question, InboxItem)> {
         let rank = inbox_rank;
+        let parents = self.merge_parents();
+        let mut descendants: HashMap<&str, Vec<String>> = HashMap::new();
+        for question in self.open_questions() {
+            let id = question.rec.id.as_str();
+            let root = parents.root(id);
+            if root != id {
+                descendants.entry(root).or_default().push(id.to_owned());
+            }
+        }
         let mut items: Vec<(&Question, InboxItem)> = self
             .open_questions()
             .into_iter()
-            .filter(|q| !self.merged_away(q))
+            .filter(|q| !parents.0.contains_key(q.rec.id.as_str()))
             .map(|q| {
                 let note = self.context_for(&q.rec.id);
                 let item = InboxItem {
                     question_id: q.rec.id.clone(),
                     blocks: self.question_blocks(q),
                     manager_summary: note.map(|n| n.data.text.clone()),
-                    merged: note
-                        .map(|n| {
-                            n.data
-                                .merges
-                                .iter()
-                                .filter(|id| self.can_merge_questions(&q.rec.id, id))
-                                .cloned()
-                                .collect()
-                        })
-                        .unwrap_or_default(),
+                    merged: descendants.remove(q.rec.id.as_str()).unwrap_or_default(),
                     order: note.map_or(0, |n| n.data.order),
                 };
                 (q, item)

@@ -927,7 +927,7 @@ pub(crate) fn questions(ctx: &Ctx<'_>, a: &Args) -> Result<Value, ToolError> {
             let r = &q.rec;
             if r.kind != Kind::Question
                 || (!include_closed && r.state != QuestionState::Open.as_str())
-                || board.merged_away(q)
+                || (q.state == QuestionState::Open && !inbox.contains_key(&r.id))
             {
                 continue;
             }

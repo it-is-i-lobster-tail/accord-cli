@@ -1170,3 +1170,133 @@ fn stored_ordinary_merge_only_answers_the_same_question() {
         QuestionState::Open
     );
 }
+
+#[test]
+fn independent_context_probe() {
+    let mut h = Harness::new("manager_context_probe");
+    with_manager(&mut h, "context", "manager:\n  can: [add_context]");
+    h.create_with(vec![], Some("context"), None, None).unwrap();
+    let (_, original) = implementer_asks(&mut h);
+    let mut duplicate = h.rec(&original);
+    duplicate.id = "q_context_child".into();
+    duplicate.key.clear();
+    let mut leaf = duplicate.clone();
+    leaf.id = "q_context_leaf".into();
+    h.eng
+        .exec(|tx| {
+            tx.create_record(duplicate, "test", "duplicate")?;
+            tx.create_record(leaf, "test", "leaf")?;
+            Ok(())
+        })
+        .unwrap();
+    ask(&mut h, "summarize decisions");
+    let c = h.claim(&live_manage(&h)[0].id);
+    let note = |target: &str, merges: &[&str], text: &str| {
+        ch(
+            Op::ManagerNote,
+            &ManagerNoteOp {
+                kind: "context".into(),
+                target: target.into(),
+                merges: merges.iter().map(|s| (*s).into()).collect(),
+                text: text.into(),
+                ..Default::default()
+            },
+        )
+    };
+    h.report_as(
+        &c.who,
+        vec![
+            note(&original, &["q_context_child"], "root"),
+            note("q_context_child", &["q_context_leaf"], "child"),
+        ],
+    )
+    .unwrap();
+    want_code(
+        h.report_as(&c.who, vec![note("q_context_leaf", &[&original], "cycle")]),
+        Code::Invalid,
+    );
+    h.answer(
+        &original,
+        Answer {
+            text: "equals".into(),
+            ..Default::default()
+        },
+    );
+    for id in [&original, "q_context_child", "q_context_leaf"] {
+        assert_eq!(
+            h.board().question_by_id(id).unwrap().state,
+            QuestionState::Answered
+        );
+    }
+}
+
+#[test]
+fn independent_context_probe_tied_clock() {
+    let mut h = Harness::new("manager_context_tied_clock");
+    with_manager(&mut h, "context", "manager:\n  can: [add_context]");
+    h.create_with(vec![], Some("context"), None, None).unwrap();
+    let (_, original) = implementer_asks(&mut h);
+    let mut duplicate = h.rec(&original);
+    duplicate.id = "q_context_child".into();
+    duplicate.key.clear();
+    h.eng
+        .exec(|tx| {
+            tx.create_record(duplicate, "test", "duplicate")?;
+            Ok(())
+        })
+        .unwrap();
+    ask(&mut h, "summarize decisions");
+    let c = h.claim(&live_manage(&h)[0].id);
+    let now = h.now();
+    let clock = std::sync::Arc::new(accord_core::traits::TestClock::new(now));
+    let store = accord_store::Store::open(h.dir.path(), clock.clone()).unwrap();
+    let engine = accord_engine::Engine::new(accord_engine::EngineOptions {
+        store,
+        config: h.cfg.clone(),
+        version: "test".into(),
+        instance: "inst-1".into(),
+        clock,
+        user_token: USER_TOKEN.into(),
+        inspector: Some(h.inspector.clone()),
+        data_dir: h.dir.path().to_path_buf(),
+    })
+    .unwrap();
+    engine.set_plan_source(h.plans.clone().unwrap());
+    let note = |merges: &[&str], text: &str| {
+        ch(
+            Op::ManagerNote,
+            &ManagerNoteOp {
+                kind: "context".into(),
+                target: original.clone(),
+                merges: merges.iter().map(|s| (*s).into()).collect(),
+                text: text.into(),
+                ..Default::default()
+            },
+        )
+    };
+    let request_id = (0..100)
+        .map(|i| format!("t19-replacement-{i}"))
+        .find(|req| {
+            accord_core::ids::derived_id("mnote", req, 1)
+                > accord_core::ids::derived_id("mnote", req, 2)
+        })
+        .unwrap();
+    engine
+        .report(
+            &c.who,
+            ReportRequest {
+                request_id,
+                objective_id: h.obj.clone(),
+                changes: vec![note(&["q_context_child"], "merge"), note(&[], "release")],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let board = engine.board(&h.obj).unwrap();
+    assert!(
+        board
+            .inbox()
+            .iter()
+            .any(|(q, _)| q.rec.id == "q_context_child")
+    );
+}
