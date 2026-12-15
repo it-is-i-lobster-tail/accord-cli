@@ -218,6 +218,7 @@ async fn claude_new_session_read_only() {
                 model: Some("opus".into()),
                 effort: Some("high".into()),
                 access: Access::ReadOnly,
+                tools: vec!["WebFetch".into(), "WebSearch".into()],
                 deny_shell: vec!["rm -rf".into()],
                 env: BTreeMap::from([("EXTRA".into(), "1".into())]),
                 log_path: log_path.clone(),
@@ -284,7 +285,7 @@ async fn claude_new_session_read_only() {
             "allowed missing {want}: {allowed:?}"
         );
     }
-    for bad in ["Edit", "Write", "WebFetch"] {
+    for bad in ["Edit", "Write", "WebFetch", "WebSearch"] {
         assert!(!allowed.iter().any(|a| a == bad), "read-only allowed {bad}");
     }
     for want in [
@@ -608,6 +609,7 @@ async fn codex_new_and_resume() {
         r#"approval_policy="never""#,
         r#"sandbox_mode="workspace-write""#,
         "sandbox_workspace_write.network_access=false",
+        r#"web_search="disabled""#,
         r#"mcp_servers.accord.url="http://127.0.0.1:45678/mcp""#,
         r#"mcp_servers.accord.bearer_token_env_var="ACCORD_MCP_TOKEN""#,
         r#"mcp_servers.accord.default_tools_approval_mode="approve""#,

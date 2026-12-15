@@ -14,6 +14,7 @@ agents:
     description: Reads the code base and the outside world before anything is designed.
     profile: claude-high
     tools: [WebSearch, WebFetch]
+    network: true
   architect:
     description: Owns the design.
     instructions: |
