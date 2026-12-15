@@ -973,14 +973,19 @@ async fn play(env: &Env, obj: &str, c: &Claimed, commits: &mut u32) {
                 .expect_err("no evidence yet");
             assert!(e.message.contains("accord_complete_verification again") || e.message.contains("call accord_complete_verification"), "{e:?}");
             let log = Env::call(&w, "accord_put_artifact", json!({"name": "run.log", "content": "ok"})).await;
-            for id in &want {
-                let r = Env::call(
-                    &w,
-                    "accord_record_evidence",
-                    json!({"criterion_id": id, "procedure": "ran the export", "result": "pass",
-                           "details": "fine", "artifacts": [log.clone()]}),
-                )
-                .await;
+            for (index, id) in want.iter().enumerate() {
+                let mut args = json!({
+                    "criterion_id": id,
+                    "procedure": "Checked export behavior against the specification",
+                    "result": "pass",
+                    "details": "fine",
+                    "artifacts": [log.clone()]
+                });
+                if index == 1 {
+                    args["command"] = json!("export --invalid-option");
+                    args["exit_code"] = json!(2.0);
+                }
+                let r = Env::call(&w, "accord_record_evidence", args).await;
                 assert_eq!(r["terminal"], false);
             }
             Env::call(&w, "accord_complete_verification", json!({"summary": "all pass"})).await
@@ -1011,6 +1016,19 @@ async fn full_objective_through_tools_only() {
     let ov = Env::call(&u, "accord_board", json!({"objective_id": obj})).await;
     assert_eq!(ov["state"], "completed", "ran {ran:?}: {ov}");
     assert_eq!(ov["readiness"], "ready");
+    let board = env.eng.board(&obj).expect("board");
+    let verify = board.plan().unwrap().phase_by_id("verify").unwrap();
+    let published = board.phase_published(verify);
+    let evidence: Vec<_> = published["criteria"]
+        .as_object()
+        .unwrap()
+        .values()
+        .collect();
+    assert_eq!(evidence.len(), 2);
+    assert!(evidence.contains(&&json!({"result": "pass", "command": null, "exit_code": null})));
+    assert!(evidence.contains(&&json!({
+        "result": "pass", "command": "export --invalid-option", "exit_code": 2
+    })));
     for k in [
         JobKind::Research,
         JobKind::Design,

@@ -403,11 +403,8 @@ fn per_task_outputs_and_builtin_fields_for_a_full_run() {
     let vp = b.phase_published(ver);
     let cr = &vp["criteria"][&ids[0]];
     assert_eq!(cr["result"], "pass", "{vp}");
-    assert_eq!(cr["exit_code"], 0, "{vp}");
-    assert!(
-        cr["command"].as_str().is_some_and(|c| !c.is_empty()),
-        "{vp}"
-    );
+    assert_eq!(cr.get("exit_code"), Some(&serde_json::Value::Null), "{vp}");
+    assert_eq!(cr.get("command"), Some(&serde_json::Value::Null), "{vp}");
     let whole = accord_board::Inputs {
         value: json!({"verify": vp, "implement": p}),
         notes: Vec::new(),

@@ -449,6 +449,8 @@ impl Fx {
                 environment: "default".into(),
                 environment_key: self.board().verification_env_key().into(),
                 procedure: "run the export".into(),
+                command: None,
+                exit_code: None,
                 result,
                 details: format!("details of {id}"),
                 artifacts: Vec::new(),
