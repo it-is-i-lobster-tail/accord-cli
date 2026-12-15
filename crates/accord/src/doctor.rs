@@ -1,22 +1,10 @@
 //! Diagnostics report only stable checks. Never print configuration,
-//! tokens, provider names, paths, error bodies or model responses.
+//! tokens, configured provider names, paths, error bodies or model responses.
 use super::{App, CliError, Result, VERSION};
+use accord_core::tools::{available, local_tools};
 use accord_core::{config, storage, trust};
 use serde_json::json;
 use std::{path::Path, time::Duration};
-
-fn available(name: &str) -> bool {
-    let path = Path::new(name);
-    if path.is_absolute() {
-        return storage::require_executable(path).is_ok();
-    }
-    path.components().count() == 1
-        && std::env::var_os("PATH").is_some_and(|paths| {
-            std::env::split_paths(&paths).any(|dir| {
-                dir.is_absolute() && storage::require_executable(&dir.join(name)).is_ok()
-            })
-        })
-}
 
 impl App {
     pub(crate) async fn doctor(&mut self, repo: Option<&Path>) -> Result<()> {
@@ -71,7 +59,7 @@ impl App {
                 problems.push("No valid repository grant. Check storage and review the checkout before granting trust.");
             }
             if self.cli.url.is_some() || config::endpoint_file(&home).exists() {
-                match tokio::time::timeout(Duration::from_secs(5), self.call("accord_status",json!({}))).await {
+                match tokio::time::timeout(Duration::from_secs(5), self.call_existing("accord_status",json!({}))).await {
                     Ok(Ok(status)) => {
                         scheduler = status["scheduler_on"].as_bool();
                         matching_service = status["version"] == VERSION;
@@ -82,14 +70,14 @@ impl App {
                     _ => problems.push("Endpoint did not answer an authenticated status request. Check the local service and home."),
                 }
             } else {
-                warnings.push("No running daemon detected. Start accordd in the foreground.");
+                warnings.push("No running daemon detected.");
             }
         }
         self.out(&json!({
             "version":VERSION, "os":std::env::consts::OS, "arch":std::env::consts::ARCH,
             "ok":problems.is_empty(), "matching_service":matching_service, "scheduler_on":scheduler,
             "available_disk_bytes":available_disk_bytes,
-            "repository_checked":repo.is_some(), "providers_missing":missing, "problems":problems, "warnings":warnings
+            "repository_checked":repo.is_some(), "providers_missing":missing, "local_tools":local_tools(), "problems":problems, "warnings":warnings
         }))?;
         if problems.is_empty() {
             Ok(())

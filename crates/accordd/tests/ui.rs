@@ -118,3 +118,50 @@ async fn ui_is_served_and_guarded() {
     ct.cancel();
     svc.wait().await.expect("stop");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn editor_move_serves_new_address_and_failed_update_keeps_it_live() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut args = Args::for_home(dir.path());
+    args.bind = Some("127.0.0.1:0".parse().unwrap());
+    args.no_scheduler = true;
+    let stop = CancellationToken::new();
+    let svc = Service::start(&args, stop.clone()).await.unwrap();
+    let owner = config::read_user_token(dir.path()).unwrap();
+    let old = svc.ui_url();
+    let c = http();
+    let preferred = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let port = accord_mcp::set_editor_port(svc.url(), &owner, None, preferred)
+        .await
+        .unwrap();
+    let new = svc.ui_url();
+    assert_ne!(old, new);
+    assert_eq!(c.get(old).send().await.unwrap().status(), 404);
+    assert_eq!(c.get(&new).send().await.unwrap().status(), 200);
+    assert_eq!(
+        c.get(format!("{new}api/tools"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        401
+    );
+    let preference = dir.path().join(config::UI_PORT_FILE);
+    std::fs::create_dir(dir.path().join("backup")).unwrap();
+    std::fs::rename(&preference, dir.path().join("backup/preference")).unwrap();
+    std::fs::create_dir(&preference).unwrap();
+    assert!(
+        accord_mcp::set_editor_port(svc.url(), &owner, None, 19500)
+            .await
+            .is_err()
+    );
+    assert_eq!(svc.ui_url(), new);
+    assert_eq!(c.get(new).send().await.unwrap().status(), 200);
+    stop.cancel();
+    svc.wait().await.unwrap();
+    std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
+}

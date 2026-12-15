@@ -48,6 +48,7 @@ pub mod record;
 pub mod service;
 pub mod storage;
 pub mod timefmt;
+pub mod tools;
 pub mod traits;
 pub mod trust;
 pub mod worker_tools;

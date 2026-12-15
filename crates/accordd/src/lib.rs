@@ -28,14 +28,16 @@
 //! # Bind address
 //!
 //! Without `--bind`, `accordd` listens on `127.0.0.1:7337` ([`DEFAULT_PORT`])
-//! and, if that port is taken, on a free port chosen by the OS. An explicit
+//! and tries up to 999 successive ports if occupied. An explicit
 //! `--bind` is used as given (port 0 = any free port) and failing to bind it
 //! is an error. Clients never assume the port: they read `endpoint.json`.
 
 #![forbid(unsafe_code)]
 
 pub mod config_repo;
+mod ports;
 pub mod ui;
+use accord_ui::EditorPort;
 
 use std::fs::File;
 use std::net::SocketAddr;
@@ -226,6 +228,7 @@ pub fn start_scheduler(cx: SchedulerContext) -> Option<JoinHandle<()>> {
 /// A started service.
 pub struct Service {
     url: String,
+    ports: Arc<ports::Ports>,
     data_dir: PathBuf,
     engine: Engine,
     instance: String,
@@ -341,7 +344,8 @@ impl Service {
         engine.set_plan_source(Arc::new(config_repo.clone()));
         let backend =
             Arc::new(EngineBackend::new(engine.clone(), VERSION).with_config(config_repo.clone()));
-        // The web editor at /ui on the same loopback server.
+        let shutdown = shutdown.child_token();
+        let ports = ports::Ports::new(&data_dir, &ui_token, shutdown.clone());
         let ui = ui::router(
             config_repo.clone(),
             &ui_cfg,
@@ -349,10 +353,9 @@ impl Service {
             &args.allow_host,
             &args.allow_origin,
             start_sync,
+            Arc::downgrade(&(ports.clone() as Arc<dyn EditorPort>)),
         );
-        // Cancelled with `shutdown`, or by us if start-up fails after the
-        // listener is up.
-        let shutdown = shutdown.child_token();
+        let ui = ports.shared_router(ui);
         // Proves to clients that read endpoint.json that this process is the
         // one it names (see `accord_mcp::verify_instance`).
         let instance_key = ids::random_hex(32);
@@ -363,36 +366,26 @@ impl Service {
             instance_key: Some(instance_key.clone()),
             ..HttpOptions::default()
         };
-        let bound = match args.bind {
-            Some(b) => {
-                serve_http_with(backend.clone(), opts(b), shutdown.clone(), ui.clone()).await?
-            }
-            None => {
-                let preferred = SocketAddr::from(([127, 0, 0, 1], DEFAULT_PORT));
-                match serve_http_with(
-                    backend.clone(),
-                    opts(preferred),
-                    shutdown.clone(),
-                    ui.clone(),
-                )
-                .await
+        let mut defaults =
+            ports::candidates(DEFAULT_PORT).map(|port| SocketAddr::from(([127, 0, 0, 1], port)));
+        let mut addr = args.bind.unwrap_or_else(|| defaults.next().unwrap());
+        let bound = loop {
+            match serve_http_with(backend.clone(), opts(addr), shutdown.clone(), ui.clone()).await {
+                Ok(bound) => break bound,
+                Err(ServeError::Bind { source, .. })
+                    if args.bind.is_none() && source.kind() == std::io::ErrorKind::AddrInUse =>
                 {
-                    Ok(b) => b,
-                    Err(ServeError::Bind { source, .. })
-                        if source.kind() == std::io::ErrorKind::AddrInUse =>
-                    {
-                        tracing::info!(
-                            port = DEFAULT_PORT,
-                            "default port in use; picking a free port"
-                        );
-                        let any = SocketAddr::from(([127, 0, 0, 1], 0));
-                        serve_http_with(backend.clone(), opts(any), shutdown.clone(), ui.clone())
-                            .await?
-                    }
-                    Err(e) => return Err(e.into()),
+                    addr = defaults.next().ok_or_else(|| {
+                        DaemonError::Setup("all 1000 default ports are busy".into())
+                    })?;
                 }
+                Err(e) => return Err(e.into()),
             }
         };
+        if let Err(e) = ports.restore(bound.local_addr).await {
+            shutdown.cancel();
+            return Err(DaemonError::Setup(format!("editor port: {e}")));
+        }
         if let Err(e) = config::write_endpoint(
             &data_dir,
             &config::Endpoint {
@@ -433,6 +426,7 @@ impl Service {
         );
         Ok(Service {
             url: bound.url,
+            ports,
             data_dir,
             engine,
             instance,
@@ -468,7 +462,11 @@ impl Service {
 
     /// The web editor's URL (`http://<addr>/ui/`).
     pub fn ui_url(&self) -> String {
-        format!("{}/ui/", self.url.trim_end_matches("/mcp"))
+        let mut addr = *self.ports.shared.get().expect("service started");
+        if let Some(port) = self.ports.separate_port() {
+            addr.set_port(port);
+        }
+        format!("http://{addr}/ui/")
     }
 
     /// This instance's ID.
@@ -502,6 +500,7 @@ impl Service {
                 Err(e) => tracing::warn!(error = %e, "HTTP server task"),
             }
         }
+        self.ports.drain().await;
         if let Some(s) = self.scheduler.take()
             && tokio::time::timeout(SCHEDULER_GRACE, s).await.is_err()
         {

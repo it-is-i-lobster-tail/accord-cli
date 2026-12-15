@@ -833,3 +833,28 @@ button.problem:hover { background: var(--surface-2); }
 .banner-list li { overflow-wrap: anywhere; }
 .project-page { display: flex; flex-direction: column; gap: 14px; max-width: 980px; }
 .project-repo { overflow-wrap: anywhere; font-size: 12.5px; }
+
+.tools-page { max-width: 840px; display: grid; gap: 14px; }
+.tools-list h2 { padding: 14px 20px; font-size: 14px; font-weight: 600; }
+.tool-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; padding: 16px 20px; gap: 8px; border-top: 1px solid var(--border); }
+.tool-row code { margin-left: 4px; }
+.tool-row .hint { margin-top: 4px; }
+.badge-success { color: var(--success); background: var(--success-soft); }
+@media (max-width: 640px) {
+  .app:has(.tools-page) { display: flex; flex-direction: column; }
+  .app:has(.tools-page) .sidebar { padding: 10px; flex: none; }
+  .app:has(.tools-page) .nav { flex-flow: row wrap; }
+  .app:has(.tools-page) .sidebar-foot { position: absolute; top: 0; right: 10px; border: none; }
+  .app:has(.tools-page) .who { display: none; }
+}
+.tools-page { grid-template-columns: minmax(0, 1fr); }
+.model-head { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 10px; padding: 14px 20px; }
+.model-head h2 { padding: 0; }
+.model-head .hint { margin-left: 6px; font-weight: 400; }
+.model-head input { max-width: 100%; width: 210px; }
+.tool-provider, .model-note, .model-empty { padding: 12px 20px; border-top: 1px solid var(--border); }
+.tool-provider summary { font-weight: 600; cursor: pointer; }
+.tool-provider summary .badge { margin-left: 6px; }
+.tool-provider ul { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 215px), 1fr)); gap: 6px 14px; margin-top: 10px; color: var(--text-2); }
+.tool-provider li { overflow-wrap: anywhere; }
+.tool-provider p { margin-top: 8px; }

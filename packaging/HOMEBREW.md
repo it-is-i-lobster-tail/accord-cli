@@ -25,11 +25,13 @@ brew install --formula local/accord-tools/accord
 brew test local/accord-tools/accord
 ```
 
-The test uses a temporary home, checks both installed version strings and links, and validates the default configuration. Run `accordd` in the foreground when ready to start the daemon. For an optional per-user LaunchAgent, pass the stable Homebrew path so the job can start a newer version after an upgrade.
+The test uses a temporary home, checks both installed version strings and links, and validates the default configuration.
 
-```sh
-accord service install --accordd "$(brew --prefix local/accord-tools/accord)/libexec/accordd"
-```
+Run `accord status` to install and start the background service on first use.
+Check the LaunchAgent with `accord service status`. Accord uses the stable
+Homebrew opt path for the daemon. To run in the foreground instead, use
+`accord service uninstall` to disable automatic registration, then run
+`accordd`. Restore background operation with `accord service install`.
 
 ## Upgrade and uninstall
 
@@ -43,7 +45,7 @@ brew upgrade --formula local/accord-tools/accord
 brew test local/accord-tools/accord
 ```
 
-Restart any running daemon with the newly installed binary after upgrading. For the optional LaunchAgent, rerun the service install command above. Before removing the keg, stop the foreground daemon or run `accord service uninstall` if you installed the LaunchAgent. Then run `brew uninstall --formula local/accord-tools/accord`. Accord's data directory belongs to the user and lives outside the keg. The native installer and its cask are documented in the [packaging guide](README.md).
+Restart any running daemon with the newly installed binary after upgrading. For a LaunchAgent, run `accord service install` to restart it. Before removing the keg, stop the foreground daemon or run `accord service uninstall` if you installed the LaunchAgent. Then run `brew uninstall --formula local/accord-tools/accord`. Accord's data directory belongs to the user and lives outside the keg. The native installer and its cask are documented in the [packaging guide](README.md).
 
 ## Qualify the formula in a disposable account
 

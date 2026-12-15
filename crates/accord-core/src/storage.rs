@@ -18,6 +18,7 @@ pub fn check_home(home: &Path) -> crate::Result<()> {
         "trust",
         config::DB_FILE,
         config::CONFIG_FILE,
+        config::UI_PORT_FILE,
         config::USER_TOKEN_FILE,
         config::LOCK_FILE,
         config::ENDPOINT_FILE,

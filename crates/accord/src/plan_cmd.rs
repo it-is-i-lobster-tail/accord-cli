@@ -540,9 +540,19 @@ impl App {
         }
     }
 
-    pub(crate) async fn ui(&mut self, open: bool) -> Result<()> {
+    pub(crate) async fn ui(&mut self, open: bool, command: Option<super::UiCmd>) -> Result<()> {
+        #[cfg(target_os = "macos")]
+        super::autostart::ensure(&self.cli, &self.data_dir()).await?;
         let (url, token, key) = self.endpoint()?;
         let token = token.ok_or_else(|| CliError::Other("no user token".into()))?;
+        if let Some(super::UiCmd::Set(super::UiSetting::Port { port })) = command {
+            let actual =
+                accord_mcp::set_editor_port(&url, &token, key.as_deref(), port.get()).await?;
+            self.out(&json!({"preferred_port":port,"port":actual}))?;
+            if !open {
+                return Ok(());
+            }
+        }
         let link = accord_mcp::editor_session_url(&url, &token, key.as_deref()).await?;
         self.text(&format!("{link}\n"))?;
         if open {

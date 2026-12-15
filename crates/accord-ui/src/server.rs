@@ -25,10 +25,20 @@ use crate::{
 pub type TokenVerifier = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
 type SessionIssuer = Arc<dyn Fn(&str) -> Option<(String, u64)> + Send + Sync>;
 
+/// Optional daemon control. Only the owner can change the editor listener.
+#[async_trait::async_trait]
+pub trait EditorPort: Send + Sync {
+    /// None while the editor shares the MCP listener.
+    fn separate_port(&self) -> Option<u16>;
+    /// Return the port actually bound, preserving the prior listener on failure.
+    async fn change(&self, owner: &str, port: u16) -> Result<u16, StatusCode>;
+}
+
 /// Authentication and request-origin policy for the web editor.
 #[derive(Clone)]
 pub struct UiAuth {
     verifier: TokenVerifier,
+    ports: Option<std::sync::Weak<dyn EditorPort>>,
     session_issuer: Option<SessionIssuer>,
     allowed_hosts: Vec<String>,
     allowed_origins: Vec<String>,
@@ -49,6 +59,7 @@ impl UiAuth {
     pub fn new(verifier: impl Fn(&str) -> Option<String> + Send + Sync + 'static) -> Self {
         Self {
             verifier: Arc::new(verifier),
+            ports: None,
             session_issuer: None,
             allowed_hosts: Vec::new(),
             allowed_origins: Vec::new(),
@@ -71,6 +82,12 @@ impl UiAuth {
         issue: impl Fn(&str) -> Option<(String, u64)> + Send + Sync + 'static,
     ) -> Self {
         self.session_issuer = Some(Arc::new(issue));
+        self
+    }
+
+    /// Allow the daemon to move the web editor independently of MCP.
+    pub fn with_ports(mut self, ports: std::sync::Weak<dyn EditorPort>) -> Self {
+        self.ports = Some(ports);
         self
     }
 
@@ -156,6 +173,7 @@ pub fn router(backend: Arc<dyn ConfigBackend>, auth: UiAuth) -> Router {
     let state = AppState { backend, auth };
     let api = Router::new()
         .route("/session", session_route)
+        .route("/port/{port}", post(change_port))
         .route("/plans", get(list_plans))
         .route("/plans/validate", post(validate_plan))
         .route("/plans/preview", post(preview_plan))
@@ -172,6 +190,14 @@ pub fn router(backend: Arc<dyn ConfigBackend>, auth: UiAuth) -> Router {
             axum::routing::put(save_project).delete(delete_project),
         )
         .route("/status", get(status))
+        .route(
+            "/tools",
+            get(|| async { ok(accord_core::tools::local_tools()) }),
+        )
+        .route(
+            "/tools/status",
+            post(|| async { ok(crate::local_tools::inspect().await) }),
+        )
         .route("/skills", get(list_skills))
         .route(
             "/skills/{name}",
@@ -499,12 +525,39 @@ async fn session(Extension(p): Extension<Principal>) -> ApiResult {
     ok(json!({ "principal": p.0 }))
 }
 
+async fn change_port(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Path(port): Path<std::num::NonZeroU16>,
+) -> Response {
+    let Some(control) = s.auth.ports.as_ref().and_then(std::sync::Weak::upgrade) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let Some(owner) = headers.get(header::AUTHORIZATION).and_then(bearer) else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    match control.change(owner, port.get()).await {
+        Ok(actual) => actual.to_string().into_response(),
+        Err(status) => status.into_response(),
+    }
+}
+
 async fn issue_session(State(s): State<AppState>, headers: HeaderMap) -> Response {
     if let Some(issue) = &s.auth.session_issuer
         && let Some(owner) = headers.get(header::AUTHORIZATION).and_then(bearer)
         && let Some((token, expires_in)) = issue(owner)
     {
-        return Json(json!({ "token": token, "expires_in": expires_in })).into_response();
+        let mut grant = json!({ "token": token, "expires_in": expires_in });
+        if let Some(port) = s
+            .auth
+            .ports
+            .as_ref()
+            .and_then(std::sync::Weak::upgrade)
+            .and_then(|p| p.separate_port())
+        {
+            grant["port"] = json!(port);
+        }
+        return Json(grant).into_response();
     }
     error_response(
         StatusCode::FORBIDDEN,

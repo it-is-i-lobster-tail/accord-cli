@@ -30,7 +30,7 @@ time.workspace = true
 clap = { version = "4.5", features = ["derive"] }
 thiserror.workspace = true
 tokio.workspace = true
-tokio-util = "0.7"
+tokio-util = { version = "0.7", features = ["rt"] }
 tracing.workspace = true
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "ansi", "env-filter"] }
 

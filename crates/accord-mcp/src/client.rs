@@ -331,6 +331,66 @@ pub async fn verify_instance(url: &str, instance_key: &str) -> Result<(), ToolEr
     Ok(())
 }
 
+/// Move the local editor without restarting the MCP server or workers.
+pub async fn set_editor_port(
+    url: &str,
+    owner: &str,
+    key: Option<&str>,
+    port: u16,
+) -> Result<u16, ToolError> {
+    check_local_url(url)?;
+    if let Some(key) = key {
+        verify_instance(url, key).await?;
+    }
+    let mut endpoint = reqwest::Url::parse(url)
+        .map_err(|_| ToolError::new(codes::PROTOCOL, "invalid editor endpoint URL"))?;
+    endpoint.set_path(&format!("/ui/api/port/{port}"));
+    let mut response = http_client()?
+        .post(endpoint)
+        .timeout(CONNECT_TIMEOUT)
+        .bearer_auth(owner)
+        .send()
+        .await
+        .map_err(|e| unavailable(url, &e))?;
+    match response.status() {
+        reqwest::StatusCode::OK => {}
+        reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN => {
+            return Err(ToolError::new(
+                codes::UNAUTHORIZED,
+                "changing the editor port requires the owner token",
+            ));
+        }
+        reqwest::StatusCode::CONFLICT => {
+            return Err(ToolError::new(
+                codes::PROTOCOL,
+                format!(
+                    "cannot bind or save an editor port in {port}..={}, check the daemon logs",
+                    port.saturating_add(999)
+                ),
+            ));
+        }
+        _ => {
+            return Err(ToolError::new(
+                codes::PROTOCOL,
+                "cannot change editor port, check that accordd is up to date",
+            ));
+        }
+    }
+    let invalid = || ToolError::new(codes::PROTOCOL, "invalid editor port response");
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|_| invalid())? {
+        if body.len() + chunk.len() > 5 {
+            return Err(invalid());
+        }
+        body.extend_from_slice(&chunk);
+    }
+    std::str::from_utf8(&body)
+        .ok()
+        .and_then(|s| s.parse::<u16>().ok())
+        .filter(|n| *n >= port && *n - port < 1000)
+        .ok_or_else(invalid)
+}
+
 /// Exchange an owner credential for a short-lived editor link on the local
 /// daemon. Endpoint discovery supplies an instance key for the usual probe.
 pub async fn editor_session_url(
@@ -390,6 +450,14 @@ pub async fn editor_session_url(
             .is_some_and(|s| s.bytes().all(|b| b.is_ascii_hexdigit()))
     {
         return Err(invalid());
+    }
+    if let Some(port) = grant.get("port") {
+        let port = port
+            .as_u64()
+            .and_then(|n| u16::try_from(n).ok())
+            .filter(|n| *n > 0)
+            .ok_or_else(invalid)?;
+        endpoint.set_port(Some(port)).map_err(|_| invalid())?;
     }
     endpoint.set_path("/ui/");
     endpoint.set_fragment(Some(&format!("token={token}")));

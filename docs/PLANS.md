@@ -838,6 +838,8 @@ private sign-in link with a temporary editor credential in its `#fragment`.
 The page moves the credential to session storage and clears the address
 bar. Run `accord ui --open` to open a new link in the browser. It expires
 after at most one hour and becomes invalid on daemon restart.
+The editor shares the MCP listener by default. To move the editor, see
+[Changing the editor port](OPERATIONS.md#changing-the-editor-port).
 
 - Plans: list with validity and use; a structured editor (phases as an
   ordered list, agents, checks, human involvement, tools, skills, handoff)
@@ -849,6 +851,9 @@ after at most one hour and becomes invalid on daemon restart.
 - A banner reports edits made outside Accord (committed on the next read)
   and files elsewhere in the repository that have problems.
 - History: commits per file with diffs; one click to roll back.
+- **Local tools** shows whether the service can find Claude Code, Codex
+  and Hermes. It also checks sign-in and lists models by Hermes provider.
+  Choose **Check again** to repeat the search.
 - It reads and writes through the same validated operations as the tools, so
   the editor cannot save what a tool would refuse.
 - Access: loopback only, the user token (sent as a bearer header, never in a
