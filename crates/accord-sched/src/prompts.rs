@@ -346,18 +346,9 @@ impl P {
         if !self.2.contains(&it) {
             self.2.push(it);
         }
-        self.1
-            .as_ref()
-            .is_none_or(|l| l.iter().any(|h| h.item() == Some(it)))
-    }
-
-    /// Whether the document of earlier phase `id` goes into the prompt:
-    /// by default every earlier custom document does; a handoff list
-    /// names the ones it wants.
-    fn want_phase(&self, id: &str) -> bool {
-        self.1
-            .as_ref()
-            .is_none_or(|l| l.iter().any(|h| h.phase() == Some(id)))
+        self.1.as_ref().is_none_or(|l| {
+            l.contains(&Handoff::Defaults) || l.iter().any(|h| h.item() == Some(it))
+        })
     }
 
     /// The approved documents of earlier custom phases the handoff wants,
@@ -370,9 +361,6 @@ impl P {
             let Some(p) = plan.phase_by_id(id).filter(|p| p.is_document()) else {
                 continue;
             };
-            if !self.want_phase(id) {
-                continue;
-            }
             let Some(o) = jc.board.output_for_phase(id) else {
                 continue;
             };
@@ -821,9 +809,14 @@ impl P {
         if jc.job.kind == JobKind::Supply {
             return;
         }
+        let Some(plan) = jc.board.plan() else {
+            return;
+        };
+        let checker = crate::planned::is_checker(jc.job.kind);
+        let inputs = jc.board.job_inputs(Some(phase), checker);
         let mut lines = Vec::new();
         for (q, a) in jc.board.interface_asks() {
-            if a.asker_phase != phase.id {
+            if !a.for_role(&phase.id, checker) {
                 continue;
             }
             let target = match a.field_target() {
@@ -842,24 +835,17 @@ impl P {
                 .as_ref()
                 .map(|x| x.text.trim().to_owned())
                 .unwrap_or_default();
-            let line = match a.outcome.as_str() {
+            let mut line = match a.outcome.as_str() {
                 "" => format!("- {}: {target} — waiting for the user", q.rec.id),
                 "added" | "saved" => {
                     let mut l = format!("- {}: {target} — added to the plan", q.rec.id);
-                    if let Some((from, name)) = a.field_target() {
-                        if a.supply_pending() {
-                            l.push_str("; the value is being supplied");
-                        } else {
-                            let _ = write!(l, "; read it as inputs.{from}.{name}");
-                        }
+                    if a.supply_pending() {
+                        l.push_str("; the value is being supplied");
                     }
                     l
                 }
                 "answered" => match a.field_target() {
-                    Some((from, name)) => format!(
-                        "- {}: {target} — the user answered directly; read it as inputs.{from}.{name}",
-                        q.rec.id
-                    ),
+                    Some(_) => format!("- {}: {target} — the user answered directly", q.rec.id),
                     None => format!("- {}: {target} — the user answered: {text}", q.rec.id),
                 },
                 _ => {
@@ -873,6 +859,12 @@ impl P {
                     l
                 }
             };
+            if matches!(a.outcome.as_str(), "added" | "saved" | "answered") && !a.supply_pending() {
+                let paths = inputs.request_paths(plan, &a);
+                if !paths.is_empty() {
+                    let _ = write!(line, "; read it as {}", paths.join(", "));
+                }
+            }
             lines.push(line);
         }
         if lines.is_empty() {

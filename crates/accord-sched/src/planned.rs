@@ -103,10 +103,10 @@ pub(crate) fn plan_extras(
             out.phase_id.clone_from(&p.id);
             out.kind.clone_from(&p.custom);
         }
-        out.earlier = plan
-            .phases_before(&p.id)
-            .iter()
-            .map(|x| x.id.clone())
+        out.earlier = p
+            .typed_inputs(plan, checker)
+            .into_iter()
+            .filter_map(|h| h.phase().map(str::to_owned))
             .collect();
     }
     out.agent.clone_from(&agent.name);
@@ -114,13 +114,7 @@ pub(crate) fn plan_extras(
     out.tools.clone_from(&agent.tools);
     out.tools_deny.clone_from(&agent.tools_deny);
     out.network = agent.network;
-    out.handoff = phase.and_then(|p| {
-        if checker {
-            p.check.as_ref().and_then(|c| c.handoff.clone())
-        } else {
-            p.handoff.clone()
-        }
-    });
+    out.handoff = phase.and_then(|p| p.role_inputs(checker).map(<[_]>::to_vec));
     out.phase = phase.cloned();
     out.interface_off =
         kind == JobKind::Supply || phase.is_some_and(|p| p.max_interface_requests == 0);
