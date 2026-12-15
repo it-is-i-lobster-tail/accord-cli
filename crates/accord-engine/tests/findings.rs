@@ -34,6 +34,7 @@ fn fail_first_verify(route: Option<Route>) -> Behavior {
         }
         let c = h.crit_ids()[0].clone();
         let mut out = verify_changes(j, std::slice::from_ref(&c));
+        out.last_mut().unwrap().data.as_mut().unwrap()["summary"] = "Export failed".into();
         if let Some(route) = route {
             let f = FindingOpen {
                 criteria: vec![c],
@@ -89,6 +90,15 @@ fn code_finding_correction_loop() {
     assert!(!c.data.commit.is_empty());
     assert_eq!(ct.data.base_commit, c.data.commit);
     let cs = b.criterion_acceptance(&h.crit_ids()[0]).expect("acc");
+    let failed = b.acceptance_view().verification.unwrap();
+    assert_eq!(failed.summary, "Export failed");
+    assert_eq!(failed.candidate_id, v1.subject_id);
+    assert_eq!(failed.outstanding_criteria, vec![cs.criterion_id.clone()]);
+    assert!(
+        failed
+            .evidence_ids
+            .contains(cs.evidence_id.as_ref().unwrap())
+    );
     assert_eq!(cs.status, CriterionStatus::Failed);
     assert!(cs.reason.contains(&ct.rec.id), "reason {}", cs.reason);
     let ov = h.overview();
@@ -104,6 +114,11 @@ fn code_finding_correction_loop() {
     assert!(!f.data.resolution.is_empty());
     let jobs = h.jobs_in(None);
     let v2 = jobs.last().expect("job");
+    let corrected = b.acceptance_view().verification.unwrap();
+    assert_eq!(corrected.candidate_id, v2.subject_id);
+    assert_ne!(corrected.candidate_id, failed.candidate_id);
+    assert_eq!(corrected.summary, "checked");
+    assert!(corrected.outstanding_criteria.is_empty());
     assert_eq!(v2.kind, Verify);
     assert_ne!(v2.assignment_id, v1.assignment_id, "no fresh tester");
     let (st, od) = h.obj_state();
