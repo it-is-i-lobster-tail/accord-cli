@@ -1925,19 +1925,8 @@ fn guess_media_type(p: &Path, b: &[u8]) -> Option<String> {
     Some(t.to_owned())
 }
 
-fn write_private(p: &Path, b: &[u8]) -> Result<()> {
-    let mut o = std::fs::OpenOptions::new();
-    o.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        o.mode(0o600);
-    }
-    let mut f = o
-        .open(p)
-        .map_err(|e| CliError::Other(format!("{}: {e}", p.display())))?;
-    f.write_all(b)?;
-    Ok(())
+fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
+    config::write_file_atomic(path, bytes).map_err(|e| CliError::Other(e.message))
 }
 
 fn user_home() -> Option<PathBuf> {
