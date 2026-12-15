@@ -640,6 +640,69 @@ fn status_backup_and_artifacts() {
 }
 
 #[test]
+fn backup_retention_preserves_custom_names_and_handles_clock_rollback() {
+    let mut cfg = test_config();
+    cfg.retention.keep_backups = 1;
+    let mut h = Harness::with_config("backup_retention", cfg);
+    h.create(vec![]);
+    let parent = h.dir.path().join("backups");
+    let verify = |dir: &str| {
+        let dir = std::path::Path::new(dir);
+        assert_eq!(
+            std::fs::read_to_string(dir.join(".accord-complete")).unwrap(),
+            "accord-backup-v1\n"
+        );
+        assert!(dir.join(accord_store::DB_FILE).is_file());
+        let db = Store::open(dir, h.clock.clone()).unwrap();
+        assert_eq!(
+            db.read(|tx| -> Result<i64, Error> { Ok(tx.count_jobs(None)?) })
+                .unwrap(),
+            1
+        );
+    };
+    for name in ["z-last", "a-new"] {
+        let path = parent.join(name);
+        let result = h
+            .eng
+            .backup(&Identity::User, path.to_str().unwrap())
+            .unwrap();
+        verify(&result.dir);
+    }
+    h.clock.advance(Duration::from_secs(3600));
+    let future = h.eng.backup(&Identity::User, "").unwrap();
+    verify(&future.dir);
+    h.clock.advance(Duration::from_secs(-3600));
+    let earlier = h.eng.backup(&Identity::User, "").unwrap();
+    assert!(earlier.dir < future.dir);
+    verify(&earlier.dir);
+    assert!(!std::path::Path::new(&future.dir).exists());
+    for name in ["a-new", "z-last"] {
+        verify(parent.join(name).to_str().unwrap());
+    }
+}
+
+#[test]
+fn backup_retention_preserves_timestamp_named_explicit_backup() {
+    let mut cfg = test_config();
+    cfg.retention.keep_backups = 1;
+    let mut h = Harness::with_config("backup_explicit_timestamp", cfg);
+    h.create(vec![]);
+    let custom = h.dir.path().join("backups").join("20000101T000000.000Z");
+    h.eng
+        .backup(&Identity::User, custom.to_str().unwrap())
+        .unwrap();
+    h.eng.backup(&Identity::User, "").unwrap();
+    assert!(custom.join(".accord-complete").is_file());
+    assert!(custom.join(accord_store::DB_FILE).is_file());
+    let db = Store::open(&custom, h.clock.clone()).unwrap();
+    assert_eq!(
+        db.read(|tx| -> Result<i64, Error> { Ok(tx.count_jobs(None)?) })
+            .unwrap(),
+        1
+    );
+}
+
+#[test]
 fn only_explicit_checkpoint_resume_rebinds_provider_launch_settings() {
     let mut h = Harness::new("checkpoint_rebind");
     h.create(vec![]);

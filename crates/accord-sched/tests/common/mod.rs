@@ -180,11 +180,13 @@ impl Provider for FakeProvider {
             if let Some(d) = inv.log_path.parent() {
                 std::fs::create_dir_all(d).unwrap();
             }
-            std::fs::write(
-                &inv.log_path,
-                format!("fake worker log for {}\n", self.name),
-            )
-            .unwrap();
+            use std::io::Write;
+            let mut log = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&inv.log_path)
+                .unwrap();
+            writeln!(log, "fake worker log for {}", self.name).unwrap();
         }
         let ctx = Ctx {
             inv,

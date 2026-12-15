@@ -93,6 +93,7 @@ fn claim_tx(
     active.extend(tx.list_attempts_by_state(AttemptState::Uncertain)?);
     let mut global: i64 = 0;
     let mut per_provider: HashMap<String, i64> = HashMap::new();
+    let mut active_objectives = HashSet::new();
     let mut busy_jobs: HashSet<String> = HashSet::new();
     let mut busy_ws: HashSet<String> = HashSet::new();
     // One extra manager slot across the service. Additional managers can
@@ -104,6 +105,7 @@ fn claim_tx(
             global += 1;
             continue;
         };
+        active_objectives.insert(j.objective_id.clone());
         let reserved = j.kind == JobKind::Manage && !managing;
         if reserved {
             managing = true;
@@ -182,7 +184,9 @@ fn claim_tx(
             }
         };
         if let Some(reason) = budget_reason(lim, u.0, u.1) {
-            if hit_seen.insert(j.objective_id.clone()) {
+            if !active_objectives.contains(&j.objective_id)
+                && hit_seen.insert(j.objective_id.clone())
+            {
                 hits.push(BudgetHit {
                     objective_id: j.objective_id.clone(),
                     reason,
@@ -242,6 +246,7 @@ fn claim_tx(
         }
         busy_jobs.insert(j.id.clone());
         busy_ws.insert(ws_key);
+        active_objectives.insert(j.objective_id.clone());
         u.0 += 1;
         started.push(Claimed {
             job: j,
@@ -264,10 +269,10 @@ impl Scheduler {
         let eng = self.engine.clone();
         let instance = self.instance.clone();
         let now = self.clock.now();
-        let (started, hits) = blocking(move || {
+        let started = blocking(move || {
             let cands = eng.query(|tx| Ok(tx.claimable_jobs(now, 0)?))?;
             if cands.is_empty() {
-                return Ok((Vec::new(), Vec::new()));
+                return Ok(Vec::new());
             }
             // Resolve configs outside the write transaction.
             let mut cfgs: HashMap<String, Config> = HashMap::new();
@@ -287,43 +292,20 @@ impl Scheduler {
                 }
             }
             let service = eng.config().limits;
-            eng.exec(|tx| claim_tx(tx, &instance, now, &service, &cfgs))
+            eng.exec(|tx| {
+                let (started, hits) = claim_tx(tx, &instance, now, &service, &cfgs)?;
+                for hit in hits {
+                    eng.budget_exhausted_in(tx, &hit.objective_id, &hit.reason)?;
+                }
+                Ok(started)
+            })
         })
         .await?;
-        self.report_budgets(hits, &started).await;
         let n = started.len();
         for c in started {
             self.start(c);
         }
         Ok(n)
-    }
-
-    /// Tells the engine (once per objective) that a budget is exhausted.
-    /// Objectives that claimed again are forgotten, so a later exhaustion
-    /// under raised limits is reported again.
-    async fn report_budgets(&self, hits: Vec<BudgetHit>, started: &[Claimed]) {
-        let todo: Vec<BudgetHit> = {
-            let mut st = self.lock();
-            for c in started {
-                st.budget_noted.remove(&c.job.objective_id);
-            }
-            hits.into_iter()
-                .filter(|h| st.budget_noted.insert(h.objective_id.clone()))
-                .collect()
-        };
-        for h in todo {
-            let eng = self.engine.clone();
-            let (obj, reason) = (h.objective_id.clone(), h.reason.clone());
-            let r = blocking(move || eng.budget_exhausted(&obj, &reason)).await;
-            match r {
-                Ok(()) => tracing::warn!(objective = %h.objective_id, reason = %h.reason,
-                    "objective budget exhausted"),
-                Err(e) => {
-                    tracing::error!(objective = %h.objective_id, err = %e, "report exhausted budget");
-                    self.lock().budget_noted.remove(&h.objective_id);
-                }
-            }
-        }
     }
 
     /// Registers `c` as in flight and launches its executor and heartbeat.

@@ -290,37 +290,47 @@ pub(crate) fn finish_attempt(inner: &Inner, out: AttemptOutcome) -> Result<()> {
 pub(crate) fn budget_exhausted(inner: &Inner, objective_id: &str, reason: &str) -> Result<()> {
     inner.write(|tx| {
         let start = tx.max_seq()?;
-        let r = tx.get_record(objective_id)?;
-        if r.kind != accord_core::Kind::Objective {
-            return Err(Error::not_found(format!(
-                "objective {objective_id} not found"
-            )));
-        }
-        if matches!(
-            r.state_as::<Objective>()?,
-            ObjectiveState::Cancelled | ObjectiveState::Failed | ObjectiveState::Completed
-        ) {
-            return Ok(((), None));
-        }
-        let mut w = Wtx::new(
-            inner,
-            tx,
-            format!("budget:{objective_id}:{start}"),
-            Actor::coordinator(),
-        );
-        w.obj_id = objective_id.to_owned();
-        let reason = if reason.is_empty() {
-            "budget exhausted".to_owned()
-        } else {
-            reason.to_owned()
-        };
-        let why = format!("objective failed: {reason}");
-        w.set_objective(Some(ObjectiveState::Failed), COORDINATOR, |o| {
-            o.status_reason = reason;
-        })?;
-        w.cancel_queued_jobs(&why)?;
-        drop(w);
+        budget_exhausted_in(inner, tx, objective_id, reason)?;
         let c = committed(tx, start, objective_id)?;
         Ok(((), c))
     })
+}
+
+pub(crate) fn budget_exhausted_in(
+    inner: &Inner,
+    tx: &mut WriteTx<'_>,
+    objective_id: &str,
+    reason: &str,
+) -> Result<()> {
+    let start = tx.max_seq()?;
+    let r = tx.get_record(objective_id)?;
+    if r.kind != accord_core::Kind::Objective {
+        return Err(Error::not_found(format!(
+            "objective {objective_id} not found"
+        )));
+    }
+    if matches!(
+        r.state_as::<Objective>()?,
+        ObjectiveState::Cancelled | ObjectiveState::Failed | ObjectiveState::Completed
+    ) {
+        return Ok(());
+    }
+    let mut w = Wtx::new(
+        inner,
+        tx,
+        format!("budget:{objective_id}:{start}"),
+        Actor::coordinator(),
+    );
+    w.obj_id = objective_id.to_owned();
+    let reason = if reason.is_empty() {
+        "budget exhausted".to_owned()
+    } else {
+        reason.to_owned()
+    };
+    let why = format!("objective failed: {reason}");
+    w.set_objective(Some(ObjectiveState::Failed), COORDINATOR, |o| {
+        o.status_reason = reason;
+    })?;
+    w.cancel_queued_jobs(&why)?;
+    Ok(())
 }

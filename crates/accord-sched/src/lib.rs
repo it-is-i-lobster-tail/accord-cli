@@ -134,8 +134,6 @@ struct Inflight {
 #[derive(Default)]
 struct State {
     inflight: HashMap<String, Inflight>,
-    /// Objectives already reported as over budget (until they claim again).
-    budget_noted: HashSet<String>,
 }
 
 /// Claims jobs, runs one executor task per claimed attempt, keeps leases
