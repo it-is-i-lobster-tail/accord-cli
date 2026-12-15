@@ -809,6 +809,7 @@ impl P {
                 .unwrap_or_default();
             let pending = a.supply_pending(&jc.board);
             let mut line = match a.outcome.as_str() {
+                "superseded" => continue,
                 "" => format!("- {}: {target} — waiting for the user", q.rec.id),
                 "added" | "saved" => {
                     let mut l = format!("- {}: {target} — added to the plan", q.rec.id);
@@ -1242,6 +1243,21 @@ fn integrate(jc: &JobContext<'_>) -> String {
         );
     }
     b.task(&text);
+    if let Some(rejection) = jc
+        .job
+        .input
+        .as_ref()
+        .and_then(|input| input.get("rejection"))
+        && let (Some(candidate), Some(feedback)) = (
+            rejection["candidate_id"].as_str(),
+            rejection["feedback"].as_str(),
+        )
+    {
+        b.section("User rejection");
+        b.line(format!(
+            "Address the user's feedback on candidate {candidate}: {feedback}"
+        ));
+    }
     b.objective(jc);
     b.section("Approved tasks and commits (dependency order)");
     for tc in &ws.approved {
@@ -1283,7 +1299,7 @@ fn verify(jc: &JobContext<'_>) -> String {
     b.task(&format!(
         "Verify candidate {} (commit {}), checked out in the working directory, against the acceptance criteria by \
          actually exercising it (build, run, test end to end as each criterion's check level demands). Call `{}` once \
-         per criterion you verified, using its exact ID, with a repeatable procedure and the observed result. A \
+         per criterion you verified, using its exact ID, with a repeatable procedure and the observed result. For command-line checks include the actual command and observed exit_code when known. A \
          criterion you could not verify gets no evidence; explain why in your summary. Do not fix code; report each \
          failure as a finding with `{}` naming the criterion IDs (blocking for required criteria). Then call `{}`.",
         c.rec.id,

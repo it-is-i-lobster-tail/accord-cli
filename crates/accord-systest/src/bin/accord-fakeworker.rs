@@ -418,7 +418,7 @@ async fn main() {
                     "accord_record_evidence",
                     json!({
                         "criterion_id": c, "procedure": "pretend to run it", "result": "pass",
-                        "environment": "fakeworker", "details": "observed OK",
+                        "details": "observed OK",
                         "artifacts": [art],
                     }),
                 )

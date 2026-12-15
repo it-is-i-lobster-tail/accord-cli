@@ -34,6 +34,8 @@ fn evidence(crit: &str, result: CheckResult) -> Change {
             candidate_id: String::new(),
             environment: "default".into(),
             procedure: "run the check".into(),
+            command: None,
+            exit_code: None,
             result,
             details: format!("details {result}"),
             artifacts: Vec::new(),
