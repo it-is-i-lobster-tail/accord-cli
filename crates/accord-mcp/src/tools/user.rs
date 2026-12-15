@@ -593,7 +593,9 @@ pub(crate) fn specs() -> Vec<Spec> {
                         ("title", string("One-line summary.")),
                         (
                             "detail",
-                            string("What is wrong, how to reproduce, what was expected.")
+                            string(
+                                "What is wrong, how to reproduce, what was expected. Optional; give it whenever the title does not say it all."
+                            )
                         ),
                         (
                             "route",
@@ -617,7 +619,7 @@ pub(crate) fn specs() -> Vec<Spec> {
                     ],
                     false,
                 ),
-                &["objective_id", "title", "detail", "route"],
+                &["objective_id", "title", "route"],
             ),
             report_finding
         ),

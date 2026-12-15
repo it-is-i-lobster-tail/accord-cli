@@ -118,6 +118,8 @@ async fn not_running_usage_and_offline_commands() {
     assert_eq!(o.code, EXIT_NOT_RUNNING, "{}", o.stderr);
     assert!(o.stderr.contains("accordd is not running"), "{}", o.stderr);
     assert!(o.stderr.contains("accord service install"), "{}", o.stderr);
+    // The service command works on Linux as well: no macOS-only hint.
+    assert!(!o.stderr.contains("(macOS)"), "{}", o.stderr);
 
     // A stale/explicit URL nobody listens on is also "not running".
     let o = accord(
@@ -442,6 +444,7 @@ async fn main_commands_end_to_end() {
     accord(h, &["finding", "dismiss", &fid, "--reason", "not ours"])
         .await
         .json();
+    // --detail is optional (the README's example omits it).
     let f2 = accord(
         h,
         &[
@@ -455,8 +458,6 @@ async fn main_commands_end_to_end() {
             "product",
             "--severity",
             "non_blocking",
-            "--detail",
-            "d",
         ],
     )
     .await

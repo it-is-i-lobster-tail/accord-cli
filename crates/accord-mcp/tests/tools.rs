@@ -360,7 +360,8 @@ async fn user_tools_happy_paths() {
     let f2 = Env::call(
         &u,
         "accord_report_finding",
-        json!({"objective_id": obj, "title": "slow", "detail": "d", "route": "product", "severity": "non_blocking"}),
+        // `detail` is optional for the user: the title alone is enough.
+        json!({"objective_id": obj, "title": "slow", "route": "product", "severity": "non_blocking"}),
     )
     .await;
     let fid2 = f2["receipt"]["records"][0]["id"]

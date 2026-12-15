@@ -1178,6 +1178,28 @@ fn busy() -> Board {
 }
 
 #[test]
+fn paused_overview_says_who_paused() {
+    let paused = |reason: &str| {
+        let mut s = ready().state();
+        s.objective.state = "paused".into();
+        s.objective.data["status_reason"] = json!(reason);
+        Board::load(s).expect("load").overview().next
+    };
+    for by_user in ["", accord_board::PAUSED_BY_USER] {
+        assert_eq!(
+            paused(by_user),
+            "Paused by you; resume the objective to continue."
+        );
+    }
+    // Accord pauses an objective whose repository lost its trust grant: the
+    // user did nothing, so the sentence carries the reason instead.
+    assert_eq!(
+        paused("/work/app is not a trusted repository."),
+        "Paused: /work/app is not a trusted repository. Resume the objective to continue."
+    );
+}
+
+#[test]
 fn views_marshal() {
     for (bname, b) in all_boards() {
         for &name in ViewName::ALL {
