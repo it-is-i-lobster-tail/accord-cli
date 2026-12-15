@@ -273,6 +273,7 @@ impl RepoBackend {
 
     fn document(d: &accord_config::Document) -> Document {
         Document {
+            project_revisions: Default::default(),
             parsed: parsed(&d.yaml),
             problems: problems(&d.problems, Some(&d.yaml)),
             yaml: d.yaml.clone(),
@@ -317,6 +318,7 @@ impl ConfigBackend for RepoBackend {
         let d = self.run(None, move |r| r.get_plan(&n)).await?;
         let yaml = d.yaml;
         Ok(Document {
+            project_revisions: Default::default(),
             parsed: parsed(&yaml),
             problems: problems(&d.summary.problems, Some(&yaml)),
             agent_order: accord_ui::validate::agent_order(&yaml),
@@ -384,7 +386,11 @@ impl ConfigBackend for RepoBackend {
 
     async fn delete_plan(&self, name: &str, note: ChangeNote) -> BackendResult<Saved> {
         let (n, b) = (name.to_owned(), by(&note));
-        let c = self.run(None, move |r| r.delete_plan(&n, &b)).await?;
+        let c = self
+            .run(None, move |r| {
+                r.delete_plan_checked(&n, &b, note.expected_sha256.as_deref())
+            })
+            .await?;
         Ok(saved(&c))
     }
 
@@ -404,14 +410,24 @@ impl ConfigBackend for RepoBackend {
     async fn save_selector(&self, yaml: &str, note: ChangeNote) -> BackendResult<Saved> {
         let (y, b) = (yaml.to_owned(), by(&note));
         let c = self
-            .run(Some(yaml.to_owned()), move |r| r.save_selector(&y, &b))
+            .run(Some(yaml.to_owned()), move |r| {
+                r.save_selector_checked(&y, &b, note.expected_sha256.as_deref())
+            })
             .await?;
         Ok(saved(&c))
     }
 
     async fn get_projects(&self) -> BackendResult<Document> {
         let d = self.run(None, |r| r.get_projects()).await?;
-        Ok(Self::document(&d))
+        let mut document = Self::document(&d);
+        if let Ok(spec) = accord_plan::ProjectsSpec::from_yaml(&d.yaml) {
+            document.project_revisions = spec
+                .projects
+                .into_iter()
+                .map(|p| (p.name.clone(), p.revision()))
+                .collect();
+        }
+        Ok(document)
     }
 
     async fn validate_projects(&self, yaml: &str) -> BackendResult<Validation> {
@@ -425,7 +441,9 @@ impl ConfigBackend for RepoBackend {
     async fn save_projects(&self, yaml: &str, note: ChangeNote) -> BackendResult<Saved> {
         let (y, b) = (yaml.to_owned(), by(&note));
         let c = self
-            .run(Some(yaml.to_owned()), move |r| r.save_projects(&y, &b))
+            .run(Some(yaml.to_owned()), move |r| {
+                r.save_projects_checked(&y, &b, note.expected_sha256.as_deref())
+            })
             .await?;
         Ok(saved(&c))
     }
@@ -445,13 +463,21 @@ impl ConfigBackend for RepoBackend {
             )));
         }
         let b = by(&note);
-        let c = self.run(None, move |r| r.save_project(&spec, &b)).await?;
+        let c = self
+            .run(None, move |r| {
+                r.save_project_checked(&spec, &b, note.expected_sha256.as_deref())
+            })
+            .await?;
         Ok(saved(&c))
     }
 
     async fn delete_project(&self, name: &str, note: ChangeNote) -> BackendResult<Saved> {
         let (n, b) = (name.to_owned(), by(&note));
-        let c = self.run(None, move |r| r.delete_project(&n, &b)).await?;
+        let c = self
+            .run(None, move |r| {
+                r.delete_project_checked(&n, &b, note.expected_sha256.as_deref())
+            })
+            .await?;
         Ok(saved(&c))
     }
 
@@ -500,13 +526,21 @@ impl ConfigBackend for RepoBackend {
         note: ChangeNote,
     ) -> BackendResult<Saved> {
         let (n, m, b) = (name.to_owned(), markdown.to_owned(), by(&note));
-        let c = self.run(None, move |r| r.save_skill(&n, &m, &b)).await?;
+        let c = self
+            .run(None, move |r| {
+                r.save_skill_checked(&n, &m, &b, note.expected_sha256.as_deref())
+            })
+            .await?;
         Ok(saved(&c))
     }
 
     async fn delete_skill(&self, name: &str, note: ChangeNote) -> BackendResult<Saved> {
         let (n, b) = (name.to_owned(), by(&note));
-        let c = self.run(None, move |r| r.delete_skill(&n, &b)).await?;
+        let c = self
+            .run(None, move |r| {
+                r.delete_skill_checked(&n, &b, note.expected_sha256.as_deref())
+            })
+            .await?;
         Ok(saved(&c))
     }
 

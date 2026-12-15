@@ -1,6 +1,6 @@
 // Skills: skills/<name>/SKILL.md files that plans reference.
 
-import { api } from './api.js';
+import { api, revision } from './api.js';
 import { h, append, clear, button, toast, dialog, emptyState, errorState, shortId, icon, nextId } from './dom.js';
 import { pageHead, saveFlow, loading, navigate } from './app.js';
 
@@ -54,6 +54,7 @@ export async function skillsPage(main, selected) {
   }
   const summary = skills.find((s) => s.name === selected);
   let saved = isNew ? null : original;
+  let savedName = selected;
   const nameId = nextId('skill-name');
   const nameInput = isNew ? h('input', { id: nameId, class: 'input mono', type: 'text', placeholder: 'my-skill', autocomplete: 'off', spellcheck: 'false', 'aria-describedby': `${nameId}-hint` }) : null;
   const nameErr = h('p', { class: 'field-error', hidden: true, role: 'alert' }, icon('alert', 13), h('span', { text: 'Use lowercase letters, digits, “-” and “_”.' }));
@@ -76,13 +77,21 @@ export async function skillsPage(main, selected) {
 
   async function onSave() {
     const name = isNew ? nameInput.value.trim() : selected;
-    if (isNew && skills.some((s) => s.name === name)) {
-      const ok = await dialog({ title: `Replace skill “${name}”?`, body: 'A skill with this name exists. Saving replaces its SKILL.md.', confirm: 'Replace', danger: true });
+    let baseline = name === savedName ? saved : null;
+    if (isNew && name !== savedName && skills.some((s) => s.name === name)) {
+      try {
+        baseline = (await api.skill(name)).markdown;
+      } catch (e) {
+        toast(e.message, 'error');
+        return;
+      }
+      const ok = await dialog({ title: `Replace skill “${name}”?`, body: [h('p', { text: 'Review the current SKILL.md before replacing it.' }), h('pre', { text: baseline })], confirm: 'Replace', danger: true });
       if (!ok) return;
     }
     const submitted = ta.value;
-    const r = await saveFlow({ file: `skills/${name}/SKILL.md`, save: (msg) => api.saveSkill(name, submitted, msg) });
+    const r = await saveFlow({ file: `skills/${name}/SKILL.md`, save: async (msg) => api.saveSkill(name, submitted, msg, await revision(baseline)) });
     if (!r) return;
+    savedName = name;
     saved = submitted;
     refresh();
     if (isNew && ta.value === submitted) navigate(`#/skills/${encodeURIComponent(name)}`, { force: true });
@@ -101,7 +110,7 @@ export async function skillsPage(main, selected) {
     });
     if (!ok) return;
     try {
-      const r = await api.deleteSkill(selected);
+      const r = await api.deleteSkill(selected, await revision(saved));
       toast(`Deleted · commit ${shortId(r.commit)}`, 'success');
       saved = ta.value;
       navigate('#/skills', { force: true });

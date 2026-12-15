@@ -107,6 +107,9 @@ pub struct PlanSummary {
 /// validation result. `parsed` is `null` when the YAML does not parse.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Document {
+    /// Revisions of individual entries when editing projects.yaml.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub project_revisions: std::collections::BTreeMap<String, String>,
     pub yaml: String,
     pub parsed: Option<Value>,
     pub problems: Vec<Problem>,

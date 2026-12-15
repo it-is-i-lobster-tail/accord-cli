@@ -247,6 +247,29 @@ async function shot(page, name) {
     await page.waitForFunction(() => document.querySelector('.code-text')?.value.includes('name: docs'));
     check((await yaml.inputValue()).includes('max_rounds: 2'), 'plan restored to the old content');
 
+    await page.goto(`${base}#/projects/new`);
+    await page.getByLabel('Name', { exact: true }).fill('pending-edit');
+    await page.getByLabel('Repository', { exact: true }).fill('/src/pending-edit');
+    for (const description of ['new', 'existing']) {
+      const notes = page.getByLabel('Notes', { exact: true });
+      await notes.fill(description);
+      const endpoint = '**/api/projects/pending-edit';
+      let release;
+      const hold = new Promise(resolve => { release = resolve; });
+      await page.route(endpoint, async route => { await hold; await route.continue(); });
+      const request = page.waitForRequest(r => r.method() === 'PUT' && r.url().endsWith('/projects/pending-edit'));
+      await page.getByRole('button', { name: 'Save', exact: true }).click();
+      await page.locator('dialog').getByRole('button', { name: 'Save' }).click();
+      await request;
+      check(await notes.isDisabled(), `${description} project fields are locked while saving`);
+      const oldField = await notes.elementHandle();
+      release();
+      await oldField.waitForElementState('hidden');
+      await page.unroute(endpoint);
+      await notes.waitFor();
+      check(await notes.isEnabled() && await notes.inputValue() === description, `${description} project reloads the committed edit`);
+    }
+
     console.log('other pages');
     for (const [hash, heading] of [['#/selector', 'Selector'], ['#/projects', 'Projects'], ['#/skills/house-style', 'Skills']]) {
       await page.goto(`${base}${hash}`);
@@ -255,11 +278,26 @@ async function shot(page, name) {
     }
     await shot(page, 'skills-light');
     const skill = page.locator('.skill-text');
+    const staleTab = await page.context().newPage();
+    await staleTab.goto(`${base}#token=${token}`);
+    await staleTab.getByRole('heading', { name: 'Plans', level: 1 }).waitFor();
+    await staleTab.goto(`${base}#/skills/house-style`);
+    const staleEditor = staleTab.locator('.skill-text');
+    await staleEditor.fill('Keep this conflicting draft.');
     const firstDraft = (await skill.inputValue()) + '\nUpdated guidance.';
     await skill.fill(firstDraft);
     await page.getByRole('button', { name: 'Save', exact: true }).click();
     await page.locator('dialog').getByRole('button', { name: 'Save' }).click();
     await page.waitForFunction(() => document.querySelector('.detail-head .btn-primary').disabled);
+    await staleTab.getByRole('button', { name: 'Save', exact: true }).click();
+    await staleTab.locator('dialog').getByRole('button', { name: 'Save' }).click();
+    await staleTab.locator('.toast.show', { hasText: 'Configuration changed' }).waitFor();
+    check(await staleEditor.inputValue() === 'Keep this conflicting draft.', 'stale save keeps the skill draft');
+    await staleTab.getByRole('button', { name: 'Delete', exact: true }).click();
+    const deleted = staleTab.waitForResponse(r => r.request().method() === 'DELETE');
+    await staleTab.locator('dialog').getByRole('button', { name: 'Delete skill' }).click();
+    check((await deleted).status() === 409 && await staleEditor.inputValue() === 'Keep this conflicting draft.', 'stale delete returns conflict and preserves the draft');
+    await staleTab.close();
     await skill.fill(firstDraft + ' Keep this draft.');
     await page.getByRole('link', { name: 'Selector' }).click();
     await page.getByRole('heading', { name: 'Discard unsaved changes?' }).waitFor();

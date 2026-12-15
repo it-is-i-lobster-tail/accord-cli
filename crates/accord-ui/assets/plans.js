@@ -1,6 +1,6 @@
 // Plans: the list and the plan editor.
 
-import { api } from './api.js';
+import { api, revision } from './api.js';
 import { h, clear, button, badge, toast, dialog, emptyState, errorState, shortId, icon, debounce } from './dom.js';
 import { docEditor, chipToggles, segmented } from './docedit.js';
 import { planForm, DIFFICULTIES } from './planform.js';
@@ -436,9 +436,7 @@ export async function planEditor(main, name, params) {
     if (!st.valid || st.validating) return;
     const target = st.model.name;
     const renamed = !isNew && target !== name;
-    const expected = isNew || renamed ? '' : Array.from(
-      new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(doc.yaml))),
-      b => b.toString(16).padStart(2, '0')).join('');
+    const expected = await revision(isNew || renamed ? null : doc.yaml);
     const saved = await saveFlow({
       file: `plans/${target}.yaml`,
       note: renamed ? `This saves a new plan “${target}”; “${name}” stays as it is.` : (isNew ? null : null),
@@ -465,7 +463,7 @@ export async function planEditor(main, name, params) {
     });
     if (!ok) return;
     try {
-      const r = await api.deletePlan(name);
+      const r = await api.deletePlan(name, await revision(doc.yaml));
       toast(`Deleted · ${shortId(r.commit)}`, 'success');
       editor.markSaved(editor.yaml);
       navigate('#/plans', { force: true });
