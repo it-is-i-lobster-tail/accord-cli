@@ -1311,7 +1311,7 @@ fn verify(jc: &JobContext<'_>) -> String {
     b.task(&format!(
         "Verify candidate {} (commit {}), checked out in the working directory, against the acceptance criteria by \
          actually exercising it (build, run, test end to end as each criterion's check level demands). Call `{}` once \
-         per criterion you verified, using its exact ID, with a repeatable procedure and the observed result. A \
+         per criterion you verified, using its exact ID, with a repeatable procedure and the observed result. For command-line checks include the actual command and observed exit_code when known. A \
          criterion you could not verify gets no evidence; explain why in your summary. Do not fix code; report each \
          failure as a finding with `{}` naming the criterion IDs (blocking for required criteria). Then call `{}`.",
         c.rec.id,

@@ -1058,6 +1058,8 @@ pub fn evidence_record(b: &Board, who: Caller<'_>, p: &EvidenceRecord) -> Result
         environment: environment.to_owned(),
         environment_key: b.verification_env_key().to_owned(),
         procedure: p.procedure.clone(),
+        command: p.command.clone(),
+        exit_code: p.exit_code,
         result: p.result,
         details: p.details.clone(),
         artifacts: p.artifacts.clone(),

@@ -623,7 +623,9 @@ the `accord-config` repository; default: built-in plans, no selector, i.e.
     verify `criteria: {<criterion id>: {result, command, exit_code}}` +
     declared; document `title`, `summary`, `body` + declared; every phase
     adds its `supplied` fields. `<phase>.<field>` of a per-task (or
-    per-criterion) field is `{id: value}`. Only accepted results publish.
+    per-criterion) field is `{id: value}`. Only accepted results publish. Verification publishes evidence for the
+    current criterion revision, candidate and verification environment. Optional
+    command and exit code observations each publish as `null` when unknown.
   - *Inputs* (`Board::job_inputs`): the phase's normalised `inputs` (the
     check's for checkers): `<phase>` = everything published, `<phase>.<field>`
     = that field; built-in items are rendered as before. Without a list:

@@ -1088,6 +1088,8 @@ pub fn verify_changes(j: &Job, fail: &[String]) -> Vec<Change> {
                     candidate_id: String::new(),
                     environment: "default".into(),
                     procedure: "run the export".into(),
+                    command: None,
+                    exit_code: None,
                     result: res,
                     details: format!("details {res}"),
                     artifacts: Vec::new(),

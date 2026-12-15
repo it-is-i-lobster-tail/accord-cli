@@ -285,7 +285,9 @@ phases:
   task `branch` (branch-name), `worktree` (worktree-name), `base` and `head`
   (commit) and `files` (list of file-path); `integrate` gives `branch`,
   `head` and `merged` (list of commit); `verify` gives per criterion `result`
-  (enum pass/fail), `command` (str) and `exit_code` (int); `research`,
+  (enum pass/fail), the observed `command` (str) and its `exit_code` (int).
+  Each optional observation is published as `null` when unknown. Manual
+  checks can therefore publish a result with both fields set to `null`. `research`,
   `design` and `breakdown` give their brief, baseline and task records
   (`brief` {summary, body}, `baseline` {round, sections}, `tasks` list of
   {id, title, criteria, deps}). A custom `document` kind gives `title`,
