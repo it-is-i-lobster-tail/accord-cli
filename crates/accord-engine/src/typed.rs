@@ -322,7 +322,7 @@ impl Wtx<'_, '_> {
                 &[Problem::new("why", "say why you need it")],
             ));
         }
-        let req = build_request(p, &phase.id)?;
+        let req = build_request(p, &phase.id, crate::plan::is_checker(a.job.kind))?;
         let ticket = crate::tickets::ticket(&a.job, p.ticket_blocks, &p.part, "")?;
         let probe = InterfaceAsk {
             base_decision: String::new(),
@@ -404,16 +404,37 @@ impl Wtx<'_, '_> {
         let amendment = propose_interface(&plan, current.as_deref(), &req)
             .map_err(|probs| validation_error("the interface request cannot be made", &probs))?;
         if amendment.outcome == AmendOutcome::AlreadyAvailable {
-            let path = match &req {
+            let (message, paths) = match &req {
                 InterfaceRequest::Field {
-                    from_phase, name, ..
-                } => format!("inputs.{from_phase}.{name}"),
-                InterfaceRequest::TalkTo { .. } => "talk_to".to_owned(),
+                    from_phase,
+                    name,
+                    checker,
+                    ..
+                } => {
+                    let inputs = b.job_inputs(Some(&phase), *checker);
+                    let paths = plan
+                        .phase_by_id(from_phase)
+                        .map(|source| inputs.field_paths(source, name))
+                        .unwrap_or_default();
+                    let message = if paths.is_empty() {
+                        format!(
+                            "the plan already grants {from_phase}.{name}; no value is currently published in accord_checkin"
+                        )
+                    } else {
+                        format!("read {} in accord_checkin", paths.join(", "))
+                    };
+                    (message, paths)
+                }
+                InterfaceRequest::TalkTo { .. } => (
+                    "the plan already grants this consultation".to_owned(),
+                    vec!["talk_to".to_owned()],
+                ),
             };
-            return Err(Error::invalid(format!(
-                "already available: the plan already gives you this ({path}); read it from `inputs` in accord_checkin"
-            ))
-            .with_details(json!({"kind": ALREADY_AVAILABLE, "path": path})));
+            return Err(
+                Error::invalid(format!("already available: {message}")).with_details(
+                    json!({"kind": ALREADY_AVAILABLE, "path": paths.first(), "paths": paths}),
+                ),
+            );
         }
         let mut ask = probe;
         ask.base_decision = od
@@ -846,7 +867,7 @@ fn direct_value(field: &FieldSpec, ans: &accord_core::record::Answer) -> Result<
 }
 
 /// The plan-library request for an `interface.request` payload.
-fn build_request(p: &RequestOp, asker: &str) -> Result<InterfaceRequest> {
+fn build_request(p: &RequestOp, asker: &str, checker: bool) -> Result<InterfaceRequest> {
     match p.kind.trim() {
         "field" => {
             let Some(f) = &p.field else {
@@ -867,6 +888,7 @@ fn build_request(p: &RequestOp, asker: &str) -> Result<InterfaceRequest> {
             Ok(InterfaceRequest::Field {
                 from_phase: p.from_phase.trim().to_owned(),
                 to_phase: asker.to_owned(),
+                checker,
                 name: p.name.trim().to_owned(),
                 field,
             })
