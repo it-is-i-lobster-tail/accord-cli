@@ -1352,7 +1352,7 @@ fn backup_restorable() {
     let dest = parent
         .path()
         .join(backup_dir_name(OffsetDateTime::now_utc()));
-    let info = s.backup(&dest).unwrap();
+    let info = s.backup_managed(&dest).unwrap();
     assert!(info.db_bytes > 0);
     assert_eq!(info.artifacts, 1);
     assert!(
@@ -1372,7 +1372,7 @@ fn backup_restorable() {
     std::fs::write(interrupted.join(DB_FILE), b"incomplete").unwrap();
     // prune_backups keeps the newest N.
     for name in ["20260101T000000.000Z", "20260102T000000.000Z"] {
-        s.backup(parent.path().join(name)).unwrap();
+        s.backup_managed(parent.path().join(name)).unwrap();
     }
     std::fs::create_dir(parent.path().join("not-a-backup")).unwrap();
     let removed = prune_backups(parent.path(), 1).unwrap();

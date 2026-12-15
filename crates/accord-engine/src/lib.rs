@@ -124,6 +124,7 @@ pub(crate) struct Inner {
     pub(crate) inspector: RwLock<Option<Arc<dyn WorkspaceInspector>>>,
     pub(crate) data_dir: PathBuf,
     pub(crate) started: OffsetDateTime,
+    pub(crate) backup_lock: Mutex<()>,
     pub(crate) sched_info: Mutex<Option<SchedulerInfo>>,
     pub(crate) dispatch: broadcast::Sender<Committed>,
     /// Where plans, the selector and projects come from.
@@ -214,6 +215,7 @@ impl Engine {
             inspector: RwLock::new(o.inspector),
             data_dir: o.data_dir,
             started,
+            backup_lock: Mutex::new(()),
             sched_info: Mutex::new(None),
             dispatch: tx,
             plan_source: RwLock::new(plan_source),
