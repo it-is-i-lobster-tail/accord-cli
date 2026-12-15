@@ -1182,6 +1182,7 @@ fn verification_handoff_survives_restart_with_custom_and_skipped_phases() {
     let job = h.run_until(JobKind::Verify);
     let mut input = job_input(&job);
     let total = input.to_string().len();
+    assert!(input.get("criterion_revisions").is_none());
     let snapshot = input
         .as_object_mut()
         .unwrap()

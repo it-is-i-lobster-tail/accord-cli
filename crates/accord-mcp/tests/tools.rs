@@ -1001,6 +1001,91 @@ async fn play(env: &Env, obj: &str, c: &Claimed, commits: &mut u32) {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn review_checkin_distinguishes_late_answers_and_a_changed_commit() {
+    let env = Env::new().await;
+    let user = env.user().await;
+    let objective = env.start(&user).await;
+    let mut commits = 0;
+    let review = loop {
+        let job = env.queued(&objective).into_iter().next().expect("next job");
+        let claimed = env.claim(&job.id);
+        if job.kind == JobKind::Review {
+            break claimed;
+        }
+        play(&env, &objective, &claimed, &mut commits).await;
+        env.finish(&claimed, OutcomeKind::Succeeded);
+    };
+    let worker = env.client(&review.token).await;
+    let captured = &review.job.input.as_ref().unwrap()["task_handoff"];
+    let task = &review.job.subject_id;
+    let question = Env::call(
+        &worker,
+        "accord_ask_question",
+        json!({
+            "title":"Use header?", "context":"CSV", "recommendation":"yes", "blocks":"nothing"
+        }),
+    )
+    .await;
+    let id = &question["records"][0]["id"];
+    Env::call(
+        &user,
+        "accord_answer_question",
+        json!({"question_id":id, "text":"Always include a header"}),
+    )
+    .await;
+    let answered = Env::call(&worker, "accord_checkin", json!({})).await;
+    assert_eq!(&answered["job"]["input"]["task_handoff"], captured);
+    assert_eq!(answered["task_handoff_status"]["matches"], true);
+    assert_eq!(
+        answered["tickets"][0]["answer"]["text"],
+        "Always include a header"
+    );
+    assert_eq!(
+        answered["job"]["input"]["answers"][0]["answer"],
+        answered["tickets"][0]["answer"]
+    );
+    assert!(
+        answered["task_handoff_status"]["updates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| { &entry["source"]["id"] == id && entry["actor"] == "user" })
+    );
+    env.eng
+        .exec(|tx| {
+            let mut data = tx.get_record(task)?.data;
+            data["candidate_commit"] = json!("replacement");
+            tx.update_record(task, None, "", Some(&data), "fixture", "replacement")?;
+            Ok(())
+        })
+        .unwrap();
+    let changed = Env::call(&worker, "accord_checkin", json!({})).await;
+    assert_eq!(&changed["job"]["input"]["task_handoff"], captured);
+    assert_eq!(changed["task_handoff_status"]["matches"], false);
+    assert!(
+        changed["task_handoff_status"]["changes"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("task.head"))
+    );
+    let err = worker
+        .call(
+            "accord_submit_verdict",
+            json!({"verdict":"approve","rationale":"old head"}),
+        )
+        .await
+        .unwrap_err();
+    assert!(err.message.contains("new assignment"), "{err:?}");
+    assert!(
+        env.eng
+            .board(&objective)
+            .unwrap()
+            .approvals_for(task)
+            .is_empty()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn verification_checkin_pins_criteria_across_a_late_correction() {
     let env = Env::new().await;
     let user = env.user().await;
@@ -1040,6 +1125,7 @@ async fn verification_checkin_pins_criteria_across_a_late_correction() {
     assert!(original["data"]["text"].is_string());
 
     let mut legacy = verifier.job.clone();
+    legacy.input.as_mut().unwrap()["criterion_revisions"] = json!({criterion_id:source["rev"]});
     legacy
         .input
         .as_mut()
@@ -1051,6 +1137,9 @@ async fn verification_checkin_pins_criteria_across_a_late_correction() {
     let legacy_checkin = Env::call(&worker, "accord_checkin", json!({})).await;
     assert_eq!(legacy_checkin["job"]["input"], legacy.input.unwrap());
     assert!(legacy_checkin.get("verification_handoff_status").is_none());
+    Env::call(&worker, "accord_record_evidence", json!({
+        "criterion_id":criterion_id, "procedure":"Check CSV export", "result":"pass", "details":"Header present"
+    })).await;
     env.eng
         .exec(|tx| Ok(tx.update_job(&verifier.job)?))
         .unwrap();

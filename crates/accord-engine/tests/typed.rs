@@ -1028,11 +1028,42 @@ fn pending_nonblocking_field_allows_sibling_review() {
     h.run_job(&sibling).unwrap();
     let ready = h.queued();
     assert!(ready.iter().any(|j| j.kind == JobKind::Supply));
-    assert!(
-        ready
-            .iter()
-            .any(|j| j.kind == JobKind::Review && j.subject_id == sibling.subject_id)
-    );
+    let review = ready
+        .iter()
+        .find(|j| j.kind == JobKind::Review && j.subject_id == sibling.subject_id)
+        .unwrap();
+    for job in [&asker, review] {
+        let handoff = h.board().task_handoff(job).unwrap();
+        assert!(handoff.changes.is_empty(), "{:?}", handoff.changes);
+        if job.id == asker.id {
+            let current = h
+                .board()
+                .objective_data()
+                .plan
+                .as_ref()
+                .unwrap()
+                .decision_id
+                .clone();
+            assert_ne!(handoff.snapshot["plan_decision"], current);
+            assert!(
+                handoff.live["updates"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|u| u["source"]["id"] == current)
+            );
+        }
+        assert!(
+            handoff.live["omissions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|o| o["path"] == "inputs.design.api_url"
+                    && o["reason"] == "supply pending"
+                    && o["required"] == false)
+        );
+    }
+    h.run_job(review).unwrap();
 }
 
 #[test]
@@ -1927,10 +1958,13 @@ fn submission_cannot_supply_service_group_keys() {
     h.create_with(vec![], Some("quick"), None, None).unwrap();
     let job = h.run_until(JobKind::Implement);
     let mut changes = default_behavior(&mut h, &job);
-    changes[0].data.as_mut().unwrap()["data"] = json!({"tasks":"shadow"});
+    changes[0].data.as_mut().unwrap()["data"] =
+        json!({"tasks":"shadow","head":"forged", "files":[]});
     let (_, result) = report_in(&mut h, &job, changes);
     let error = want_code(result, Code::Invalid);
-    assert_eq!(validation_problems(&error), ["data.tasks"]);
+    let mut paths = validation_problems(&error);
+    paths.sort();
+    assert_eq!(paths, ["data.files", "data.head", "data.tasks"]);
     assert!(h.board().published_for("implement").is_none());
 }
 

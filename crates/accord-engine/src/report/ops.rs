@@ -402,6 +402,17 @@ pub(crate) fn apply(w: &mut Wtx<'_, '_>, i: usize, ch: &Change) -> Result<()> {
                         "stale verdict: the assigned revision or commit changed",
                     ));
                 }
+                if j.kind == accord_core::JobKind::Review {
+                    let handoff = b.task_handoff(j).ok_or_else(|| {
+                        Error::gate("stale verdict: the assigned task or phase is unavailable")
+                    })?;
+                    if !handoff.changes.is_empty() {
+                        return Err(Error::gate(format!(
+                            "stale verdict: review inputs changed ({})",
+                            handoff.changes.join(", ")
+                        )));
+                    }
+                }
             }
             let id = w.change_id(Kind::Approval, i, 0);
             w.create(

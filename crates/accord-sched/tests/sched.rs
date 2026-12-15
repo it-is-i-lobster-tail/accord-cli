@@ -826,7 +826,9 @@ async fn verify_runs_environment_setup() {
     let good_job = &fx.jobs_of(&good, JobKind::Verify)[0];
     let handoff = &good_job.input.as_ref().unwrap()["verification_handoff"];
     assert_eq!(handoff["version"], 1);
-    assert!(v[0].inv.prompt.contains(&handoff.to_string()));
+    assert_eq!(v[0].inv.prompt.matches(&handoff.to_string()).count(), 1);
+    assert_eq!(v[0].inv.prompt.matches("\"environment_key\"").count(), 1);
+    assert!(!v[0].inv.prompt.contains("\"verification_handoff\""));
     let bd = fx.board(&good);
     let ev = &bd.evidence()[0];
     assert_eq!(ev.data.environment, "staging");

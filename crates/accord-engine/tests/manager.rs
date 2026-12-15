@@ -637,6 +637,19 @@ fn answer_from_record_answers_an_agent_and_cites_the_record() {
     let current = job_input(&checkin.job);
     assert_eq!(current["answers"][0]["answer"], replacement);
     assert!(!current["answers"].to_string().contains("equals"));
+    let handoff = checkin.board.task_handoff(&checkin.job).unwrap();
+    assert_eq!(handoff.snapshot, job_input(&imp)["task_handoff"]);
+    assert_eq!(handoff.live["answers"], current["answers"]);
+    assert_eq!(handoff.live["cursor"], checkin.board.cursor());
+    assert!(
+        handoff.live["updates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| {
+                entry["source"] == json!(q.rec.to_ref()) && entry["actor"] == q.rec.updated_by
+            })
+    );
     assert_eq!(
         checkin.board.job_tickets(&imp.id)[0].answer.as_ref(),
         Some(&replacement)

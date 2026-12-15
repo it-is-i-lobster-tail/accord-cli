@@ -188,7 +188,7 @@ impl Wtx<'_, '_> {
 
     /// Validates the declared outputs a terminal submission of `phase`
     /// carries; returns what to store (`None`: nothing submitted). Reports
-    /// by the user or the coordinator are not checked.
+    /// by the user or the coordinator only check the reserved grouping key.
     pub(crate) fn check_outputs(
         &self,
         phase: &ResolvedPhase,
@@ -196,17 +196,21 @@ impl Wtx<'_, '_> {
     ) -> Result<Option<Value>> {
         let data = data.filter(|v| !v.is_null());
         let builtin = phase.builtin_outputs();
+        let mut problems = Vec::new();
         if let Some(key) = builtin.scope.group_key()
             && (phase.outputs.declared.contains_key(key)
                 || data.is_some_and(|v| v.get(key).is_some()))
             && let Some(message) = builtin.scope.group_conflict(key)
         {
-            return Err(validation_error(
-                &format!("phase {} has a reserved output", phase.id),
-                &[Problem::new(format!("data.{key}"), message)],
-            ));
+            problems.push(Problem::new(format!("data.{key}"), message));
         }
         if self.agent.is_none() {
+            if !problems.is_empty() {
+                return Err(validation_error(
+                    &format!("phase {} has a reserved output", phase.id),
+                    &problems,
+                ));
+            }
             return Ok(data.cloned());
         }
         if let Some(v) = data
@@ -218,7 +222,6 @@ impl Wtx<'_, '_> {
             ));
         }
         let declared = &phase.outputs.declared;
-        let mut problems = Vec::new();
         if let Some(Value::Object(m)) = data {
             for k in m.keys() {
                 if builtin.fields.contains_key(k) {

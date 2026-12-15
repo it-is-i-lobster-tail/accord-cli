@@ -79,21 +79,6 @@ fn is_job_escalation(q: &Question) -> bool {
     )
 }
 
-/// Answers naming a task plus objective-wide agent and product decisions.
-fn answers_for(b: &Board, id: &str) -> Vec<Value> {
-    b.questions()
-        .iter()
-        .filter(|q| q.state == QuestionState::Answered && !is_job_escalation(&q.data))
-        .filter(|q| {
-            q.data.subject_id == id
-                || q.data.blocks.iter().any(|x| x == id)
-                || (q.data.blocks.is_empty()
-                    && matches!(q.data.escalation, None | Some(Escalation::ProductFinding)))
-        })
-        .filter_map(answer_context)
-        .collect()
-}
-
 /// Answered objective-wide agent / product questions.
 fn objective_answers(b: &Board) -> Vec<Value> {
     // Answers and guidance: plain and product questions, plus
@@ -132,7 +117,7 @@ pub fn refresh_job_answers(b: &Board, job: &mut Job) {
         return;
     };
     *slot = Value::Array(match job.kind {
-        JobKind::Implement | JobKind::Review => answers_for(b, &job.subject_id),
+        JobKind::Implement | JobKind::Review => b.task_answers(&job.subject_id),
         _ => objective_answers(b),
     });
 }
@@ -749,7 +734,7 @@ impl Wtx<'_, '_> {
                     let mut input = vec![
                         ("task", tref),
                         ("round", json!(t.data.review_cycles)),
-                        ("answers", json!(answers_for(b, &t.rec.id))),
+                        ("answers", json!(b.task_answers(&t.rec.id))),
                         ("review_challenges", json!(challenges_of(b, &t.rec.id))),
                     ];
                     if let Some(id) = &custom {
@@ -798,7 +783,7 @@ impl Wtx<'_, '_> {
                         ("task", tref),
                         ("commit", json!(t.data.candidate_commit)),
                         ("round", json!(t.data.review_cycles)),
-                        ("answers", json!(answers_for(b, &t.rec.id))),
+                        ("answers", json!(b.task_answers(&t.rec.id))),
                     ];
                     if let Some(id) = &custom {
                         input.push((crate::plan::PHASE_INPUT, json!(id)));
@@ -1113,15 +1098,6 @@ impl Wtx<'_, '_> {
                 ("commit", json!(cc.data.commit)),
                 ("criteria", json!(criteria.remaining_ids())),
                 (
-                    "criterion_revisions",
-                    json!(
-                        b.active_criteria()
-                            .into_iter()
-                            .map(|c| (&c.rec.id, c.rec.rev))
-                            .collect::<std::collections::BTreeMap<_, _>>()
-                    ),
-                ),
-                (
                     "verification_handoff",
                     b.verification_handoff(phase, cc, &inputs),
                 ),
@@ -1262,13 +1238,17 @@ impl Wtx<'_, '_> {
                         }
                     }
                 }
+                // Requeued work can keep its dedupe key after the plan or
+                // an upstream source changes. Never repin a running claim.
+                let refreshed = matches!(
+                    j.state,
+                    JobState::Queued | JobState::Cancelled | JobState::Succeeded
+                ) && b.refresh_task_handoff(&mut j);
                 match j.state {
-                    JobState::Queued
-                        if wt.input.get("answers").is_some()
-                            && j.input.as_ref().and_then(|input| input.get("answers"))
-                                != wt.input.get("answers") =>
-                    {
-                        if let Some(input) = j.input.as_mut() {
+                    JobState::Queued if wt.input.get("answers").is_some() => {
+                        if let Some(input) = j.input.as_mut()
+                            && (refreshed || input.get("answers") != wt.input.get("answers"))
+                        {
                             input["answers"] = wt.input["answers"].clone();
                             self.tx.update_job(&j)?;
                         }
@@ -1372,7 +1352,7 @@ impl Wtx<'_, '_> {
             _ => return Ok(false),
         };
         let now = self.now();
-        let job = Job {
+        let mut job = Job {
             id: ids::job_id(&wt.key),
             objective_id: self.obj_id.clone(),
             kind: wt.kind,
@@ -1392,6 +1372,11 @@ impl Wtx<'_, '_> {
             created_at: now,
             updated_at: now,
         };
+        if let Some(snapshot) = b.capture_task_handoff(&job)
+            && let Some(input) = job.input.as_mut()
+        {
+            input["task_handoff"] = snapshot;
+        }
         if self.tx.insert_job(&job)? {
             let p = crate::payload! {
                 "job_id": job.id,
