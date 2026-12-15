@@ -277,6 +277,41 @@ async fn graceful_shutdown_finishes_in_flight_and_stops_listening() {
         .unwrap_err();
     assert_eq!(err.code, codes::UNAVAILABLE, "{err}");
 }
+#[tokio::test]
+async fn shutdown_does_not_wait_for_a_connection_stalled_mid_request() {
+    use tokio::io::AsyncWriteExt;
+
+    let (_fake, srv, ct) = start_with(HttpOptions {
+        shutdown_grace: Duration::from_millis(200),
+        ..HttpOptions::default()
+    })
+    .await;
+    // A client that sends part of a request head and then goes quiet is never
+    // idle from the server's point of view.
+    let mut stalled = tokio::net::TcpStream::connect(srv.local_addr)
+        .await
+        .unwrap();
+    stalled
+        .write_all(b"POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\n")
+        .await
+        .unwrap();
+    stalled.flush().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    ct.cancel();
+    let joined = tokio::time::timeout(Duration::from_secs(5), srv.join)
+        .await
+        .expect("server stops although a client holds a connection open")
+        .unwrap();
+    assert!(joined.is_ok());
+    // The listener is gone even though the stalled socket is still open.
+    let err = Client::connect(&srv.url, Some(USER_TOKEN))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, codes::UNAVAILABLE, "{err}");
+    drop(stalled);
+}
+
 #[test]
 fn owner_connections_only_accept_numeric_loopback_addresses() {
     for good in ["http://127.0.0.1:7337/mcp", "http://[::1]:7337/mcp"] {
