@@ -1118,3 +1118,56 @@ fn output_submit_validation() {
     assert_eq!(o.data.submitted_rev, o.rec.rev);
     assert_eq!(o.data.data, Some(serde_json::json!({"threats": 3})));
 }
+
+#[test]
+fn verification_handoff_survives_restart_with_custom_and_skipped_phases() {
+    let mut h = Harness::new("verification_handoff");
+    let phases = format!(
+        "{THREATS}{IMPLEMENT}{DOCS}{}",
+        VERIFY.replace("id: verify", "id: validate")
+    );
+    h.add_plan("handoff", &plan("handoff", "evidence", &phases));
+    h.create_with(vec![], Some("handoff"), None, Some(vec!["threats".into()]))
+        .unwrap();
+    let job = h.run_until(JobKind::Verify);
+    let mut input = job_input(&job);
+    let total = input.to_string().len();
+    let snapshot = input
+        .as_object_mut()
+        .unwrap()
+        .remove("verification_handoff")
+        .unwrap();
+    assert_eq!(snapshot["version"], 1);
+    assert_eq!(snapshot["phase"], "validate");
+    assert_eq!(snapshot["candidate"]["source"], input["candidate"]);
+    assert_eq!(snapshot["candidate"]["fields"]["commit"], input["commit"]);
+    assert_eq!(snapshot["revision"], input["verification_key"]);
+    let board = h.board();
+    assert_eq!(
+        snapshot["criteria"].as_array().unwrap().len(),
+        board.active_criteria().len()
+    );
+    for (entry, criterion) in snapshot["criteria"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .zip(board.active_criteria())
+    {
+        assert_eq!(entry["source"], serde_json::json!(criterion.rec.to_ref()));
+        assert_eq!(entry["fields"]["required"], criterion.data.required);
+        assert_eq!(
+            entry["fields"]["check"],
+            serde_json::json!(criterion.data.check)
+        );
+        assert_eq!(entry["body_field"], "text");
+        assert!(!snapshot.to_string().contains(&criterion.data.text));
+    }
+    eprintln!(
+        "verification input bytes: legacy {} + snapshot field {} = {}",
+        input.to_string().len(),
+        total - input.to_string().len(),
+        total
+    );
+    h.reopen();
+    assert_eq!(job_input(&h.job(&job.id))["verification_handoff"], snapshot);
+}
