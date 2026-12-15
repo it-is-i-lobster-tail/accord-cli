@@ -318,6 +318,38 @@ impl Board {
         Value::Object(out)
     }
 
+    /// Version-one verification handoff, captured when the job is queued.
+    /// Criterion bodies remain in check-in records, addressed by id and revision.
+    pub fn verification_handoff(
+        &self,
+        phase: &ResolvedPhase,
+        candidate: &crate::Candidate,
+        revision: &str,
+    ) -> Value {
+        let criteria: Vec<_> = self
+            .active_criteria()
+            .into_iter()
+            .map(|criterion| {
+                json!({
+                    "source": criterion.rec.to_ref(),
+                    "fields": {"required": criterion.data.required, "check": criterion.data.check},
+                    "body_field": "text"
+                })
+            })
+            .collect();
+        json!({
+            "version": 1,
+            "phase": phase.id,
+            "revision": revision,
+            "candidate": {
+                "source": candidate.rec.to_ref(),
+                "fields": {"commit": candidate.data.commit}
+            },
+            "criteria": criteria,
+            "environment_key": self.verification_env_key()
+        })
+    }
+
     /// Identity of the accepted result against which a field can be supplied.
     pub fn supply_revision(&self, phase: &ResolvedPhase) -> Vec<String> {
         if phase.outputs.scope == OutputScope::Task {

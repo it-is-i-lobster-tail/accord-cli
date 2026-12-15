@@ -1494,6 +1494,10 @@ fn changing_verification_environment_retires_running_results() {
     assert_ne!(h.obj_state().0, ObjectiveState::Completed);
 
     let fresh = h.run_until(JobKind::Verify);
+    assert_ne!(
+        job_input(&first)["verification_handoff"]["revision"],
+        job_input(&fresh)["verification_handoff"]["revision"]
+    );
     assert_ne!(first.id, fresh.id);
     assert_eq!(job_input(&fresh)["criteria"], job_input(&first)["criteria"]);
     assert_eq!(job_input(&fresh)["environment"], "ci");
@@ -1560,6 +1564,15 @@ phases:
         Some(local_receipt.request_id.as_str())
     );
     let local_key = board.verification_key(candidate).unwrap();
+    let verify = board.plan_phase(PhaseKind::Verify).unwrap();
+    let approved = board.approval_subjects(verify);
+    assert_eq!(approved.len(), 1);
+    h.must_user(vec![ch(
+        Op::ObjectiveUpdate,
+        &serde_json::json!({"title":"renamed"}),
+    )]);
+    let renamed = h.board();
+    assert_eq!(renamed.approval_subjects(verify), approved);
     let local = board.verification_result(candidate).unwrap();
     assert_eq!(local.summary, "local verification");
     assert!(!local.evidence_ids.is_empty());
@@ -1571,6 +1584,7 @@ phases:
     let board = h.board();
     let candidate = board.current_candidate().unwrap();
     assert_ne!(board.verification_key(candidate).unwrap(), local_key);
+    assert!(board.approval_subjects(verify).is_empty());
     assert!(board.verification_receipt(candidate).is_none());
     assert!(board.acceptance_view().verification.is_none());
 }

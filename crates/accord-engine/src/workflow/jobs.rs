@@ -1109,6 +1109,10 @@ impl Wtx<'_, '_> {
                             .collect::<std::collections::BTreeMap<_, _>>()
                     ),
                 ),
+                (
+                    "verification_handoff",
+                    b.verification_handoff(phase, cc, &inputs),
+                ),
                 ("verification_key", json!(inputs)),
                 ("environment_key", json!(b.verification_env_key())),
                 ("environment", json!(env)),

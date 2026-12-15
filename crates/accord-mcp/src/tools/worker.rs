@@ -1170,7 +1170,7 @@ fn checkin(ctx: &Ctx<'_>, _: &Args) -> Result<Value, ToolError> {
     }
     let typed = typed_context(&checkin.board, j)?;
     let comms = comms_context(&checkin.board, j)?;
-    Ok(json!({
+    let mut response = json!({
         "assignment": {
             "id": a.id,
             "persona": a.persona,
@@ -1202,7 +1202,20 @@ fn checkin(ctx: &Ctx<'_>, _: &Args) -> Result<Value, ToolError> {
         "tickets": comms.tickets,
         "rulings": comms.rulings,
         "guidance": comms.guidance,
-    }))
+    });
+    if j.kind == JobKind::Verify
+        && let Some(snapshot) = j.input.as_ref().and_then(|i| i.get("verification_handoff"))
+    {
+        let current = checkin
+            .board
+            .current_candidate()
+            .and_then(|candidate| checkin.board.verification_key(candidate));
+        response["verification_handoff_status"] = json!({
+            "current_revision": current,
+            "matches": current.as_deref().is_some_and(|key| Some(key) == snapshot["revision"].as_str())
+        });
+    }
+    Ok(response)
 }
 
 /// Tickets, rulings and guidance, re-read at every checkin.
