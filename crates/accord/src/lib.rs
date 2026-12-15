@@ -13,6 +13,8 @@
 
 #![forbid(unsafe_code)]
 
+#[cfg(target_os = "macos")]
+mod autostart;
 pub mod checkpoint;
 mod doctor;
 pub mod launchd;
@@ -98,6 +100,19 @@ impl Write for Buffer {
 }
 
 // ---------------------------------------------------------------- arguments
+
+#[derive(Debug, Subcommand)]
+pub enum UiCmd {
+    /// Change an editor setting.
+    #[command(subcommand)]
+    Set(UiSetting),
+}
+
+#[derive(Debug, Subcommand)]
+pub enum UiSetting {
+    /// Move the editor now and remember its preferred port. Tries up to 1000 consecutive ports.
+    Port { port: std::num::NonZeroU16 },
+}
 
 /// Command-line interface.
 #[derive(Debug, Parser)]
@@ -349,6 +364,8 @@ pub enum Cmd {
     /// The fragment contains an editor credential valid for up to one hour
     /// or until the daemon stops. Keep the link private.
     Ui {
+        #[command(subcommand)]
+        command: Option<UiCmd>,
         /// Open the URL with `open` (macOS) or `xdg-open`.
         #[arg(long)]
         open: bool,
@@ -892,17 +909,19 @@ impl App {
         Ok((url, token, key))
     }
 
-    async fn client(&self) -> Result<Client> {
+    async fn call(&self, tool: &str, args: Value) -> Result<Value> {
+        #[cfg(target_os = "macos")]
+        autostart::ensure(&self.cli, &self.data_dir()).await?;
+        self.call_existing(tool, args).await
+    }
+
+    async fn call_existing(&self, tool: &str, args: Value) -> Result<Value> {
         let (url, token, key) = self.endpoint()?;
         // Never send the token to whatever now listens on a stale URL.
         if let Some(key) = &key {
             accord_mcp::verify_instance(&url, key).await?;
         }
-        Ok(Client::connect(&url, token.as_deref()).await?)
-    }
-
-    async fn call(&self, tool: &str, args: Value) -> Result<Value> {
-        let c = self.client().await?;
+        let c = Client::connect(&url, token.as_deref()).await?;
         let r = c.call(tool, args).await;
         c.close().await;
         Ok(r?)
@@ -1156,7 +1175,7 @@ impl App {
             Cmd::Selector(c) => self.selector(c).await,
             Cmd::Project(c) => self.project(c).await,
             Cmd::Skill(c) => self.skill(c),
-            Cmd::Ui { open } => self.ui(open).await,
+            Cmd::Ui { open, command } => self.ui(open, command).await,
         }
     }
 
@@ -1471,6 +1490,8 @@ impl App {
     }
 
     async fn mcp(&mut self) -> Result<()> {
+        #[cfg(target_os = "macos")]
+        autostart::ensure(&self.cli, &self.data_dir()).await?;
         let home = self.data_dir();
         let url = self.cli.url.clone();
         let token = self.cli.token.clone().filter(|t| !t.trim().is_empty());
@@ -1539,6 +1560,8 @@ impl App {
                     p.display(),
                     launchd::log_dir(&data).display()
                 );
+                #[cfg(target_os = "macos")]
+                autostart::set_disabled(&home, &label, false)?;
                 self.text(&t)
             }
             ServiceCmd::Uninstall { label } => {
@@ -1548,6 +1571,8 @@ impl App {
                 linux_service::uninstall(&label, &home).map_err(CliError::Other)?;
                 #[cfg(not(target_os = "linux"))]
                 launchd::uninstall(&label, &home).map_err(CliError::Other)?;
+                #[cfg(target_os = "macos")]
+                autostart::set_disabled(&home, &label, true)?;
                 self.text(&format!("uninstalled {label}\n"))
             }
             ServiceCmd::Status { label } => {
@@ -1933,6 +1958,9 @@ fn find_accordd(given: Option<PathBuf>) -> Result<PathBuf> {
     {
         let cand = dir.join("accordd");
         if accord_core::storage::require_executable(&cand).is_ok() {
+            #[cfg(target_os = "macos")]
+            return Ok(autostart::stable_path(cand));
+            #[cfg(not(target_os = "macos"))]
             return Ok(cand);
         }
     }

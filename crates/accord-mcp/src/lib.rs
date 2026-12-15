@@ -26,7 +26,9 @@ pub use backend::{
 pub use bridge::{
     BridgeError, EndpointResolver, Upstream, run_stdio_bridge, run_stdio_bridge_resolving,
 };
-pub use client::{Client, check_local_url, decode_result, editor_session_url, verify_instance};
+pub use client::{
+    Client, check_local_url, decode_result, editor_session_url, set_editor_port, verify_instance,
+};
 pub use http::{
     BoundServer, HttpOptions, INSTANCE_ROUTE_SUFFIX, ServeError, router, serve_http,
     serve_http_with,

@@ -370,3 +370,66 @@ async fn skill_install_export_show() {
         Err(e) => eprintln!("unzip not available, skipped the archive check: {e}"),
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ui_port_skips_busy_ports_and_preserves_mcp_and_preference() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let (svc, stop) = start(home).await;
+    let mcp = svc.url().to_owned();
+    let (busy, preferred) = (20000..30000u16)
+        .find_map(|n| {
+            let a = std::net::TcpListener::bind(("127.0.0.1", n)).ok()?;
+            let b = std::net::TcpListener::bind(("127.0.0.1", n + 1)).ok()?;
+            std::net::TcpListener::bind(("127.0.0.1", n + 2)).ok()?;
+            Some(((a, b), n))
+        })
+        .unwrap();
+    for invalid in ["0", "65536"] {
+        assert_eq!(
+            accord(home, &["ui", "set", "port", invalid]).await.code,
+            accord_cli::EXIT_USAGE
+        );
+    }
+    let cmd = ["ui", "set", "port", &preferred.to_string()];
+    let session = accord(home, &["ui"]).await.stdout;
+    let editor = session.trim().split_once("#token=").unwrap().1;
+    assert_ne!(
+        accord(
+            home,
+            &[
+                "--token",
+                editor,
+                "ui",
+                "set",
+                "port",
+                &preferred.to_string()
+            ]
+        )
+        .await
+        .code,
+        EXIT_OK
+    );
+    assert!(!home.join("ui-port").exists());
+    for _ in 0..2 {
+        let result = accord(home, &cmd).await.json();
+        assert_eq!(result["port"], preferred + 2);
+        assert_eq!(result["preferred_port"], preferred);
+        let out = accord(home, &["ui"]).await;
+        assert!(
+            out.stdout
+                .starts_with(&format!("http://127.0.0.1:{}/ui/#token=", preferred + 2)),
+            "{}",
+            out.stderr
+        );
+        assert_eq!(accord_core::config::read_endpoint(home).unwrap().url, mcp);
+        accord(home, &["status"]).await.json();
+    }
+    drop(busy);
+    stop.cancel();
+    svc.wait().await.unwrap();
+    let (svc, stop) = start(home).await;
+    assert_eq!(svc.ui_url(), format!("http://127.0.0.1:{preferred}/ui/"));
+    stop.cancel();
+    svc.wait().await.unwrap();
+}

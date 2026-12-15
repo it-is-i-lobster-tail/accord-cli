@@ -257,6 +257,8 @@ impl Default for Config {
 pub const ENV_HOME: &str = "ACCORD_HOME";
 /// Config file name in the data directory.
 pub const CONFIG_FILE: &str = "config.json";
+/// Preferred web editor port, independent of the MCP endpoint.
+pub const UI_PORT_FILE: &str = "ui-port";
 /// Endpoint file name in the data directory.
 pub const ENDPOINT_FILE: &str = "endpoint.json";
 /// User token file name in the data directory.

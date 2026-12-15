@@ -98,6 +98,7 @@ pub fn router(
     allowed_hosts: &[String],
     allowed_origins: &[String],
     start_sync: Option<SyncReport>,
+    ports: std::sync::Weak<dyn accord_ui::EditorPort>,
 ) -> axum::Router {
     let backend = Arc::new(RepoBackend::new(repo, config, start_sync));
     let owner_hash = ids::token_hash(&user_token);
@@ -114,6 +115,7 @@ pub fn router(
             .then(|| "user".to_owned())
         }
     })
+    .with_ports(ports)
     .with_session_issuer(move |token| {
         ids::token_matches(token, &owner_hash).then(|| {
             let fresh = sessions

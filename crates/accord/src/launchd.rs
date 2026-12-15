@@ -219,7 +219,7 @@ fn install_file(
 }
 
 #[cfg(target_os = "macos")]
-mod mac {
+pub(crate) mod mac {
     use std::path::{Path, PathBuf};
     use std::process::Command;
 
@@ -259,6 +259,7 @@ mod mac {
         accordd: &Path,
         data_dir: &Path,
         home: &Path,
+        replace: bool,
     ) -> Result<PathBuf, String> {
         if !accordd.is_absolute() {
             return Err(format!(
@@ -269,6 +270,9 @@ mod mac {
         accord_core::storage::require_executable(accordd)
             .map_err(|e| format!("accordd binary: {e}"))?;
         let old = super::owned_plist(home, label)?;
+        if !replace && old.is_some() {
+            return Ok(super::plist_path(home, label));
+        }
         let dom = domain()?;
         let target = format!("{dom}/{label}");
         let loaded = is_loaded(&target)?;
@@ -329,7 +333,7 @@ pub fn install(
     validate_label(label)?;
     #[cfg(target_os = "macos")]
     {
-        mac::install(label, accordd, data_dir, home)
+        mac::install(label, accordd, data_dir, home, true)
     }
     #[cfg(not(target_os = "macos"))]
     {

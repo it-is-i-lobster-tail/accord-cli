@@ -808,3 +808,96 @@ async fn doctor_reports_available_bytes_without_creating_the_home_or_disclosing_
     assert!(diagnostic["available_disk_bytes"].is_null());
     assert!(!out.stdout.contains(home.to_str().unwrap()));
 }
+
+#[cfg(target_os = "macos")]
+#[tokio::test(flavor = "multi_thread")]
+async fn first_use_installs_once_waits_for_daemon_and_respects_uninstall() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::process::Stdio;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let data = root.join("Library/Application Support/Accord");
+    let keg = root.join("Cellar/accord/1/libexec");
+    std::fs::create_dir_all(&keg).unwrap();
+    std::fs::create_dir(root.join("opt")).unwrap();
+    symlink(keg.parent().unwrap(), root.join("opt/accord")).unwrap();
+    let cli = keg.join("accord");
+    std::fs::copy(env!("CARGO_BIN_EXE_accord"), &cli).unwrap();
+    std::fs::write(keg.join("accordd"), "#!/bin/sh\nexit 1\n").unwrap();
+    let manager = root.join("launchctl");
+    std::fs::write(
+        &manager,
+        r#"#!/bin/sh
+case "$1" in
+  print) echo "Could not find service" >&2; exit 1 ;;
+  bootstrap) echo start >> "$HOME/starts" ;;
+  *) exit 1 ;;
+esac
+"#,
+    )
+    .unwrap();
+    for path in [manager, keg.join("accordd")] {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    symlink("/usr/bin/id", root.join("id")).unwrap();
+    let run = |args: &[&str]| {
+        Command::new(&cli)
+            .env_clear()
+            .env("HOME", &root)
+            .env("PATH", &root)
+            .args(args)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap()
+    };
+    for args in [
+        &["--help"][..],
+        &["doctor"],
+        &["--home", "/dev/null", "status"],
+        &["--token", "test", "status"],
+    ] {
+        run(args).wait_with_output().unwrap();
+    }
+    let starts = root.join("starts");
+    assert!(!starts.exists());
+    let first = run(&["status"]);
+    let second = run(&["status"]);
+    for _ in 0..100 {
+        if starts.exists() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let plist = accord_cli::launchd::plist_path(&root, accord_cli::launchd::DEFAULT_LABEL);
+    assert!(
+        std::fs::read_to_string(&plist)
+            .unwrap()
+            .contains("/opt/accord/libexec/accordd")
+    );
+    let (svc, ct) = start(&data).await;
+    for child in [first, second, run(&["status"])] {
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(
+            serde_json::from_slice::<Value>(&out.stdout).unwrap()["scheduler_on"],
+            false
+        );
+    }
+    ct.cancel();
+    svc.wait().await.unwrap();
+    assert!(
+        run(&["service", "uninstall"])
+            .wait_with_output()
+            .unwrap()
+            .status
+            .success()
+    );
+    assert!(!plist.exists());
+    assert_eq!(
+        run(&["status"]).wait_with_output().unwrap().status.code(),
+        Some(EXIT_NOT_RUNNING)
+    );
+    assert_eq!(std::fs::read_to_string(starts).unwrap(), "start\n");
+    assert!(!plist.exists());
+}

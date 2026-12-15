@@ -91,6 +91,41 @@ async function shot(page, name) {
     check((await page.evaluate(() => location.hash)) === '#/plans', 'lands on #/plans');
     check((await page.evaluate(() => sessionStorage.getItem('accord-ui-token'))) === token, 'token kept in sessionStorage');
 
+    await page.route('**/ui/api/tools', route => route.fulfill({ json: { claude: true, codex: true, hermes: true } }), { times: 1 });
+    await page.route('**/ui/api/tools/status', route => route.fulfill({ json: {
+      claude: false, codex: true,
+      hermes: { login: true, providers: { anthropic: ['claude-sonnet-4-6'], 'openai-api': ['gpt-5.4', 'gpt-5.4-mini'] } },
+    } }));
+    await page.getByRole('link', { name: 'Local tools' }).click();
+    await page.locator('.tool-row').first().waitFor();
+    check(await page.locator('.tool-row').count() === 3, 'local command inventory');
+    check(await page.locator('.tool-row', { hasText: 'Hermes' }).getByText('MCP client only').isVisible(), 'Hermes role');
+    const filter = page.getByLabel('Filter Hermes models');
+    await filter.waitFor();
+    check(await page.getByText('Signed in', { exact: true }).count() === 2, 'Codex and Hermes signed in');
+    check(await page.locator('.tool-row', { hasText: 'Claude Code' }).getByText('Signed out').isVisible(), 'Claude login separate from Hermes');
+    await shot(page, 'tools');
+    await filter.fill('mini');
+    check(await page.locator('.tool-provider li').count() === 1, 'model search filters providers and models');
+    await filter.fill('no-match');
+    check(await page.getByText('No matching models.').isVisible(), 'empty search');
+    await filter.fill('');
+    await page.setViewportSize({ width: 390, height: 844 });
+    await shot(page, 'tools-models-mobile');
+    check(await page.locator('#main').evaluate(el => el.scrollWidth <= el.clientWidth), 'catalog fits mobile');
+    await page.unroute('**/ui/api/tools/status');
+    await page.route('**/ui/api/tools/status', route => route.fulfill({ json: { codex: null } }));
+    await page.route('**/ui/api/tools', route => route.fulfill({ json: { claude: false, codex: true, hermes: false } }), { times: 1 });
+    await page.getByRole('button', { name: 'Check again' }).click();
+    await page.getByText('1 of 3 commands found').waitFor();
+    await page.getByText('Sign-in unknown').waitFor();
+    check(await page.locator('.tool-provider').count() === 0, 'rescan clears stale providers');
+    check(await page.getByText('Not found', { exact: true }).count() === 2, 'rescan updates missing commands');
+    await page.setViewportSize({ width: 390, height: 844 });
+    await shot(page, 'tools-mobile');
+    check(await page.locator('#main').evaluate(el => el.scrollWidth <= el.clientWidth), 'local tools fit mobile width');
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.getByRole('link', { name: 'Plans', exact: true }).click();
     console.log('plans list');
     const cards = page.locator('.plan-card');
     await cards.first().waitFor();

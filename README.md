@@ -42,25 +42,34 @@ and services available to the current user.
 
 ## Run
 
+On macOS, the first command that needs the default local daemon (including
+`accord status` or `accord mcp`) installs and starts a per-user LaunchAgent.
+It runs in the background and starts at login. An existing foreground
+daemon takes precedence. Help, diagnostics and service management commands
+do not trigger automatic installation. A custom data directory, explicit
+URL or token also skips it.
+
+On Linux, WSL or with a custom home, first run `accordd` in another
+terminal with the same environment or install the service manually.
+
 ```sh
 accord doctor                # local checks before startup
-accordd                      # foreground, keep this terminal open
-# In another terminal with the same PATH and ACCORD_HOME
-accord status
+accord status                # starts the default macOS service on first use
 accord doctor --repo ~/src/app
 ```
 
-`accordd` listens on `127.0.0.1:7337` (or a free port if taken) and writes the
+`accordd` listens on `127.0.0.1:7337` (then tries up to 999 higher ports if busy) and writes the
 actual URL to `<data>/endpoint.json`; the user bearer token is
 `<data>/user.token` (0600). The default data directory is
 `~/Library/Application Support/Accord` on macOS or `$XDG_DATA_HOME/accord`
 on Linux and WSL, falling back to `~/.local/share/accord`. Set
 `$ACCORD_HOME` to override it.
 
-For automatic startup, stop the foreground daemon first. Use
+For manual registration, stop the foreground daemon first. Use
 `accord service install` for a per-user LaunchAgent on macOS or a systemd
 user service on Linux. Inspect with `accord service status` and remove
-with `accord service uninstall`. On WSL 2 and Linux without an active
+with `accord service uninstall`. On macOS this disables automatic installation
+until you run `accord service install`. On WSL 2 and Linux without an active
 systemd user manager, use the foreground command. Installing the binaries
 does not register a service. The [operations guide](docs/OPERATIONS.md)
 covers service paths, diagnostic limits, upgrade and rollback.
@@ -205,6 +214,24 @@ link can change configuration while it is valid. Open a new link to sign
 in again. The editor has form and YAML views kept in
 step, live validation, a per-difficulty preview, per-project editing and
 History with one-click rollback.
+
+**Local tools.** Open **Local tools** to see whether the service finds
+`claude`, `codex` and `hermes` on its PATH. Use **Check again** after
+installing a tool or signing in. The page runs the Claude Code and Codex
+login status commands and checks Hermes provider credentials separately.
+Filter **Hermes models** by provider or model ID. Listings may include
+cached or suggested models and do not guarantee permission to run each one.
+The checks may refresh provider catalogs without sending inference prompts.
+`accord doctor` only checks executable availability on the terminal PATH.
+Claude Code and Codex can run workers. Hermes connects as an MCP client
+via the instructions from `accord connect`.
+
+**Editor port.** Run `accord ui set port 8080` to move the editor immediately.
+The response shows the preferred and actual ports. Run `accord ui --open`
+to open the new address. MCP and running jobs stay on the existing service.
+Accord saves the preference in `<data>/ui-port` and retries it at startup.
+If busy, it tries consecutive higher ports, up to 1,000 attempts total or
+port 65535. A failed move keeps the previous listener and preference.
 
 **Let the app write plans.** Apps connected to Accord get the configuration
 tools (`accord_plan_guide`, `accord_validate_plan`, `accord_preview_plan`,

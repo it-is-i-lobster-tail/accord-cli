@@ -942,3 +942,22 @@ async fn typed_data_in_preview_and_schema() {
         assert!(r.header("content-type").starts_with("text/javascript"));
     }
 }
+
+#[tokio::test]
+async fn tools_require_auth_and_only_expose_known_executable_flags() {
+    let app = app();
+    let probe = req(Method::POST, "/ui/api/tools/status", None)
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(send(&app, probe).await.status, StatusCode::UNAUTHORIZED);
+    let uri = "/ui/api/tools";
+    let anon = req(Method::GET, uri, None).body(Body::empty()).unwrap();
+    assert_eq!(send(&app, anon).await.status, StatusCode::UNAUTHORIZED);
+    let reply = call(&app, Method::GET, uri, None).await;
+    assert_eq!(reply.status, StatusCode::OK);
+    let flags = reply.json();
+    assert_eq!(flags.as_object().unwrap().len(), 3);
+    for name in ["claude", "codex", "hermes"] {
+        assert!(flags[name].is_boolean());
+    }
+}

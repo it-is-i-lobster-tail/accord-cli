@@ -204,6 +204,7 @@ dependencies = [
 name = "accord-ui"
 version = "0.1.0"
 dependencies = [
+ "accord-core",
  "accord-plan",
  "async-trait",
  "axum",
@@ -2272,6 +2273,7 @@ dependencies = [
  "bytes",
  "futures-core",
  "futures-sink",
+ "futures-util",
  "libc",
  "pin-project-lite",
  "tokio",

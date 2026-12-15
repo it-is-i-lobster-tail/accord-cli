@@ -11,8 +11,10 @@ credential has the owner's Accord permissions.
    the selected provider CLIs on the service's PATH. Authenticate each
    provider in its own CLI as the same OS user. Check provider access,
    billing and disk space before starting work.
-2. Run `accord --pretty doctor` and start `accordd` in the foreground.
-   Use `accord status` in a second terminal. Check the version and
+2. Run `accord --pretty doctor`. On macOS, run `accord status` to register
+   and start the default background service on first use. With a custom
+   home or on Linux, start `accordd` in the foreground and use
+   `accord status` in a second terminal. Check the version and
    `scheduler_on` separately. A daemon started with `--no-scheduler`
    answers status requests while workers stay idle.
 3. Review local configuration, hooks, setup, build commands and checkout
@@ -21,11 +23,12 @@ credential has the owner's Accord permissions.
    running Git in the project. After a move or a change of identity, stop
    work and inspect the checkout again. A new identity cannot silently
    inherit an old objective's authority.
-4. Keep the foreground process, or stop it and explicitly install a user
+4. For manual setup, stop any foreground daemon before installing a user
    service. Compare `accord service plist` on macOS or `accord service unit`
    on Linux with the intended executable and home. Run `accord service
    install`, `accord service status` and `accord status`. Use
-   `accord service uninstall` to remove the registration. If the systemd
+   `accord service uninstall` to remove the registration. On macOS this also
+   disables automatic registration until the next manual install. If the systemd
    user manager is unavailable, run `accordd` directly. Installation
    verifies that the current user can execute the daemon before changing
    a registration. If this check fails, verify the executable path and
@@ -46,7 +49,10 @@ outside the supported set.
 For a support report, run `accord doctor > accord-diagnostics.json`. The
 report omits user paths, token contents, arguments, configuration values
 and model output. It checks provider executable availability on the CLI
-PATH only. `available_disk_bytes` reports free space available to the
+PATH only. Compare `local_tools` with **Local tools** in the editor to
+spot differences between the shell and service environments. The three
+flags indicate executable files, independent of login or MCP setup.
+`available_disk_bytes` reports free space available to the
 account on the filesystem holding the Accord home. A null value means
 that the check could not safely determine available space. Check room
 for managed worktrees, build outputs and backups separately. A warning
@@ -56,6 +62,36 @@ when the service is unavailable. Review reports before sharing them.
 Keep `user.token`, endpoint details, raw logs, checkpoints and source
 artifacts private. Include version, environment, reproducer and expected
 outcome in a private report to the maintainer.
+
+## Sign-in and model discovery
+
+Opening **Local tools** or selecting **Check again** runs
+`claude auth status --json` and `codex login status` for detected tools
+under the service account. A timeout or unfamiliar response shows an
+unknown state. No raw command output, account identifiers or credentials
+are returned to the editor.
+
+Hermes sign-in means Hermes reports at least one signed-in provider.
+The editor uses the installed Hermes Python environment to query provider
+status and model lists. Hermes can contact configured providers and use
+its own cache. Results are informational and do not grant worker access.
+If the environment is unavailable, Accord tries `hermes auth list` and
+`hermes auth status` for provider status only. An unavailable list does
+not imply a provider has no models.
+
+## Changing the editor port
+
+Save any edits before moving the editor. Run `accord ui set port 8080`
+with the owner credential, then `accord ui --open` for a fresh link.
+The editor moves immediately. Existing MCP clients and jobs keep running.
+The service tries the preferred port and up to 999 higher ports in order,
+stopping at 65535. The response includes `preferred_port` and the actual
+`port`. If a live change fails, the original editor remains available.
+
+On restart, the service retries the preference in `<data>/ui-port`.
+If startup fails because the whole range is occupied, free a port or
+move this file aside while the daemon is stopped to restore the shared
+listener. Explicit `accordd --bind` still fixes the MCP listen address.
 
 ## Client access
 

@@ -1,7 +1,7 @@
 // Shell: sign-in, navigation, the unsaved-changes guard and shared page parts.
 
 import { api, getToken, setToken } from './api.js';
-import { h, clear, button, dialog, toast, dismissToast, icon, shortId } from './dom.js';
+import { h, clear, button, badge, errorState, dialog, toast, dismissToast, icon, shortId } from './dom.js';
 import { plansList, planEditor } from './plans.js';
 import { selectorPage } from './selector.js';
 import { projectsPage } from './projects.js';
@@ -140,6 +140,81 @@ export function navigate(hash, { force = false } = {}) {
 
 // ----------------------------------------------------------------- routing
 
+function hermesCatalog(providers) {
+  const groups = Object.entries(providers);
+  const total = groups.reduce((sum, [, ids]) => sum + ids.length, 0);
+  const list = h('div');
+  const search = h('input', { type: 'search', class: 'input', placeholder: 'Filter models', 'aria-label': 'Filter Hermes models' });
+  const summary = h('span', { class: 'hint', 'aria-live': 'polite' });
+  const names = new Map([['anthropic', 'Anthropic'], ['openai-api', 'OpenAI API'], ['openai-codex', 'OpenAI Codex']]);
+  function filter() {
+    const query = search.value.trim().toLowerCase();
+    let count = 0;
+    clear(list);
+    for (const [id, models] of groups) {
+      const name = names.get(id) || id;
+      const matches = models.filter(model => (name + ' ' + model).toLowerCase().includes(query));
+      if (!matches.length && query) continue;
+      count += matches.length;
+      list.append(h('details', { class: 'tool-provider', open: true },
+        h('summary', {}, name, ' ', badge(String(matches.length))),
+        matches.length ? h('ul', {}, matches.map(model => h('li', { class: 'mono', text: model })))
+          : h('p', { class: 'hint', text: 'Model list unavailable for this provider.' })));
+    }
+    if (query && !count) list.append(h('p', { class: 'model-empty', text: 'No matching models.' }));
+    summary.textContent = (query ? `${count} of ` : '') + `${total} ${total === 1 ? 'model' : 'models'}`;
+  }
+  search.addEventListener('input', filter);
+  filter();
+  return h('section', { class: 'card tools-list' },
+    h('div', { class: 'model-head' }, h('h2', {}, 'Hermes models ', summary), total ? search : null),
+    list, h('p', { class: 'hint model-note', text: 'Hermes may include cached or suggested models. Access can vary by account. No prompts were sent.' }));
+}
+
+function toolsPage(el) {
+  const tools = [
+    ['claude', 'Claude Code', 'Worker and MCP client'],
+    ['codex', 'Codex', 'Worker and MCP client'],
+    ['hermes', 'Hermes', 'MCP client only'],
+  ];
+  const body = h('div', { class: 'page-body tools-page' });
+  const refresh = button('Check again', scan);
+  clear(el).append(pageHead('Local tools', 'Commands and sign-in status for the Accord service.', refresh), body);
+  async function scan() {
+    refresh.disabled = true;
+    clear(body).append(loading('Checking commands…'));
+    try {
+      const flags = await api.tools();
+      const count = tools.filter(([key]) => flags[key]).length;
+      const statuses = new Map();
+      clear(body).append(h('section', { class: 'card tools-list' },
+        h('h2', { text: `${count} of ${tools.length} commands found` }),
+        tools.map(([key, name, role]) => {
+          const state = h('div', { class: 'badges', 'aria-live': 'polite' }, flags[key] ? badge('Checking sign-in…') : badge('Not found', 'warn'));
+          if (flags[key]) statuses.set(key, state);
+          return h('div', { class: 'tool-row' },
+            h('div', {}, h('strong', { text: name }), ' ', h('code', { text: key }), h('p', { class: 'hint', text: role })), state);
+        })));
+      if (count < tools.length) body.append(h('p', {}, 'Install missing commands on the service’s PATH. Restart the service if PATH changes.'));
+      const report = count ? await api.toolStatus().catch(() => null) : null;
+      for (const [key, state] of statuses) {
+        const login = key === 'hermes' ? report?.hermes?.login : report?.[key];
+        clear(state).append(badge('Found'), login === true ? badge('Signed in', 'success')
+          : login === false ? badge('Signed out', 'warn') : badge('Sign-in unknown'));
+      }
+      if (flags.hermes && report?.hermes?.login) body.append(hermesCatalog(report.hermes.providers));
+      if (count && !report) body.append(h('p', { role: 'alert', text: 'Sign-in checks unavailable. Try again.' }));
+      body.append(h('p', { class: 'hint', text: 'Hermes sign-in reflects its provider credentials. Claude Code and Codex use their own logins.' }),
+        h('p', {}, 'Run ', h('code', { text: 'accord connect' }), ' in your terminal for MCP setup instructions.'));
+    } catch (err) {
+      clear(body).append(errorState('Could not check local tools', err, scan));
+    } finally {
+      refresh.disabled = false;
+    }
+  }
+  scan();
+}
+
 function parseHash() {
   const raw = location.hash.replace(/^#\/?/, '');
   const [path, query] = raw.split('?');
@@ -192,6 +267,7 @@ async function route() {
     else if (section === 'selector') page = await selectorPage(el);
     else if (section === 'projects') page = await projectsPage(el, parts[1], params);
     else if (section === 'skills') page = await skillsPage(el, parts[1], params);
+    else if (section === 'tools') toolsPage(el);
     else if (section === 'history') page = await historyPage(el, params);
     else {
       clear(el).append(pageHead('Not found', 'There is no page at this address.'),
