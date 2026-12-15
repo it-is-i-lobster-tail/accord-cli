@@ -74,6 +74,9 @@ pub struct InterfaceAsk {
     /// (a `supply` job publishes the field on *add*).
     #[serde(default)]
     pub supplier_finished: bool,
+    /// Accepted source subjects and revisions at amendment time.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub source_revision: Vec<String>,
     /// How it ended: empty while open, else `added`, `saved`, `answered`
     /// or `declined`.
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -118,10 +121,19 @@ impl InterfaceAsk {
 
     /// Whether a supply job is still owed: a field added for a supplier
     /// that had finished, not yet supplied.
-    pub fn supply_pending(&self) -> bool {
-        self.field_target().is_some()
-            && self.supplier_finished
+    pub fn supply_pending(&self, board: &crate::Board) -> bool {
+        self.supplier_finished
             && matches!(self.outcome.as_str(), "added" | "saved")
             && !self.supplied
+            && self.field_target().is_some_and(|(from, name)| {
+                board
+                    .plan()
+                    .and_then(|p| p.phase_by_id(from))
+                    .is_some_and(|phase| {
+                        !self.source_revision.is_empty()
+                            && self.source_revision == board.supply_revision(phase)
+                            && board.can_supply(phase, name)
+                    })
+            })
     }
 }

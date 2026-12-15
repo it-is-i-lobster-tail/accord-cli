@@ -323,8 +323,29 @@ impl Wtx<'_, '_> {
             }
             return Ok(true);
         }
+        // Reissue pre-revision supply obligations against today's accepted
+        // result. Jobs issued before migration cannot publish a late value.
+        for (q, mut ask) in b.interface_asks() {
+            if q.state != QuestionState::Answered
+                || !ask.supplier_finished
+                || ask.supplied
+                || !ask.source_revision.is_empty()
+                || !matches!(ask.outcome.as_str(), "added" | "saved")
+            {
+                continue;
+            }
+            let phase = ask
+                .field_target()
+                .and_then(|(from, name)| plan.phase_by_id(from).filter(|p| b.can_supply(p, name)));
+            ask.source_revision = phase.map(|p| b.supply_revision(p)).unwrap_or_default();
+            ask.supplier_finished = !ask.source_revision.is_empty();
+            let mut data = q.data.clone();
+            data.interface = Some(to_value(&ask)?);
+            self.update(&q.rec.id, "", &data, COORDINATOR)?;
+            return Ok(true);
+        }
         // Supply jobs owed to interface requests run whatever phase is open.
-        let mut wants: Vec<Want> = self.supply_wants(&fields, &plan)?;
+        let mut wants: Vec<Want> = self.supply_wants(b, &fields, &plan)?;
         wants.extend(self.comms_wants(b, &plan)?);
         let last_code = plan.last_code_phase().map(|p| p.id.clone());
         for phase in &plan.phases {
@@ -361,11 +382,12 @@ impl Wtx<'_, '_> {
     /// checkout.
     fn supply_wants(
         &self,
+        b: &Board,
         owed: &[(String, accord_board::InterfaceAsk)],
         plan: &ResolvedPlan,
     ) -> Result<Vec<Want>> {
         let mut out = Vec::new();
-        for (qid, ask) in owed.iter().filter(|(_, a)| a.supply_pending()) {
+        for (qid, ask) in owed.iter().filter(|(_, a)| a.supply_pending(b)) {
             let Some((from, name)) = ask.field_target() else {
                 continue;
             };
@@ -388,13 +410,14 @@ impl Wtx<'_, '_> {
                 subject: from.to_owned(),
                 subject_rev: 0,
                 round: 1,
-                key: format!("supply:{qid}"),
+                key: format!("supply:revision:{qid}"),
                 asg_subject,
                 fresh: false,
                 phase: Some(from.to_owned()),
                 input: obj(vec![
                     (crate::plan::PHASE_INPUT, json!(from)),
                     ("question", json!(qid)),
+                    ("source_revision", json!(ask.source_revision)),
                     ("name", json!(name)),
                     ("field", to_value(&spec)?),
                     ("why", json!(ask.why)),
