@@ -239,6 +239,7 @@ fn advisory_expected(op: Op) -> bool {
 }
 
 pub(crate) fn report(inner: &Inner, who: &Identity, mut req: ReportRequest) -> Result<Receipt> {
+    permission::check_write(who)?;
     if req.request_id.is_empty() {
         match who {
             Identity::User | Identity::Client { .. } => {

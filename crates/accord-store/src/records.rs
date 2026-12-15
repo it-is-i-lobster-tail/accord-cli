@@ -125,6 +125,19 @@ impl ReadTx<'_> {
         )
     }
 
+    /// Objectives with a durable pin for this checkout.
+    pub fn repository_objectives(&self, repository: &str) -> Result<Vec<Record>> {
+        self.query_all(
+            &format!(
+                "SELECT {RECORD_COLS} FROM records WHERE kind = 'objective'
+                     AND EXISTS(SELECT 1 FROM meta WHERE key = 'engine.repository.' || records.id
+                                AND value = ?1) ORDER BY created_at, id"
+            ),
+            [repository],
+            scan_record,
+        )
+    }
+
     /// Every revision of `record_id` in rev order (empty if the record does
     /// not exist).
     pub fn revisions(&self, record_id: &str) -> Result<Vec<Revision>> {

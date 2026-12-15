@@ -11,6 +11,20 @@ use crate::{Error, Result, config, ids, storage};
 
 const PREFIX: &str = "accord_client_";
 
+/// Read access to every repository or one pinned checkout.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub struct Viewer {
+    /// Repository identity from the local trust grant.
+    repository: Option<String>,
+}
+
+impl Viewer {
+    /// The pinned checkout, or all repositories when absent.
+    pub fn repository(&self) -> Option<&str> {
+        self.repository.as_deref()
+    }
+}
+
 fn valid_name(name: &str) -> bool {
     (1..=64).contains(&name.len())
         && name.as_bytes()[0].is_ascii_alphanumeric()
@@ -122,10 +136,10 @@ impl Store {
             return Ok(None);
         };
         let mut digest = String::new();
-        file.take(65)
+        file.take(256)
             .read_to_string(&mut digest)
             .map_err(|e| invalid(&self.dir.join(name), e))?;
-        if !valid_hex(&digest) {
+        if !valid_hex(&digest) && parse_viewer(&digest).is_none() {
             return Err(invalid(&self.dir.join(name), "malformed client verifier"));
         }
         Ok(Some(digest))
@@ -134,15 +148,33 @@ impl Store {
 
 /// Create or rotate a named client credential. Only the returned value contains the bearer secret.
 pub fn issue(home: &Path, name: &str) -> Result<String> {
+    issue_grant(home, name, None)
+}
+
+/// Issue a read-only credential for all repositories or a single locally trusted checkout.
+pub fn issue_viewer(home: &Path, name: &str, repo: Option<&Path>) -> Result<String> {
+    let id = repo
+        .map(|p| crate::trust::authorization(home, p))
+        .transpose()?
+        .map(|a| a.id);
+    issue_grant(home, name, Some(id.as_deref().unwrap_or("all")))
+}
+
+fn issue_grant(home: &Path, name: &str, scope: Option<&str>) -> Result<String> {
     check_name(name)?;
     let store = Store::open(home, true)?
         .ok_or_else(|| Error::invalid("missing client credential directory"))?;
     store.file(name)?;
     let bearer = format!("{PREFIX}{name}.{}", ids::new_token());
-    config::write_file_atomic(
-        &store.dir.join(name),
-        ids::token_hash(&store.bound(&bearer)).as_bytes(),
-    )?;
+    let bound = store.bound(&bearer);
+    let verifier = match scope {
+        Some(s) => format!(
+            "viewer:{s}:{}",
+            ids::token_hash(&format!("{bound}\nviewer:{s}"))
+        ),
+        None => ids::token_hash(&bound),
+    };
+    config::write_file_atomic(&store.dir.join(name), verifier.as_bytes())?;
     Ok(bearer)
 }
 
@@ -188,12 +220,46 @@ pub fn accepts(home: &Path, bearer: &str) -> bool {
 
 /// Returns the public credential name only after verifying its secret.
 pub fn verified_name<'a>(home: &Path, bearer: &'a str) -> Option<&'a str> {
+    verified(home, bearer).map(|(name, _, _)| name)
+}
+
+fn parse_viewer(value: &str) -> Option<(&str, &str)> {
+    let (scope, digest) = value.strip_prefix("viewer:")?.split_once(':')?;
+    ((scope == "all" || valid_hex(scope)) && valid_hex(digest)).then_some((scope, digest))
+}
+
+/// Verify the current bearer and read its grant from the same file.
+pub fn verified<'a>(home: &Path, bearer: &'a str) -> Option<(&'a str, Option<Viewer>, String)> {
     let (name, secret) = bearer.strip_prefix(PREFIX)?.split_once('.')?;
     if !valid_name(name) || !valid_hex(secret) {
         return None;
     }
     let store = Store::open(home, false).ok()??;
-    matches!(store.verifier(name), Ok(Some(hash)) if ids::token_matches(&store.bound(bearer), &hash)).then_some(name)
+    let value = store.verifier(name).ok()??;
+    let bound = store.bound(bearer);
+    if valid_hex(&value) {
+        return ids::token_matches(&bound, &value).then_some((name, None, ids::token_hash(&value)));
+    }
+    let (scope, hash) = parse_viewer(&value)?;
+    ids::token_matches(&format!("{bound}\nviewer:{scope}"), hash).then(|| {
+        (
+            name,
+            Some(Viewer {
+                repository: (scope != "all").then(|| scope.into()),
+            }),
+            ids::token_hash(&value),
+        )
+    })
+}
+
+/// Revalidate a client grant before delivering additional data.
+pub fn current(home: &Path, name: &str, generation: &str) -> bool {
+    valid_name(name)
+        && Store::open(home, false)
+            .ok()
+            .flatten()
+            .and_then(|s| s.verifier(name).ok().flatten())
+            .is_some_and(|value| ids::token_matches(&value, generation))
 }
 
 #[cfg(test)]
@@ -222,6 +288,23 @@ mod tests {
         assert!(!revoke(&home, "ide").unwrap());
         assert!(!accepts(&home, &rotated));
         assert!(accepts(&home, &other));
+    }
+
+    #[test]
+    fn stripping_viewer_scope_cannot_upgrade_a_bearer() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let token = issue_viewer(home, "dashboard", None).unwrap();
+        let (_, viewer, generation) = verified(home, &token).unwrap();
+        assert!(viewer.unwrap().repository().is_none());
+        let path = home.join("client-tokens/dashboard");
+        let stored = fs::read_to_string(&path).unwrap();
+        let (_, hash) = parse_viewer(&stored).unwrap();
+        for altered in [hash.to_owned(), format!("viewer:{}:{hash}", "1".repeat(64))] {
+            fs::write(&path, altered).unwrap();
+            assert!(!accepts(home, &token));
+            assert!(!current(home, "dashboard", &generation));
+        }
     }
 
     #[test]

@@ -189,6 +189,12 @@ pub enum Identity {
     Client {
         /// Public credential name.
         name: String,
+        /// Optional restriction on an owner-issued credential.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        viewer: Option<crate::client_token::Viewer>,
+        /// Fingerprint of the grant that authenticated this request.
+        #[serde(skip)]
+        generation: String,
     },
     /// A worker attempt (attempt token, valid while the attempt is running).
     Attempt {
@@ -206,6 +212,14 @@ pub enum Identity {
 }
 
 impl Identity {
+    /// The read-only grant, if this is a restricted client.
+    pub fn viewer(&self) -> Option<&crate::client_token::Viewer> {
+        match self {
+            Self::Client { viewer, .. } => viewer.as_ref(),
+            _ => None,
+        }
+    }
+
     /// The caller's persona.
     pub fn persona(&self) -> Persona {
         match self {
@@ -217,7 +231,7 @@ impl Identity {
     /// The history actor for changes the caller makes.
     pub fn actor(&self) -> Actor {
         match self {
-            Identity::Client { name } => Actor {
+            Identity::Client { name, .. } => Actor {
                 client: Some(name.clone()),
                 ..Actor::user()
             },
@@ -241,7 +255,7 @@ impl Identity {
 
     /// Whether the caller is the user.
     pub fn is_user(&self) -> bool {
-        matches!(self, Identity::User | Identity::Client { .. })
+        matches!(self, Identity::User | Identity::Client { viewer: None, .. })
     }
 
     /// The objective an attempt is confined to; `None` for the user.

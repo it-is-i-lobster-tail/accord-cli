@@ -63,11 +63,18 @@ pub(crate) fn require_objective(tx: &ReadTx<'_>, id: &str) -> Result<Record> {
 }
 
 pub(crate) fn events(inner: &Inner, who: &Identity, req: &EventsRequest) -> Result<EventsPage> {
+    permission::check_current(inner, who)?;
     inner.store.read(|tx| {
+        permission::viewer_objective(tx, who, &req.objective_id)?;
         let agent = permission::resolve(tx, who)?;
         let (consumer, scope) =
             permission::event_scope(agent.as_ref(), &req.consumer, &req.objective_id)?;
-        let cur = tx.get_cursor(&consumer)?;
+        // Viewers page with an explicit after position and never share writable cursors.
+        let cur = if who.viewer().is_some() {
+            None
+        } else {
+            tx.get_cursor(&consumer)?
+        };
         if let Some(c) = &cur
             && c.objective_id != scope
         {
@@ -99,6 +106,7 @@ pub(crate) fn events(inner: &Inner, who: &Identity, req: &EventsRequest) -> Resu
 }
 
 pub(crate) fn ack(inner: &Inner, who: &Identity, req: &AckRequest) -> Result<AckResponse> {
+    permission::check_write(who)?;
     inner.store.write(|tx| {
         let agent = permission::resolve(tx, who)?;
         let (consumer, scope) =
@@ -138,7 +146,10 @@ pub(crate) async fn wait_events(
         }
         loop {
             match tokio::time::timeout_at(deadline, rx.recv()).await {
-                Err(_) | Ok(Err(RecvError::Closed)) => return Ok(page),
+                Err(_) | Ok(Err(RecvError::Closed)) => {
+                    permission::check_current(&eng.inner, &who)?;
+                    return Ok(page);
+                }
                 Ok(Err(RecvError::Lagged(_))) => break,
                 Ok(Ok(c)) => {
                     if scope.is_empty() || c.objective_id.is_empty() || c.objective_id == scope {
