@@ -336,20 +336,28 @@ impl Scheduler {
         }
         let mut res = prov.run(inv.clone(), cancel.clone()).await;
         let mut cost = run_parts(&res).map_or(0.0, |r| r.cost_usd);
-        let no_output = |r: &Result<RunResult, ProviderError>| match r {
-            Err(ProviderError::Exit { partial, .. }) => partial
-                .as_ref()
-                .is_none_or(|p| p.final_message.trim().is_empty() && p.output_tokens == 0),
-            _ => false,
-        };
-        if inv.resume && no_output(&res) && !cancel.is_cancelled() {
+        let failed_resume = matches!(&res,
+            Err(ProviderError::Exit { partial, message, stderr_tail, .. })
+                if partial.as_ref().is_none_or(|p| (p.final_message.trim().is_empty()
+                    || (p.final_message.trim() == message.trim() && resume_unavailable(message)))
+                    && p.output_tokens == 0 && p.input_tokens == 0 && p.cost_usd == 0.0)
+                    && [message, stderr_tail].iter().any(|text| resume_unavailable(text)));
+        if inv.resume
+            && failed_resume
+            && !cancel.is_cancelled()
+            && self
+                .engine
+                .attempt_can_relaunch(&c.attempt.id)
+                .unwrap_or(false)
+            && !cancel.is_cancelled()
+        {
             // The session could not be resumed (expired, or a provider that
             // assigns its own IDs): start a fresh session once.
             tracing::warn!(attempt = %c.attempt.id, session = ?inv.session_id,
                 "resume failed; retrying with a fresh session");
             inv.resume = false;
             inv.session_id = Some(ids::new_uuid());
-            prepare_log(&log_path).await;
+
             inv.timeout = l
                 .job_timeout
                 .saturating_sub(started.elapsed())
@@ -430,7 +438,30 @@ impl Scheduler {
     }
 }
 
-/// A fresh log for a (re-)run of the attempt.
+fn resume_unavailable(message: &str) -> bool {
+    const DIAGNOSTICS: &[&str] = &[
+        "no such session",
+        "no such thread",
+        "session not found",
+        "thread not found",
+        "conversation not found",
+        "no conversation found",
+        "no rollout found",
+        "session expired",
+        "session has expired",
+        "unknown session",
+        "session does not exist",
+    ];
+    message.lines().any(|line| {
+        let line = line.trim().to_ascii_lowercase();
+        DIAGNOSTICS.iter().any(|reason| {
+            line.strip_prefix(reason)
+                .is_some_and(|tail| tail.is_empty() || tail.starts_with([' ', ':', '.']))
+        })
+    })
+}
+
+/// A fresh log for an attempt. Providers append each invocation.
 async fn prepare_log(path: &Path) {
     if let Some(dir) = path.parent() {
         let _ = tokio::fs::create_dir_all(dir).await;
