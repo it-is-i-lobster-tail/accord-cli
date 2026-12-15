@@ -279,6 +279,52 @@ impl MemoryBackend {
             .map(String::as_str)
     }
 
+    fn skill_summaries(&self, tree: &Tree) -> Vec<SkillSummary> {
+        let ctx = self.base_context(tree);
+        let mut users: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for name in self.plan_names(tree) {
+            let Some(parsed) = self
+                .plan_yaml(tree, &name)
+                .and_then(|y| validate::parse(y).ok())
+            else {
+                continue;
+            };
+            let mut lists: Vec<&Value> = Vec::new();
+            if let Some(agents) = parsed.get("agents").and_then(Value::as_object) {
+                lists.extend(agents.values().filter_map(|a| a.get("skills")));
+            }
+            if let Some(phases) = parsed.get("phases").and_then(Value::as_array) {
+                lists.extend(phases.iter().filter_map(|p| p.get("skills")));
+            }
+            for l in lists {
+                for s in l.as_array().into_iter().flatten().filter_map(Value::as_str) {
+                    users.entry(s.to_owned()).or_default().insert(name.clone());
+                }
+            }
+        }
+        ctx.skills
+            .iter()
+            .map(|name| {
+                let md = tree.get(&skill_path(name)).cloned().unwrap_or_default();
+                let title = md
+                    .lines()
+                    .map(|l| l.trim().trim_start_matches('#').trim())
+                    .find(|l| !l.is_empty())
+                    .unwrap_or_default()
+                    .to_owned();
+                SkillSummary {
+                    name: name.clone(),
+                    title,
+                    bytes: md.len() as u64,
+                    used_by: users
+                        .get(name)
+                        .map(|s| s.iter().cloned().collect())
+                        .unwrap_or_default(),
+                }
+            })
+            .collect()
+    }
+
     fn plan_names(&self, tree: &Tree) -> BTreeSet<String> {
         let mut names: BTreeSet<String> = self.builtins.keys().cloned().collect();
         for k in tree.keys() {
@@ -341,13 +387,25 @@ impl MemoryBackend {
         validate::validate_plan_named(yaml, &self.base_context(tree), file_name)
     }
 
+    fn check_revision(note: &ChangeNote, revision: Option<String>) -> BackendResult<()> {
+        if note
+            .expected_sha256
+            .as_deref()
+            .is_some_and(|expected| expected != revision.as_deref().unwrap_or(""))
+        {
+            return Err(BackendError::Conflict(
+                "Configuration changed. Reload and review the latest version.".into(),
+            ));
+        }
+        Ok(())
+    }
+
     fn write(
-        &self,
+        repo: &mut Repo,
         note: &ChangeNote,
         default_subject: String,
         edit: impl FnOnce(&mut Tree),
     ) -> BackendResult<Saved> {
-        let mut repo = self.lock()?;
         let mut tree = repo.tree.clone();
         edit(&mut tree);
         let id = repo.commit(
@@ -395,6 +453,7 @@ impl MemoryBackend {
             validate::validate_projects(&yaml, &ctx)
         };
         Document {
+            project_revisions: Default::default(),
             yaml,
             parsed: v.parsed,
             problems: v.problems,
@@ -481,6 +540,7 @@ impl ConfigBackend for MemoryBackend {
             .to_owned();
         let v = self.validate_plan_named(&tree, &yaml, Some(name));
         Ok(Document {
+            project_revisions: Default::default(),
             yaml,
             parsed: v.parsed,
             problems: v.problems,
@@ -579,7 +639,9 @@ impl ConfigBackend for MemoryBackend {
     async fn delete_plan(&self, name: &str, note: ChangeNote) -> BackendResult<Saved> {
         check_name(name)?;
         let path = plan_path(name);
-        let tree = self.lock()?.tree.clone();
+        let mut repo = self.lock()?;
+        let tree = &repo.tree;
+        Self::check_revision(&note, tree.get(&path).map(accord_core::ids::sha256_hex))?;
         if !tree.contains_key(&path) {
             return Err(if self.builtins.contains_key(name) {
                 BackendError::Conflict(format!(
@@ -594,7 +656,7 @@ impl ConfigBackend for MemoryBackend {
         } else {
             format!("Delete plan {name}")
         };
-        self.write(&note, what, |t| {
+        Self::write(&mut repo, &note, what, |t| {
             t.remove(&path);
         })
     }
@@ -610,19 +672,32 @@ impl ConfigBackend for MemoryBackend {
     }
 
     async fn save_selector(&self, yaml: &str, note: ChangeNote) -> BackendResult<Saved> {
-        let tree = self.lock()?.tree.clone();
-        let v = validate::validate_selector(yaml, &self.full_context(&tree));
+        let mut repo = self.lock()?;
+        let tree = &repo.tree;
+        Self::check_revision(&note, tree.get(SELECTOR).map(accord_core::ids::sha256_hex))?;
+        let v = validate::validate_selector(yaml, &self.full_context(tree));
         if !v.is_valid() {
             return Err(Self::invalid("selector.yaml", v.problems));
         }
-        self.write(&note, "Update selector".into(), |t| {
+        Self::write(&mut repo, &note, "Update selector".into(), |t| {
             t.insert(SELECTOR.into(), yaml.to_owned());
         })
     }
 
     async fn get_projects(&self) -> BackendResult<Document> {
         let tree = self.lock()?.tree.clone();
-        Ok(self.doc(&tree, PROJECTS, PROJECTS_TEMPLATE, false))
+        let mut doc = self.doc(&tree, PROJECTS, PROJECTS_TEMPLATE, false);
+        if let Some(list) = doc.parsed.as_ref().and_then(|v| v["projects"].as_array()) {
+            for entry in list {
+                if let Some(name) = entry["name"].as_str() {
+                    doc.project_revisions.insert(
+                        name.to_owned(),
+                        accord_core::ids::sha256_hex(entry.to_string()),
+                    );
+                }
+            }
+        }
+        Ok(doc)
     }
 
     async fn validate_projects(&self, yaml: &str) -> BackendResult<Validation> {
@@ -631,12 +706,14 @@ impl ConfigBackend for MemoryBackend {
     }
 
     async fn save_projects(&self, yaml: &str, note: ChangeNote) -> BackendResult<Saved> {
-        let tree = self.lock()?.tree.clone();
-        let v = validate::validate_projects(yaml, &self.full_context(&tree));
+        let mut repo = self.lock()?;
+        let tree = &repo.tree;
+        Self::check_revision(&note, tree.get(PROJECTS).map(accord_core::ids::sha256_hex))?;
+        let v = validate::validate_projects(yaml, &self.full_context(tree));
         if !v.is_valid() {
             return Err(Self::invalid("projects.yaml", v.problems));
         }
-        self.write(&note, "Update project defaults".into(), |t| {
+        Self::write(&mut repo, &note, "Update project defaults".into(), |t| {
             t.insert(PROJECTS.into(), yaml.to_owned());
         })
     }
@@ -653,12 +730,18 @@ impl ConfigBackend for MemoryBackend {
                 "the project's name must be {name:?}"
             )));
         }
-        let tree = self.lock()?.tree.clone();
-        let mut doc = self.projects_value(&tree)?;
+        let mut repo = self.lock()?;
+        let tree = &repo.tree;
+        let mut doc = self.projects_value(tree)?;
         let list = doc
             .get_mut("projects")
             .and_then(Value::as_array_mut)
             .ok_or_else(|| BackendError::Internal("projects is not a list".into()))?;
+        let revision = list
+            .iter()
+            .find(|p| p["name"].as_str() == Some(name))
+            .map(|p| accord_core::ids::sha256_hex(p.to_string()));
+        Self::check_revision(&note, revision)?;
         let verb = match list
             .iter_mut()
             .find(|p| p.get("name").and_then(Value::as_str) == Some(name))
@@ -674,23 +757,29 @@ impl ConfigBackend for MemoryBackend {
         };
         let yaml = serde_saphyr::to_string(&doc)
             .map_err(|e| BackendError::Internal(format!("cannot write projects.yaml: {e}")))?;
-        let v = validate::validate_projects(&yaml, &self.full_context(&tree));
+        let v = validate::validate_projects(&yaml, &self.full_context(tree));
         if !v.is_valid() {
             return Err(Self::invalid("projects.yaml", v.problems));
         }
-        self.write(&note, format!("{verb} project {name}"), |t| {
+        Self::write(&mut repo, &note, format!("{verb} project {name}"), |t| {
             t.insert(PROJECTS.into(), yaml);
         })
     }
 
     async fn delete_project(&self, name: &str, note: ChangeNote) -> BackendResult<Saved> {
         check_name(name)?;
-        let tree = self.lock()?.tree.clone();
-        let mut doc = self.projects_value(&tree)?;
+        let mut repo = self.lock()?;
+        let tree = &repo.tree;
+        let mut doc = self.projects_value(tree)?;
         let list = doc
             .get_mut("projects")
             .and_then(Value::as_array_mut)
             .ok_or_else(|| BackendError::Internal("projects is not a list".into()))?;
+        let revision = list
+            .iter()
+            .find(|p| p["name"].as_str() == Some(name))
+            .map(|p| accord_core::ids::sha256_hex(p.to_string()));
+        Self::check_revision(&note, revision)?;
         let n = list.len();
         list.retain(|p| p.get("name").and_then(Value::as_str) != Some(name));
         if list.len() == n {
@@ -698,57 +787,14 @@ impl ConfigBackend for MemoryBackend {
         }
         let yaml = serde_saphyr::to_string(&doc)
             .map_err(|e| BackendError::Internal(format!("cannot write projects.yaml: {e}")))?;
-        self.write(&note, format!("Delete project {name}"), |t| {
+        Self::write(&mut repo, &note, format!("Delete project {name}"), |t| {
             t.insert(PROJECTS.into(), yaml);
         })
     }
 
     async fn list_skills(&self) -> BackendResult<Vec<SkillSummary>> {
         let tree = self.lock()?.tree.clone();
-        let ctx = self.base_context(&tree);
-        let mut users: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-        for name in self.plan_names(&tree) {
-            let Some(parsed) = self
-                .plan_yaml(&tree, &name)
-                .and_then(|y| validate::parse(y).ok())
-            else {
-                continue;
-            };
-            let mut lists: Vec<&Value> = Vec::new();
-            if let Some(agents) = parsed.get("agents").and_then(Value::as_object) {
-                lists.extend(agents.values().filter_map(|a| a.get("skills")));
-            }
-            if let Some(phases) = parsed.get("phases").and_then(Value::as_array) {
-                lists.extend(phases.iter().filter_map(|p| p.get("skills")));
-            }
-            for l in lists {
-                for s in l.as_array().into_iter().flatten().filter_map(Value::as_str) {
-                    users.entry(s.to_owned()).or_default().insert(name.clone());
-                }
-            }
-        }
-        Ok(ctx
-            .skills
-            .iter()
-            .map(|name| {
-                let md = tree.get(&skill_path(name)).cloned().unwrap_or_default();
-                let title = md
-                    .lines()
-                    .map(|l| l.trim().trim_start_matches('#').trim())
-                    .find(|l| !l.is_empty())
-                    .unwrap_or_default()
-                    .to_owned();
-                SkillSummary {
-                    name: name.clone(),
-                    title,
-                    bytes: md.len() as u64,
-                    used_by: users
-                        .get(name)
-                        .map(|s| s.iter().cloned().collect())
-                        .unwrap_or_default(),
-                }
-            })
-            .collect())
+        Ok(self.skill_summaries(&tree))
     }
 
     async fn get_skill(&self, name: &str) -> BackendResult<Skill> {
@@ -776,12 +822,15 @@ impl ConfigBackend for MemoryBackend {
             ));
         }
         let path = skill_path(name);
-        let verb = if self.lock()?.tree.contains_key(&path) {
+        let mut repo = self.lock()?;
+        let tree = &repo.tree;
+        Self::check_revision(&note, tree.get(&path).map(accord_core::ids::sha256_hex))?;
+        let verb = if tree.contains_key(&path) {
             "Update"
         } else {
             "Add"
         };
-        self.write(&note, format!("{verb} skill {name}"), |t| {
+        Self::write(&mut repo, &note, format!("{verb} skill {name}"), |t| {
             t.insert(path, markdown.to_owned());
         })
     }
@@ -789,12 +838,14 @@ impl ConfigBackend for MemoryBackend {
     async fn delete_skill(&self, name: &str, note: ChangeNote) -> BackendResult<Saved> {
         check_name(name)?;
         let path = skill_path(name);
-        if !self.lock()?.tree.contains_key(&path) {
+        let mut repo = self.lock()?;
+        let tree = &repo.tree;
+        Self::check_revision(&note, tree.get(&path).map(accord_core::ids::sha256_hex))?;
+        if !tree.contains_key(&path) {
             return Err(BackendError::NotFound(format!("no skill named {name}")));
         }
         let used: Vec<String> = self
-            .list_skills()
-            .await?
+            .skill_summaries(tree)
             .into_iter()
             .find(|s| s.name == name)
             .map(|s| s.used_by)
@@ -805,7 +856,7 @@ impl ConfigBackend for MemoryBackend {
                 used.join(", ")
             )));
         }
-        self.write(&note, format!("Delete skill {name}"), |t| {
+        Self::write(&mut repo, &note, format!("Delete skill {name}"), |t| {
             t.remove(&path);
         })
     }

@@ -43,6 +43,20 @@ impl Edit {
     }
 }
 
+fn check_revision(expected: Option<&str>, current: Option<&str>) -> Result<()> {
+    if let Some(expected) = expected {
+        let actual = current
+            .map(accord_core::ids::sha256_hex)
+            .unwrap_or_default();
+        if actual != expected {
+            return Err(Error::conflict(
+                "Configuration changed. Reload and review the latest version before saving or deleting.",
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn layout_problem(file: &str, p: &FileProblems) -> Vec<Problem> {
     p.problems
         .iter()
@@ -293,10 +307,21 @@ impl ConfigRepo {
     /// vanish (no built-in), or when another valid file would break; the
     /// error's details list the `referrers`.
     pub fn delete_plan(&self, name: &str, by: &ChangeBy) -> Result<Committed> {
+        self.delete_plan_checked(name, by, None)
+    }
+
+    /// Checks the caller's revision while holding the repository lock.
+    pub fn delete_plan_checked(
+        &self,
+        name: &str,
+        by: &ChangeBy,
+        expected: Option<&str>,
+    ) -> Result<Committed> {
         files::check_name("plan", name)?;
         let _g = self.guard()?;
         let outside = self.sync_locked()?;
         let state = self.read_state()?;
+        check_revision(expected, state.plans.get(name).map(String::as_str))?;
         if !state.plans.contains_key(name) {
             return Err(if builtin::builtin_yaml(name).is_some() {
                 Error::invalid(format!(
@@ -370,10 +395,21 @@ impl ConfigRepo {
     /// the library and profiles, or when it would make a valid
     /// `projects.yaml` invalid.
     pub fn save_selector(&self, yaml: &str, by: &ChangeBy) -> Result<Committed> {
+        self.save_selector_checked(yaml, by, None)
+    }
+
+    /// Checks the caller's revision while holding the repository lock.
+    pub fn save_selector_checked(
+        &self,
+        yaml: &str,
+        by: &ChangeBy,
+        expected: Option<&str>,
+    ) -> Result<Committed> {
         check_size(yaml, crate::MAX_YAML_BYTES)?;
         let _g = self.guard()?;
         let outside = self.sync_locked()?;
         let state = self.read_state()?;
+        check_revision(expected, state.selector.as_deref())?;
         let before = state.evaluate(&self.config());
         let verb = if state.selector.is_some() {
             "Update"
@@ -387,10 +423,21 @@ impl ConfigRepo {
 
     /// Validates and commits the whole `projects.yaml`.
     pub fn save_projects(&self, yaml: &str, by: &ChangeBy) -> Result<Committed> {
+        self.save_projects_checked(yaml, by, None)
+    }
+
+    /// Checks the caller's revision while holding the repository lock.
+    pub fn save_projects_checked(
+        &self,
+        yaml: &str,
+        by: &ChangeBy,
+        expected: Option<&str>,
+    ) -> Result<Committed> {
         check_size(yaml, crate::MAX_YAML_BYTES)?;
         let _g = self.guard()?;
         let outside = self.sync_locked()?;
         let state = self.read_state()?;
+        check_revision(expected, state.projects.as_deref())?;
         let before = state.evaluate(&self.config());
         let verb = if state.projects.is_some() {
             "Update"
@@ -417,6 +464,25 @@ impl ConfigRepo {
         }
     }
 
+    fn check_project_revision(
+        spec: &ProjectsSpec,
+        name: &str,
+        expected: Option<&str>,
+    ) -> Result<()> {
+        if let Some(expected) = expected
+            && spec
+                .get(name)
+                .map(ProjectSpec::revision)
+                .unwrap_or_default()
+                != expected
+        {
+            return Err(Error::conflict(
+                "Project changed. Reload and review the latest version.",
+            ));
+        }
+        Ok(())
+    }
+
     fn write_projects(
         &self,
         state: &State,
@@ -437,6 +503,16 @@ impl ConfigRepo {
     /// the same name. The file is rewritten from its parsed form, so YAML
     /// comments in it are not kept.
     pub fn save_project(&self, project: &ProjectSpec, by: &ChangeBy) -> Result<Committed> {
+        self.save_project_checked(project, by, None)
+    }
+
+    /// Checks the caller's revision while holding the repository lock.
+    pub fn save_project_checked(
+        &self,
+        project: &ProjectSpec,
+        by: &ChangeBy,
+        expected: Option<&str>,
+    ) -> Result<Committed> {
         files::check_name("project", &project.name)?;
         if let Ok(v) = serde_json::to_value(project) {
             check_value_chars(&format!("project {:?}", project.name), "", &v)?;
@@ -446,6 +522,7 @@ impl ConfigRepo {
         let state = self.read_state()?;
         let before = state.evaluate(&self.config());
         let mut spec = Self::current_projects(&state)?;
+        Self::check_project_revision(&spec, &project.name, expected)?;
         let verb = match spec.projects.iter_mut().find(|p| p.name == project.name) {
             Some(slot) => {
                 *slot = project.clone();
@@ -463,12 +540,23 @@ impl ConfigRepo {
     /// Removes project `name` from `projects.yaml` (rewritten from its
     /// parsed form, see [`ConfigRepo::save_project`]).
     pub fn delete_project(&self, name: &str, by: &ChangeBy) -> Result<Committed> {
+        self.delete_project_checked(name, by, None)
+    }
+
+    /// Checks the caller's revision while holding the repository lock.
+    pub fn delete_project_checked(
+        &self,
+        name: &str,
+        by: &ChangeBy,
+        expected: Option<&str>,
+    ) -> Result<Committed> {
         files::check_name("project", name)?;
         let _g = self.guard()?;
         let outside = self.sync_locked()?;
         let state = self.read_state()?;
         let before = state.evaluate(&self.config());
         let mut spec = Self::current_projects(&state)?;
+        Self::check_project_revision(&spec, name, expected)?;
         let n = spec.projects.len();
         spec.projects.retain(|p| p.name != name);
         if spec.projects.len() == n {
@@ -481,10 +569,22 @@ impl ConfigRepo {
     /// Validates (non-empty, at most [`crate::MAX_SKILL_BYTES`]) and commits
     /// `skills/<name>/SKILL.md`.
     pub fn save_skill(&self, name: &str, content: &str, by: &ChangeBy) -> Result<Committed> {
+        self.save_skill_checked(name, content, by, None)
+    }
+
+    /// Checks the caller's revision while holding the repository lock.
+    pub fn save_skill_checked(
+        &self,
+        name: &str,
+        content: &str,
+        by: &ChangeBy,
+        expected: Option<&str>,
+    ) -> Result<Committed> {
         files::check_name("skill", name)?;
         let _g = self.guard()?;
         let outside = self.sync_locked()?;
         let state = self.read_state()?;
+        check_revision(expected, state.skills.get(name).map(String::as_str))?;
         let before = state.evaluate(&self.config());
         let verb = if state.skills.contains_key(name) {
             "Update"
@@ -502,10 +602,21 @@ impl ConfigRepo {
     /// Removes skill `name` (its whole directory). Refused, with the
     /// `referrers` in the details, while a valid plan references it.
     pub fn delete_skill(&self, name: &str, by: &ChangeBy) -> Result<Committed> {
+        self.delete_skill_checked(name, by, None)
+    }
+
+    /// Checks the caller's revision while holding the repository lock.
+    pub fn delete_skill_checked(
+        &self,
+        name: &str,
+        by: &ChangeBy,
+        expected: Option<&str>,
+    ) -> Result<Committed> {
         files::check_name("skill", name)?;
         let _g = self.guard()?;
         let outside = self.sync_locked()?;
         let state = self.read_state()?;
+        check_revision(expected, state.skills.get(name).map(String::as_str))?;
         if !state.skills.contains_key(name) {
             return Err(Error::not_found(format!("no skill {name:?}")));
         }

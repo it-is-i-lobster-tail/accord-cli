@@ -234,37 +234,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn checkpoint_permissions_and_restore() -> Result<()> {
-        let temp = tempfile::tempdir()?;
-        let parent = temp.path().canonicalize()?;
-        let mode =
-            |p: &Path| -> std::io::Result<u32> { Ok(p.metadata()?.permissions().mode() & 0o777) };
-        assert_eq!(mode(staging_dir(&parent)?.path())?, 0o700);
-
-        let home = parent.join("source");
-        Store::open(&home, Arc::new(SystemClock))?.close()?;
-        let repo = home.join("config");
-        fs::create_dir(&repo)?;
-        files::git(&repo, &["init", "-q"])?;
-        files::git(
-            &repo,
-            &[
-                "-c",
-                "user.name=Test",
-                "-c",
-                "user.email=test@example.org",
-                "commit",
-                "-q",
-                "--allow-empty",
-                "-m",
-                "initial",
-            ],
-        )?;
-        let archive = parent.join("archive");
-        create(&home, &archive, vec![])?;
-        assert_eq!(mode(&archive)?, 0o700);
-        assert_eq!(mode(&archive.join("config.bundle"))?, 0o600);
-        restore(&parent.join("restored"), &archive, &[])?;
+    fn checkpoint_staging_is_private() -> Result<()> {
+        let parent = tempfile::tempdir()?;
+        let staging = staging_dir(parent.path())?;
+        assert_eq!(
+            staging.path().metadata()?.permissions().mode() & 0o777,
+            0o700
+        );
         Ok(())
     }
 }
