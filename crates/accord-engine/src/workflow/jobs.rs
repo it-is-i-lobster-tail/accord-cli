@@ -473,19 +473,6 @@ impl Wtx<'_, '_> {
         }
     }
 
-    /// Whether `wt` belongs to a phase whose interface request still waits
-    /// for its supply job (the asker continues once the field is there).
-    fn waits_for_supply(b: &Board, wt: &Want) -> bool {
-        if wt.kind == JobKind::Supply {
-            return false;
-        }
-        let Some(plan) = b.plan() else {
-            return false;
-        };
-        crate::plan::job_phase(plan, wt.kind, wt.phase.as_deref())
-            .is_some_and(|p| crate::typed::supply_pending_for(b, &p.id))
-    }
-
     /// Jobs reconcile does not derive from the phase that is open but
     /// that stay wanted while their request is: consult and manage jobs
     /// (see `comms_wants`).
@@ -1186,10 +1173,12 @@ impl Wtx<'_, '_> {
         }
         let mut changed = false;
         for wt in wants {
-            if Self::waits_for_supply(b, &wt) {
-                continue;
-            }
             if let Ok(mut j) = self.tx.get_job_by_dedupe_key(&wt.key) {
+                // A late field belongs to the requesting job. New jobs (including
+                // siblings in this phase) cannot own that dependency.
+                if crate::typed::supply_pending_for(b, &j.id) {
+                    continue;
+                }
                 // Cancellation revokes publication immediately. Leave the job and its
                 // workspace assigned to the old attempt until finish_attempt settles it.
                 if j.state == JobState::Cancelled

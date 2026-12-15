@@ -868,6 +868,44 @@ fn add_for_this_objective_runs_a_supply_job_without_reopening() {
 }
 
 #[test]
+fn pending_nonblocking_field_allows_sibling_review() {
+    let mut h = Harness::new("nonblocking_sibling_review");
+    h.plan_fn = Some(|h| {
+        ["a", "b"]
+            .into_iter()
+            .map(|key| accord_core::ops::PlanTask {
+                key: key.into(),
+                title: format!("Task {key}"),
+                description: "Implement the change".into(),
+                criteria: h.crit_ids(),
+                ..Default::default()
+            })
+            .collect()
+    });
+    h.create_with(vec![], Some("full"), None, None).unwrap();
+    let asker = h.run_until(JobKind::Implement);
+    let sibling = h
+        .queued()
+        .into_iter()
+        .find(|j| j.kind == JobKind::Implement && j.id != asker.id)
+        .unwrap();
+    let mut ask = request("field", "design", "api_url", url_field());
+    ask.data.as_mut().unwrap()["ticket_blocks"] = json!("nothing");
+    let (_claim, result) = report_in(&mut h, &asker, vec![ask]);
+    result.unwrap();
+    let qid = interface_questions(&h)[0].rec.id.clone();
+    h.answer(&qid, answer_key("add"));
+    h.run_job(&sibling).unwrap();
+    let ready = h.queued();
+    assert!(ready.iter().any(|j| j.kind == JobKind::Supply));
+    assert!(
+        ready
+            .iter()
+            .any(|j| j.kind == JobKind::Review && j.subject_id == sibling.subject_id)
+    );
+}
+
+#[test]
 fn pending_field_survives_difficulty_change_and_restart() {
     let (mut h, job) = ask_setup("pending_field_replan", None);
     let qid = raise(&mut h, &job);
