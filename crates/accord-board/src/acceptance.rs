@@ -7,7 +7,20 @@ use accord_core::record::{
     Readiness, Severity, TaskState,
 };
 use accord_plan::{Acceptance, PhaseKind};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+
+/// The tester's account and the supporting evidence at completion time.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VerificationResult {
+    /// Candidate this result describes.
+    pub candidate_id: String,
+    /// Tester-supplied explanation.
+    pub summary: String,
+    /// Latest matching evidence for each checked criterion.
+    pub evidence_ids: Vec<String>,
+    /// Active criteria without matching passing evidence.
+    pub outstanding_criteria: Vec<String>,
+}
 
 use crate::board::{Board, Candidate, Criterion, Evidence, Finding, Question, Task};
 use crate::plan::phase_of_phase;
@@ -405,7 +418,7 @@ impl Board {
 
     /// The newest candidate that meets the plan’s integration requirements,
     /// current or not.
-    fn latest_integrated_candidate(&self) -> Option<&Candidate> {
+    pub(crate) fn latest_integrated_candidate(&self) -> Option<&Candidate> {
         self.candidates
             .iter()
             .rev()
@@ -527,6 +540,46 @@ impl Board {
 
     /// Read raw service data. Looking up the phase result here would recurse into readiness.
     pub fn verification_receipt(&self, candidate: &Candidate) -> Option<&str> {
+        self.verification_service(candidate)?["request"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+    }
+
+    /// The result for these exact verification inputs, when the tester supplied one.
+    pub fn verification_result(&self, candidate: &Candidate) -> Option<VerificationResult> {
+        serde_json::from_value(self.verification_service(candidate)?.get("result")?.clone()).ok()
+    }
+
+    /// Capture the evidence available when the tester completes verification.
+    pub fn verification_snapshot(
+        &self,
+        candidate: &Candidate,
+        summary: String,
+    ) -> VerificationResult {
+        let mut evidence_ids = Vec::new();
+        let mut outstanding_criteria = Vec::new();
+        for criterion in self.active_criteria() {
+            let evidence = newest(
+                self.evidence_for(&criterion.rec.id)
+                    .into_iter()
+                    .filter(|e| self.evidence_current_for(e, candidate)),
+            );
+            if let Some(e) = evidence {
+                evidence_ids.push(e.rec.id.clone());
+            }
+            if !evidence.is_some_and(|e| e.data.result == CheckResult::Pass) {
+                outstanding_criteria.push(criterion.rec.id.clone());
+            }
+        }
+        VerificationResult {
+            candidate_id: candidate.rec.id.clone(),
+            summary,
+            evidence_ids,
+            outstanding_criteria,
+        }
+    }
+
+    fn verification_service(&self, candidate: &Candidate) -> Option<&serde_json::Value> {
         let phase = self.plan_phase(PhaseKind::Verify)?;
         let saved = self
             .published_for(&phase.id)?
@@ -536,7 +589,7 @@ impl Board {
         if saved["inputs"].as_str()? != self.verification_key(candidate)? {
             return None;
         }
-        saved["request"].as_str().filter(|s| !s.is_empty())
+        Some(saved)
     }
 
     /// Whether verification is done: the plan has a `verify` phase and

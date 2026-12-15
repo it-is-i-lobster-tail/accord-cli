@@ -98,7 +98,27 @@ fn changed() -> Error {
     Error::conflict("Git operation inputs changed; review current state before retrying")
 }
 
+const PENDING_SAVE: &str = "pending";
+
 impl Git {
+    /// Read the plan file as it will exist after this report's staged save.
+    pub fn plan_text(
+        &self,
+        src: &dyn crate::PlanSource,
+        name: &str,
+        rev: &str,
+    ) -> Result<Option<String>> {
+        if let Some(Work::Save(save)) = &self.0.borrow().pending
+            && (rev.is_empty() || rev == PENDING_SAVE)
+        {
+            if name == save.name {
+                return Ok(Some(save.yaml.clone()));
+            }
+            return src.plan_text(name, "");
+        }
+        src.plan_text(name, rev)
+    }
+
     fn lookup(&self, mut work: Work) -> Result<Option<Output>> {
         let mut journal = self.0.borrow_mut();
         let n = journal.cursor;
@@ -140,7 +160,7 @@ impl Git {
         match self.lookup(Work::Save(req))? {
             Some(Output::Saved(commit)) => Ok(commit),
             // Preflight the entire report before changing a tracked plan.
-            None => Ok("pending".into()),
+            None => Ok(PENDING_SAVE.into()),
             _ => Err(changed()),
         }
     }

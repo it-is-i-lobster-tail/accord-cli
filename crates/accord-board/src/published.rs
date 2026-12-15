@@ -13,14 +13,14 @@
 //!   approved tasks;
 //! * verify publishes `{"criteria": {<criterion id>: {result, command,
 //!   exit_code}}, …declared, …supplied}` over the current candidate's
-//!   evidence;
+//!   current evidence, with null for an unknown command or exit code;
 //! * `<phase>.<field>` is that top-level field, or, for a per-task /
 //!   per-criterion field, `{<id>: value}`.
 //!
 //! Nothing is published before the phase's result is accepted; missing
 //! optional values are omitted.
 
-use accord_core::record::{CheckResult, Escalation, QuestionState};
+use accord_core::record::{Escalation, QuestionState};
 use accord_plan::{
     Handoff, HumanFacts, OutputScope, PhaseKind, ResolvedPhase, ResolvedPlan, human_required,
 };
@@ -238,18 +238,18 @@ impl Board {
                 let mut crits = obj();
                 if let Some(c) = self.current_candidate() {
                     for cr in self.active_criteria() {
-                        let ev = self.evidence_for(&cr.rec.id).into_iter().rev().find(|e| {
-                            e.data.candidate_id == c.rec.id
-                                && e.data.candidate_commit == c.data.commit
-                        });
+                        let ev = self
+                            .evidence_for(&cr.rec.id)
+                            .into_iter()
+                            .rev()
+                            .find(|e| self.evidence_current_for(e, c));
                         if let Some(e) = ev {
-                            let pass = e.data.result == CheckResult::Pass;
                             crits.insert(
                                 cr.rec.id.clone(),
                                 json!({
                                     "result": e.data.result,
-                                    "command": e.data.procedure.lines().next().unwrap_or_default(),
-                                    "exit_code": i32::from(!pass),
+                                    "command": e.data.command,
+                                    "exit_code": e.data.exit_code,
                                 }),
                             );
                         }

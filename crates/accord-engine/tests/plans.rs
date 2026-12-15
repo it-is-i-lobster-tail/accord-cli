@@ -212,6 +212,21 @@ fn mechanical_merge_skips_the_build_and_waits_for_tester_report() {
     h.report_as(&tester.who, vec![complete])
         .expect("tester report");
     h.finish(&tester, OutcomeKind::Succeeded, "", "");
+    h.reopen();
+    let b = h.board();
+    let view = b.acceptance_view();
+    let result = view.verification.expect("persisted verification");
+    assert_eq!(result.candidate_id, verify.subject_id);
+    assert_eq!(result.summary, "checked");
+    assert!(result.outstanding_criteria.is_empty());
+    assert_eq!(result.evidence_ids.len(), view.criteria.len());
+    for criterion in view.criteria {
+        assert!(
+            result
+                .evidence_ids
+                .contains(&criterion.evidence.unwrap().id)
+        );
+    }
     assert_eq!(h.obj_state().0, ObjectiveState::Completed);
 }
 
@@ -663,6 +678,46 @@ fn human_approve_gate() {
         h.run_all();
         assert_eq!(h.obj_state().0, ObjectiveState::Completed);
         assert_eq!(count_kind(&kinds_of(&h), JobKind::Design), 2);
+    }
+}
+
+#[test]
+fn integration_retry_carries_only_its_rejected_candidates_feedback() {
+    let mut h = Harness::new("integration_retry_guidance");
+    h.add_plan(
+        "gated",
+        "version: 1
+name: gated
+acceptance: none
+agents: {worker: {profile: claude}}
+phases:
+  - {id: implement, kind: implement, agent: worker}
+  - {id: assemble, kind: integrate, agent: worker, human: {approve: true}}
+",
+    );
+    h.create_with(vec![], Some("gated"), None, None).unwrap();
+    for feedback in [
+        "preserve the offline manifest",
+        "rebuild the translation catalog",
+    ] {
+        h.run_all();
+        let question = &h.open_questions()[0];
+        let candidate = h.board().current_candidate().unwrap().rec.id.clone();
+        h.answer(
+            &question.rec.id,
+            Answer {
+                option_key: accord_board::OPT_REJECT.into(),
+                text: feedback.into(),
+                ..Default::default()
+            },
+        );
+        let jobs = h.queued();
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].kind, JobKind::Integrate);
+        assert_eq!(
+            job_input(&jobs[0])["rejection"],
+            serde_json::json!({"candidate_id": candidate, "feedback": feedback})
+        );
     }
 }
 
@@ -1460,4 +1515,62 @@ fn changing_verification_environment_retires_running_results() {
     h.finish(&worker, OutcomeKind::Succeeded, "", "");
     assert_eq!(h.obj_state().0, ObjectiveState::Completed);
     assert_eq!(count_kind(&kinds_of(&h), JobKind::Verify), 2);
+}
+
+#[test]
+fn changed_verification_inputs_hide_the_previous_receipt_and_summary() {
+    let mut cfg = test_config();
+    cfg.verification_envs
+        .insert("ci".into(), Default::default());
+    let mut h = Harness::with_config("replace_verification_result", cfg);
+    h.add_plan(
+        "user-verify",
+        "version: 1
+name: user-verify
+acceptance: user
+agents:
+  implementer: {profile: claude}
+  tester: {profile: codex}
+phases:
+  - id: implement
+    kind: implement
+    agent: implementer
+  - id: integrate
+    kind: integrate
+    agent: implementer
+  - id: verify
+    kind: verify
+    agent: tester
+",
+    );
+    h.create_with(vec![], Some("user-verify"), None, None)
+        .unwrap();
+
+    let first = h.run_until(JobKind::Verify);
+    let worker = h.claim(&first.id);
+    let mut changes = verify_changes(&first, &[]);
+    changes.last_mut().unwrap().data.as_mut().unwrap()["summary"] = "local verification".into();
+    let local_receipt = h.report_as(&worker.who, changes).unwrap();
+    h.finish(&worker, OutcomeKind::Succeeded, "", "");
+    h.reopen();
+    let board = h.board();
+    let candidate = board.current_candidate().unwrap();
+    assert_eq!(
+        board.verification_receipt(candidate),
+        Some(local_receipt.request_id.as_str())
+    );
+    let local_key = board.verification_key(candidate).unwrap();
+    let local = board.verification_result(candidate).unwrap();
+    assert_eq!(local.summary, "local verification");
+    assert!(!local.evidence_ids.is_empty());
+
+    h.must_user(vec![ch(
+        Op::ObjectiveUpdate,
+        &serde_json::json!({"overrides": {"verification_env": "ci"}}),
+    )]);
+    let board = h.board();
+    let candidate = board.current_candidate().unwrap();
+    assert_ne!(board.verification_key(candidate).unwrap(), local_key);
+    assert!(board.verification_receipt(candidate).is_none());
+    assert!(board.acceptance_view().verification.is_none());
 }

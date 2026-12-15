@@ -219,16 +219,19 @@ fn obj(pairs: Vec<(&str, Value)>) -> Value {
 fn candidate_matches(b: &Board, live: &[&Task]) -> bool {
     b.candidates().iter().any(|c| {
         (b.candidate_integrated(c) || c.state == CandidateState::BuildFailed)
-            && c.data.tasks.len() == live.len()
-            && live.iter().all(|t| {
-                c.data
-                    .tasks
-                    .iter()
-                    .rev()
-                    .find(|tc| tc.task_id == t.rec.id)
-                    .is_some_and(|tc| tc.commit == t.data.candidate_commit)
-            })
+            && same_task_commits(&c.data.tasks, live)
     })
+}
+
+fn same_task_commits(commits: &[TaskCommit], live: &[&Task]) -> bool {
+    commits.len() == live.len()
+        && live.iter().all(|t| {
+            commits
+                .iter()
+                .rev()
+                .find(|tc| tc.task_id == t.rec.id)
+                .is_some_and(|tc| tc.commit == t.data.candidate_commit)
+        })
 }
 
 /// The live tasks' `<id>@<commit>` pairs, sorted and joined.
@@ -1009,6 +1012,29 @@ impl Wtx<'_, '_> {
                 commit: t.data.candidate_commit.clone(),
             })
             .collect();
+        let mut input = vec![("tasks", to_value(&tcs)?)];
+        if let Some(previous) = b.candidates().last()
+            && previous.state == CandidateState::Superseded
+            && same_task_commits(&previous.data.tasks, &live)
+        {
+            let subject = format!("{}:{}@{}", phase.id, previous.rec.id, previous.data.commit);
+            if let Some(answer) = b.questions().iter().find_map(|q| {
+                (q.state == QuestionState::Answered
+                    && q.data.escalation == Some(Escalation::PhaseApproval)
+                    && q.data.subject_id == subject)
+                    .then_some(q.data.answer.as_ref())
+                    .flatten()
+                    .filter(|a| a.option_key == accord_board::OPT_REJECT)
+            }) {
+                input.push((
+                    "rejection",
+                    json!({
+                        "candidate_id": previous.rec.id,
+                        "feedback": answer.text,
+                    }),
+                ));
+            }
+        }
         let ncand = i64::try_from(b.candidates().len()).unwrap_or(i64::MAX);
         wants.push(Want {
             kind: JobKind::Integrate,
@@ -1022,7 +1048,7 @@ impl Wtx<'_, '_> {
             asg_subject: o.clone(),
             fresh: false,
             phase: None,
-            input: obj(vec![("tasks", to_value(&tcs)?)]),
+            input: obj(input),
         });
         Ok(Step::Wait)
     }

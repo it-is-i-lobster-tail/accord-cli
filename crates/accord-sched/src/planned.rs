@@ -26,9 +26,6 @@ pub(crate) struct PlanExtras {
     pub(crate) phase_id: String,
     /// The custom kind of that phase.
     pub(crate) kind: Option<ResolvedKind>,
-    /// The ids of the phases before the job's phase, in plan order (the
-    /// earlier custom documents are handed off from these).
-    pub(crate) earlier: Vec<String>,
     /// The agent may not ask the user.
     pub(crate) questions_forbidden: bool,
     /// Provider tools added.
@@ -96,16 +93,9 @@ pub(crate) fn plan_extras(
     };
     let phase = accord_engine::plan::job_phase(plan, kind, phase_id);
     let checker = accord_engine::plan::is_checker(kind);
-    if let Some(p) = phase {
-        if p.kind.is_custom() {
-            out.phase_id.clone_from(&p.id);
-            out.kind.clone_from(&p.custom);
-        }
-        out.earlier = p
-            .typed_inputs(plan, checker)
-            .into_iter()
-            .filter_map(|h| h.phase().map(str::to_owned))
-            .collect();
+    if let Some(p) = phase.filter(|p| p.kind.is_custom()) {
+        out.phase_id.clone_from(&p.id);
+        out.kind.clone_from(&p.custom);
     }
     out.agent.clone_from(&agent.name);
     apply_agent(&mut out, agent, engine, b, config_dir)?;
