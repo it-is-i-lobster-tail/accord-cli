@@ -124,6 +124,7 @@ pub(crate) struct Inner {
     pub(crate) inspector: RwLock<Option<Arc<dyn WorkspaceInspector>>>,
     pub(crate) data_dir: PathBuf,
     pub(crate) started: OffsetDateTime,
+    pub(crate) backup_lock: Mutex<()>,
     pub(crate) sched_info: Mutex<Option<SchedulerInfo>>,
     pub(crate) dispatch: broadcast::Sender<Committed>,
     /// Where plans, the selector and projects come from.
@@ -214,6 +215,7 @@ impl Engine {
             inspector: RwLock::new(o.inspector),
             data_dir: o.data_dir,
             started,
+            backup_lock: Mutex::new(()),
             sched_info: Mutex::new(None),
             dispatch: tx,
             plan_source: RwLock::new(plan_source),
@@ -374,6 +376,27 @@ impl Engine {
             .read(|tx| Ok(report::attempt_log(tx, attempt_id)?.terminal))
     }
 
+    /// Whether a failed provider resume may launch again on this attempt.
+    pub fn attempt_can_relaunch(&self, attempt_id: &str) -> Result<bool> {
+        self.query(|tx| {
+            let attempt = tx.get_attempt(attempt_id)?;
+            let job = tx.get_job(&attempt.job_id)?;
+            let log = report::attempt_log(tx, attempt_id)?;
+            if attempt.state != accord_core::AttemptState::Running
+                || job.state != accord_core::JobState::Running
+                || log.terminal.is_some()
+                || log.parked.is_some()
+            {
+                return Ok(false);
+            }
+            let board = wtx::load_board(tx, &self.inner, &job.objective_id, false)?;
+            Ok(
+                board.objective_state() != accord_core::record::ObjectiveState::Cancelled
+                    && board.open_result_tickets(&job.id).is_empty(),
+            )
+        })
+    }
+
     // ------------------------------------------------------------ reads
 
     /// An objective's records, assignments and jobs with the matching cursor.
@@ -466,7 +489,7 @@ impl Engine {
 
     /// Runs `f` in one write transaction (the scheduler's single write
     /// path), then dispatches a [`Committed`] notice if events were
-    /// appended. Never call engine methods from inside `f`.
+    /// appended. Inside `f`, use methods that accept the open transaction.
     pub fn exec<T>(&self, f: impl FnOnce(&mut WriteTx<'_>) -> Result<T>) -> Result<T> {
         runtime::exec(&self.inner, f)
     }
@@ -498,6 +521,17 @@ impl Engine {
     /// Fails an objective whose attempt or cost budget is spent. Idempotent.
     pub fn budget_exhausted(&self, objective_id: &str, reason: &str) -> Result<()> {
         runtime::budget_exhausted(&self.inner, objective_id, reason)
+    }
+
+    /// Applies an exhausted budget inside the scheduler transaction that
+    /// checked remaining demand, in-flight attempts and usage.
+    pub fn budget_exhausted_in(
+        &self,
+        tx: &mut WriteTx<'_>,
+        objective_id: &str,
+        reason: &str,
+    ) -> Result<()> {
+        runtime::budget_exhausted_in(&self.inner, tx, objective_id, reason)
     }
 
     /// Issues a fresh bearer token for a running attempt in its own write

@@ -916,6 +916,9 @@ pub struct Evidence {
     /// Verification environment name.
     #[serde(default)]
     pub environment: String,
+    /// Fingerprint of the assigned verification environment and its configuration.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub environment_key: String,
     /// What was done.
     #[serde(default)]
     pub procedure: String,
@@ -1329,6 +1332,25 @@ pub struct Output {
     pub accepted_round: i64,
 }
 
+impl Output {
+    /// Structured fields for readers, excluding canonical document fields
+    /// that older submissions could duplicate inside the data object.
+    pub fn custom_data(&self) -> Option<Value> {
+        let mut data = self.data.clone()?;
+        Self::remove_canonical_fields(&mut data);
+        Some(data)
+    }
+
+    /// Removes canonical field collisions from a legacy document's extra data.
+    pub fn remove_canonical_fields(data: &mut Value) {
+        if let Value::Object(fields) = data {
+            for name in ["title", "summary", "body"] {
+                fields.remove(name);
+            }
+        }
+    }
+}
+
 impl RecordData for Output {
     const KIND: Kind = Kind::Output;
     type State = OutputState;
@@ -1389,6 +1411,9 @@ pub struct Published {
     /// Fields supplied later on interface requests (name → value).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub supplied: BTreeMap<String, Value>,
+    /// Accepted source subjects and revisions for all supplied values.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub supplied_revision: Vec<String>,
 }
 
 impl RecordData for Published {
@@ -1667,6 +1692,21 @@ impl RecordData for ManagerNote {
 mod tests {
     use super::Candidate;
     use serde_json::json;
+
+    #[test]
+    fn legacy_document_data_preserves_only_custom_fields() {
+        let output = super::Output {
+            data: Some(json!({
+                "title": "old", "summary": null, "body": false,
+                "extra": {"body": "custom nested body"}
+            })),
+            ..Default::default()
+        };
+        assert_eq!(
+            output.custom_data(),
+            Some(json!({"extra": {"body": "custom nested body"}}))
+        );
+    }
 
     #[test]
     fn legacy_merge_builds_preserve_supersession_and_extensions() {

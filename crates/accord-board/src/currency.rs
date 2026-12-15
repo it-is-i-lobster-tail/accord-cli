@@ -480,7 +480,8 @@ impl Board {
             .is_some_and(|cand| self.evidence_current_for(e, cand))
     }
 
-    pub(crate) fn evidence_current_for(&self, e: &Evidence, cand: &Candidate) -> bool {
+    /// Whether this evidence matches the candidate, criterion revision and environment.
+    pub fn evidence_current_for(&self, e: &Evidence, cand: &Candidate) -> bool {
         let Some(c) = self.criterion_by_id(&e.data.criterion.id) else {
             return false;
         };
@@ -488,5 +489,6 @@ impl Board {
             && c.rec.rev == e.data.criterion.rev
             && e.data.candidate_id == cand.rec.id
             && e.data.candidate_commit == cand.data.commit
+            && e.data.environment_key == self.verification_env_key()
     }
 }

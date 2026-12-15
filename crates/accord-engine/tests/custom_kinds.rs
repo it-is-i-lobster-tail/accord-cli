@@ -386,6 +386,75 @@ fn changes_phase_after_implement_is_merged_and_verified() {
 }
 
 #[test]
+fn changes_phase_before_breakdown_keeps_its_approved_commit() {
+    let mut h = Harness::new("changes_before_breakdown");
+    let breakdown =
+        "  - {id: breakdown, kind: breakdown, agent: architect, check: {agent: checker}}\n";
+    h.add_plan(
+        "early-docs",
+        &plan(
+            "early-docs",
+            "evidence",
+            &format!("{DOCS}{breakdown}{IMPLEMENT}{VERIFY}"),
+        ),
+    );
+    h.plan_fn = Some(|h| {
+        let board = h.board();
+        let docs = board.phase_tasks("docs")[0];
+        vec![
+            accord_core::ops::PlanTask {
+                key: docs.rec.key.clone(),
+                title: docs.data.title.clone(),
+                description: docs.data.description.clone(),
+                criteria: docs.data.criteria.clone(),
+                deps: docs.data.deps.clone(),
+                tests: docs.data.tests.clone(),
+            },
+            accord_core::ops::PlanTask {
+                key: "export".into(),
+                title: "Implement export".into(),
+                description: "write it".into(),
+                criteria: h.crit_ids(),
+                deps: Vec::new(),
+                tests: "go test".into(),
+            },
+        ]
+    });
+    h.create_with(vec![], Some("early-docs"), None, None)
+        .expect("create");
+    h.run_until(JobKind::Plan);
+    let before = h.board();
+    let docs = before.phase_tasks("docs")[0];
+    assert_eq!(docs.state, TaskState::Approved);
+    assert!(!docs.data.candidate_commit.is_empty());
+    h.run_all();
+    assert_eq!(h.obj_state().0, ObjectiveState::Completed);
+    let b = h.board();
+    let after = b.phase_tasks("docs");
+    assert_eq!(after.len(), 1);
+    assert_eq!(after[0].rec.id, docs.rec.id);
+    assert_eq!(after[0].state, TaskState::Approved);
+    assert_eq!(after[0].data.candidate_commit, docs.data.candidate_commit);
+    assert_eq!(b.work_tasks().len(), 2);
+    assert!(b.work_tasks().iter().any(|t| t.rec.key == "phase-docs~r1"));
+    assert_eq!(
+        h.jobs_in(None)
+            .iter()
+            .filter(|j| j.kind == JobKind::Implement && j.subject_id == docs.rec.id)
+            .count(),
+        1
+    );
+    assert!(
+        b.current_candidate()
+            .expect("candidate")
+            .data
+            .tasks
+            .iter()
+            .any(|t| t.task_id == docs.rec.id && t.commit == docs.data.candidate_commit)
+    );
+}
+
+#[test]
 fn changes_phase_standing_alone_builds_the_candidate() {
     let mut h = Harness::new("changes_phase_standing_alone");
     h.add_plan(
@@ -455,6 +524,60 @@ fn only_custom_phases_with_acceptance_user() {
     h.answer(&qid, answer_opt(accord_board::OPT_ACCEPT));
     assert_eq!(h.obj_state().0, ObjectiveState::Completed);
     assert_eq!(output_of(&h, "notes").data.round, 2);
+}
+
+#[test]
+fn revised_release_notes_require_fresh_acceptance_for_the_same_candidate() {
+    let mut h = Harness::new("revised_release_notes");
+    h.add_plan(
+        "release",
+        &plan("release", "user", &format!("{IMPLEMENT}{VERIFY}{NOTES}")),
+    );
+    h.create_with(vec![], Some("release"), None, None)
+        .expect("create");
+    h.run_all();
+    let first = h.open_questions();
+    assert_eq!(first.len(), 1);
+    let candidate = h.board().current_candidate().unwrap().clone();
+    let original_notes = output_of(&h, "notes");
+    let candidate_subject = format!("acceptance:{}@{}", candidate.rec.id, candidate.data.commit);
+    assert_eq!(
+        first[0].data.subject_id,
+        format!(
+            "{candidate_subject}+{}@{}",
+            original_notes.rec.id, original_notes.data.submitted_rev
+        )
+    );
+    h.answer(
+        &first[0].rec.id,
+        Answer {
+            option_key: accord_board::OPT_REJECT.into(),
+            text: "Describe the migration".into(),
+            ..Default::default()
+        },
+    );
+    h.run_all();
+    let next = h.open_questions();
+    assert_eq!(next.len(), 1);
+    assert_eq!(next[0].data.escalation, Some(Escalation::Acceptance));
+    assert_ne!(first[0].rec.id, next[0].rec.id);
+    let revised_notes = output_of(&h, "notes");
+    assert_eq!(revised_notes.data.round, 2);
+    assert_eq!(original_notes.rec.id, revised_notes.rec.id);
+    assert!(revised_notes.data.submitted_rev > original_notes.data.submitted_rev);
+    assert_eq!(
+        next[0].data.subject_id,
+        format!(
+            "{candidate_subject}+{}@{}",
+            revised_notes.rec.id, revised_notes.data.submitted_rev
+        )
+    );
+    let b = h.board();
+    let current = b.current_candidate().unwrap();
+    assert_eq!(current.rec.id, candidate.rec.id);
+    assert_eq!(current.data.commit, candidate.data.commit);
+    h.answer(&next[0].rec.id, answer_opt(accord_board::OPT_ACCEPT));
+    assert_eq!(h.obj_state().0, ObjectiveState::Completed);
 }
 
 // ---------------------------------------------------------------- findings
@@ -612,6 +735,38 @@ fn skipping_an_optional_custom_phase() {
     assert_eq!(h.obj_state().0, ObjectiveState::Completed);
     assert_eq!(count_kind(&kinds_of(&h), JobKind::Custom), 0);
     assert_eq!(h.board().plan().expect("plan").skipped, vec!["threats"]);
+}
+
+#[test]
+fn user_acceptance_uses_the_candidate_when_the_document_is_skipped() {
+    let mut h = Harness::new("acceptance_with_skipped_document");
+    let optional_notes =
+        NOTES.replace("    kind: notes\n", "    kind: notes\n    optional: true\n");
+    h.add_plan(
+        "release",
+        &plan(
+            "release",
+            "user",
+            &format!("{IMPLEMENT}{VERIFY}{optional_notes}"),
+        ),
+    );
+    h.create_with(vec![], Some("release"), None, Some(vec!["notes".into()]))
+        .expect("create");
+    h.run_all();
+
+    let questions = h.open_questions();
+    assert_eq!(questions.len(), 1);
+    assert_eq!(questions[0].data.escalation, Some(Escalation::Acceptance));
+    let board = h.board();
+    let candidate = board.current_candidate().expect("candidate");
+    assert_eq!(board.plan().expect("plan").skipped, vec!["notes"]);
+    assert!(board.output_for_phase("notes").is_none());
+    assert_eq!(
+        questions[0].data.subject_id,
+        format!("acceptance:{}@{}", candidate.rec.id, candidate.data.commit)
+    );
+    h.answer(&questions[0].rec.id, answer_opt(accord_board::OPT_ACCEPT));
+    assert_eq!(h.obj_state().0, ObjectiveState::Completed);
 }
 
 #[test]
@@ -936,6 +1091,16 @@ fn output_submit_validation() {
     for p in bad {
         let r = h.report_as(&c.who, vec![ch(Op::OutputSubmit, &p)]);
         want_code(r, Code::Invalid);
+    }
+    for field in ["title", "summary", "body"] {
+        let submission = OutputSubmit {
+            title: "t".into(),
+            body: "b".into(),
+            data: Some(serde_json::json!({(field): "conflicting", "custom": 1})),
+            ..Default::default()
+        };
+        let result = h.report_as(&c.who, vec![ch(Op::OutputSubmit, &submission)]);
+        want_code(result, Code::Invalid);
     }
     let ok = OutputSubmit {
         title: "Threats".into(),

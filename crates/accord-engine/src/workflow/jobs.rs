@@ -25,7 +25,9 @@ use accord_core::record::{
     BaselineState, CandidateState, Escalation, FindingState, OutputState, PlanState, Question,
     QuestionState, Ref, Route, Task as TaskData, TaskCommit, TaskState, Verdict,
 };
-use accord_core::{AssignmentState, EventType, Job, JobKind, JobState, Persona, Result, ids};
+use accord_core::{
+    AssignmentState, AttemptState, EventType, Job, JobKind, JobState, Persona, Result, ids,
+};
 use accord_plan::{PhaseKind, ResolvedPhase, ResolvedPlan};
 use serde_json::{Map, Value, json};
 use time::OffsetDateTime;
@@ -321,8 +323,29 @@ impl Wtx<'_, '_> {
             }
             return Ok(true);
         }
+        // Reissue pre-revision supply obligations against today's accepted
+        // result. Jobs issued before migration cannot publish a late value.
+        for (q, mut ask) in b.interface_asks() {
+            if q.state != QuestionState::Answered
+                || !ask.supplier_finished
+                || ask.supplied
+                || !ask.source_revision.is_empty()
+                || !matches!(ask.outcome.as_str(), "added" | "saved")
+            {
+                continue;
+            }
+            let phase = ask
+                .field_target()
+                .and_then(|(from, name)| plan.phase_by_id(from).filter(|p| b.can_supply(p, name)));
+            ask.source_revision = phase.map(|p| b.supply_revision(p)).unwrap_or_default();
+            ask.supplier_finished = !ask.source_revision.is_empty();
+            let mut data = q.data.clone();
+            data.interface = Some(to_value(&ask)?);
+            self.update(&q.rec.id, "", &data, COORDINATOR)?;
+            return Ok(true);
+        }
         // Supply jobs owed to interface requests run whatever phase is open.
-        let mut wants: Vec<Want> = self.supply_wants(&fields, &plan)?;
+        let mut wants: Vec<Want> = self.supply_wants(b, &fields, &plan)?;
         wants.extend(self.comms_wants(b, &plan)?);
         let last_code = plan.last_code_phase().map(|p| p.id.clone());
         for phase in &plan.phases {
@@ -359,11 +382,12 @@ impl Wtx<'_, '_> {
     /// checkout.
     fn supply_wants(
         &self,
+        b: &Board,
         owed: &[(String, accord_board::InterfaceAsk)],
         plan: &ResolvedPlan,
     ) -> Result<Vec<Want>> {
         let mut out = Vec::new();
-        for (qid, ask) in owed.iter().filter(|(_, a)| a.supply_pending()) {
+        for (qid, ask) in owed.iter().filter(|(_, a)| a.supply_pending(b)) {
             let Some((from, name)) = ask.field_target() else {
                 continue;
             };
@@ -386,13 +410,14 @@ impl Wtx<'_, '_> {
                 subject: from.to_owned(),
                 subject_rev: 0,
                 round: 1,
-                key: format!("supply:{qid}"),
+                key: format!("supply:revision:{qid}"),
                 asg_subject,
                 fresh: false,
                 phase: Some(from.to_owned()),
                 input: obj(vec![
                     (crate::plan::PHASE_INPUT, json!(from)),
                     ("question", json!(qid)),
+                    ("source_revision", json!(ask.source_revision)),
                     ("name", json!(name)),
                     ("field", to_value(&spec)?),
                     ("why", json!(ask.why)),
@@ -691,6 +716,7 @@ impl Wtx<'_, '_> {
         wants: &mut Vec<Want>,
     ) -> Result<Option<Step>> {
         let custom = phase.kind.is_custom().then(|| phase.id.clone());
+        let mut changed = false;
         for t in tasks {
             if b.task_blocked_by_question(&t.rec.id) {
                 continue;
@@ -706,9 +732,7 @@ impl Wtx<'_, '_> {
                     if !ready {
                         continue;
                     }
-                    if self.start_task(b, t)? {
-                        return Ok(Some(Step::Changed));
-                    }
+                    changed |= self.start_task(b, t)?;
                 }
                 TaskState::Implementing => {
                     let mut input = vec![
@@ -756,7 +780,8 @@ impl Wtx<'_, '_> {
                         let commit = t.data.candidate_commit.clone();
                         self.approve_as(&t.rec, &commit, Persona::Coordinator, NO_CHECK)?;
                         self.set_state(&t.rec.id, TaskState::Approved.as_str(), COORDINATOR)?;
-                        return Ok(Some(Step::Changed));
+                        changed = true;
+                        continue;
                     }
                     let mut input = vec![
                         ("task", tref),
@@ -787,14 +812,14 @@ impl Wtx<'_, '_> {
                 }
                 TaskState::Approved if b.task_approved(t) && b.human_needed(phase) => {
                     let subject = format!("{}:{}@{}", phase.id, t.rec.id, t.data.candidate_commit);
-                    if self.ask_phase_approval(b, phase, &subject, vec![t.rec.id.clone()])? {
-                        return Ok(Some(Step::Changed));
-                    }
+                    changed |=
+                        self.ask_phase_approval(b, phase, &subject, vec![t.rec.id.clone()])?;
                 }
                 _ => {}
             }
         }
-        Ok(None)
+        // Rebuild wants from the updated revisions before reconciling jobs.
+        Ok(changed.then_some(Step::Changed))
     }
 
     /// A custom `changes` phase: the service opens the phase's task (once),
@@ -1072,6 +1097,7 @@ impl Wtx<'_, '_> {
                     ),
                 ),
                 ("verification_key", json!(inputs)),
+                ("environment_key", json!(b.verification_env_key())),
                 ("environment", json!(env)),
             ]),
         });
@@ -1116,8 +1142,21 @@ impl Wtx<'_, '_> {
     fn reconcile(&mut self, b: &Board, wants: Vec<Want>) -> Result<bool> {
         let cfg = self.config()?;
         // Cancel unwanted queued jobs first so a replacement can take their place.
-        let jobs = self.tx.list_jobs(&self.obj_id)?;
-        for j in &jobs {
+        let mut jobs = self.tx.list_jobs(&self.obj_id)?;
+        for j in &mut jobs {
+            if j.kind == JobKind::Verify
+                && j.state == JobState::Running
+                && j.input.as_ref().and_then(|i| i["environment_key"].as_str())
+                    != Some(b.verification_env_key())
+            {
+                self.set_job_state(
+                    j.clone(),
+                    JobState::Cancelled,
+                    "verification environment superseded",
+                )?;
+                j.state = JobState::Cancelled;
+                continue;
+            }
             // A user may reopen a task while its reviewer is still running.
             // Revoke the stale claim before it can block the replacement.
             if j.state == JobState::Running
@@ -1151,6 +1190,17 @@ impl Wtx<'_, '_> {
                 continue;
             }
             if let Ok(mut j) = self.tx.get_job_by_dedupe_key(&wt.key) {
+                // Cancellation revokes publication immediately. Leave the job and its
+                // workspace assigned to the old attempt until finish_attempt settles it.
+                if j.state == JobState::Cancelled
+                    && self
+                        .tx
+                        .list_attempts_by_job(&j.id)?
+                        .iter()
+                        .any(|a| matches!(a.state, AttemptState::Running | AttemptState::Uncertain))
+                {
+                    continue;
+                }
                 if matches!(j.state, JobState::Queued | JobState::Cancelled)
                     && crate::plan::is_checker(j.kind)
                     && let Some(role) =

@@ -156,7 +156,7 @@ impl Board {
         let status = match q.state {
             QuestionState::Open => "open",
             QuestionState::Withdrawn => "withdrawn",
-            QuestionState::Answered if ask.as_ref().is_some_and(InterfaceAsk::supply_pending) => {
+            QuestionState::Answered if ask.as_ref().is_some_and(|a| a.supply_pending(self)) => {
                 "supplying"
             }
             QuestionState::Answered => "answered",

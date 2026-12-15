@@ -453,7 +453,7 @@ impl WriteTx<'_> {
         let n = self.exec(
             "UPDATE jobs SET assignment_id = ?1, updated_at = ?2
              WHERE id = ?3 AND assignment_id = ?4 AND state IN ('queued', 'cancelled')
-             AND NOT EXISTS (SELECT 1 FROM attempts WHERE job_id = ?3 AND state = 'running')",
+             AND NOT EXISTS (SELECT 1 FROM attempts WHERE job_id = ?3 AND state IN ('running', 'uncertain'))",
             rusqlite::params![
                 assignment_id,
                 fmt_time(self.now()),

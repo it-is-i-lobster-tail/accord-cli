@@ -319,3 +319,61 @@ async fn typed_data_through_the_tools() {
     let req = &rec["record"]["data"]["interface"]["request"];
     assert_eq!(req["max"], 2, "{rec}");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn legacy_document_fields_in_checkin() {
+    let env = Env::new().await;
+    install(&env);
+    let user = env.user().await;
+    let obj = start(&env, &user).await;
+    let author = next_job(&env, &obj, JobKind::Custom);
+    let worker = env.client(&author.token).await;
+    Env::call(
+        &worker,
+        "accord_submit_output",
+        json!({"title": "T", "summary": "S", "body": "B", "data": {"risk_level": "high"}}),
+    )
+    .await;
+    env.finish(&author, OutcomeKind::Succeeded);
+
+    let board = env.eng.board(&obj).unwrap();
+    let output = board.output_for_phase("threats").unwrap();
+    let mut legacy = output.data.clone();
+    legacy.data = Some(json!({
+        "title": "legacy title",
+        "summary": "legacy summary",
+        "body": "legacy body",
+        "risk_level": "high",
+    }));
+    env.eng
+        .exec(|tx| {
+            tx.update_record(
+                &output.rec.id,
+                Some(output.rec.rev),
+                "",
+                Some(&serde_json::to_value(legacy).unwrap()),
+                "user",
+                &accord_core::ids::new_request_id(),
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    let consumer = next_job(&env, &obj, JobKind::Custom);
+    let worker = env.client(&consumer.token).await;
+    let checkin = Env::call(&worker, "accord_checkin", json!({})).await;
+    assert_eq!(
+        checkin["inputs"]["threats"],
+        json!({"title": "T", "summary": "S", "body": "B", "risk_level": "high"})
+    );
+    let documents = checkin["records"].as_array().unwrap();
+    let output = documents
+        .iter()
+        .find(|record| record["kind"] == "output")
+        .unwrap();
+    assert_eq!(
+        output["data"]["data"],
+        json!({"risk_level": "high"}),
+        "{output}"
+    );
+}

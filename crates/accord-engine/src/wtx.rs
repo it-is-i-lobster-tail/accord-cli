@@ -317,6 +317,13 @@ pub(crate) fn load_board(
         jobs,
         attempts,
         cursor,
+        verification_env: cfg
+            .verification_envs
+            .get(accord_core::config::verification_env_name(
+                od.overrides.as_ref(),
+            ))
+            .cloned()
+            .unwrap_or_default(),
         limits,
         plan,
     })

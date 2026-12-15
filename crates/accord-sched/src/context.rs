@@ -292,7 +292,7 @@ pub(crate) fn resolve_subjects(b: &Board, job: &Job, asg: &Assignment) -> Result
             let owed = b
                 .interface_asks()
                 .iter()
-                .any(|(q, a)| q.rec.id == qid && a.supply_pending());
+                .any(|(q, a)| q.rec.id == qid && a.supply_pending(b));
             if !owed {
                 return Err(Error::gate(format!(
                     "interface request {qid:?} no longer waits for this field"
