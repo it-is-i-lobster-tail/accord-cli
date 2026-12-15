@@ -938,7 +938,7 @@ fn me<'a>(who: &'a Identity) -> Result<Me<'a>, ToolError> {
             attempt_id,
             job_id,
         }),
-        Identity::User => Err(ToolError::new(
+        Identity::User | Identity::Client { .. } => Err(ToolError::new(
             codes::UNKNOWN_TOOL,
             "worker tools need an attempt token",
         )),
@@ -1340,7 +1340,7 @@ fn stored_receipt(ctx: &Ctx<'_>, rid: &str) -> Option<Receipt> {
         .query(|tx| Ok(tx.get_receipt(&rid)?))
         .ok()
         .flatten()?;
-    if stored.actor != ctx.who.actor().to_string() {
+    if stored.actor != ctx.who.receipt_actor() {
         return None;
     }
     let mut r: Receipt = serde_json::from_str(&stored.receipt).ok()?;

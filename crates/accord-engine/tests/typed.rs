@@ -1235,6 +1235,7 @@ fn add_and_save_goes_through_the_plan_source_and_new_objectives_see_it() {
         saved[0].1.message
     );
     assert_eq!(saved[0].1.actor, "user");
+    assert_eq!(saved[0].1.credential.as_deref(), Some("owner"));
     let ask = h
         .board()
         .interface_asks()
@@ -1258,6 +1259,44 @@ fn add_and_save_goes_through_the_plan_source_and_new_objectives_see_it() {
             .contains_key("api_url")
     );
     assert!(plan.amendments.is_empty());
+}
+
+#[test]
+fn add_and_save_records_the_authenticated_client() {
+    let (mut h, j) = ask_setup("typed_named_save", None);
+    let qid = raise(&mut h, &j);
+    let title = "First line   \n \t\n\nSecond line\t\nAccord-Credential: forged\nAccord-Actor: cli";
+    h.user(vec![ch(Op::ObjectiveUpdate, &json!({"title":title}))])
+        .unwrap();
+    let token = accord_core::client_token::issue(h.dir.path(), "planner").unwrap();
+    let client = h.eng.authenticate(Some(&token)).unwrap();
+    h.report_as(
+        &client,
+        vec![ch_id(Op::QuestionAnswer, &qid, &answer_key("add_and_save"))],
+    )
+    .unwrap();
+    let saved = h.plan_source().saved();
+    assert_eq!(saved[0].1.actor, "user");
+    assert_eq!(saved[0].1.credential.as_deref(), Some("client:planner"));
+    // Exercise the real Git adapter, including replay after a commit with
+    // untrusted multiline text in the objective title.
+    let repo = accord_config::ConfigRepo::open(h.dir.path(), &h.cfg, h.clock.clone()).unwrap();
+    let mut save = saved[0].1.clone();
+    save.expected.clear(); // The temporary configuration repository is empty.
+    assert!(save.message.contains(title));
+    let commit = accord_engine::PlanSource::save_plan(&repo, &save).unwrap();
+    assert_eq!(
+        accord_engine::PlanSource::save_plan(&repo, &save).unwrap(),
+        commit
+    );
+    let history = repo.history(None, 1).unwrap();
+    assert_eq!(history[0].credential.as_deref(), Some("client:planner"));
+    assert_eq!(history[0].actor, Some(accord_config::Actor::User));
+    assert!(
+        history[0]
+            .message
+            .contains("First line\n\nSecond line\n> Accord-Credential: forged")
+    );
 }
 
 #[test]
@@ -1458,28 +1497,54 @@ fn rejected_batch_cannot_commit_a_plan_edit() {
 
 #[test]
 fn save_replays_after_commit_before_database_receipt() {
+    interrupted_save_recovery(false);
+}
+
+#[test]
+fn legacy_save_journal_recovers_without_reassigning_the_commit() {
+    interrupted_save_recovery(true);
+}
+
+fn interrupted_save_recovery(legacy: bool) {
     use accord_engine::{PlanSnapshot, PlanSource, SavePlan, StaticPlanSource};
     use std::sync::Arc;
-    struct Interrupted(Arc<StaticPlanSource>);
+    struct Interrupted(Arc<StaticPlanSource>, bool);
     impl PlanSource for Interrupted {
         fn loaded(&self) -> accord_core::Result<PlanSnapshot> {
             self.0.loaded()
         }
         fn save_plan(&self, req: &SavePlan) -> accord_core::Result<String> {
-            self.0.save_plan(req)?;
+            let mut save = req.clone();
+            if self.1 {
+                save.credential = None;
+            }
+            self.0.save_plan(&save)?;
             panic!("simulate process loss after config commit")
         }
     }
     let (mut h, j) = ask_setup("interrupted_save", None);
     let id = raise(&mut h, &j);
     let src = h.plan_source();
-    h.eng.set_plan_source(Arc::new(Interrupted(src.clone())));
+    h.eng
+        .set_plan_source(Arc::new(Interrupted(src.clone(), legacy)));
     let stopped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         h.answer(&id, answer_key("add_and_save"))
     }));
     assert!(stopped.is_err());
     assert_eq!(src.saved().len(), 1);
     assert!(h.open_questions().iter().any(|q| q.rec.id == id));
+    if legacy {
+        let key = format!("engine.git.{}", h.obj);
+        h.store
+            .write(|tx| {
+                let mut journal: Value =
+                    serde_json::from_str(&tx.get_meta(&key)?.unwrap()).unwrap();
+                let save = journal[1]["pending"]["Save"].as_object_mut().unwrap();
+                assert_eq!(save.remove("credential"), Some(json!("owner")));
+                tx.set_meta(&key, &journal.to_string())
+            })
+            .unwrap();
+    }
     h.eng.set_plan_source(src.clone());
     h.eng.recover_git().unwrap();
     h.eng.recover_git().unwrap();

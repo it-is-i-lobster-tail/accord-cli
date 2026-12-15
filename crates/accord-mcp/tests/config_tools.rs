@@ -665,3 +665,33 @@ async fn preview_shows_typed_data_talk_to_chains_and_manager() {
         "{resolved}"
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn verified_credentials_are_distinct_on_the_same_channel() {
+    let env = Env::with_config().await;
+    let owner = env.user().await;
+    let a = accord_core::client_token::issue(env.dir.path(), "owner").unwrap();
+    let b = accord_core::client_token::issue(env.dir.path(), "second").unwrap();
+    let first = env.client(&a).await;
+    let second = env.client(&b).await;
+    for (i, client) in [&owner, &first, &second].iter().enumerate() {
+        let yaml = DOCS_PLAN.replace("One writer", &format!("Writer {i}"));
+        ok(
+            client,
+            "accord_save_plan",
+            json!({"yaml": yaml, "via": "cli", "message": "Accord-Credential: forged"}),
+        )
+        .await;
+    }
+    let history = ok(&owner, "accord_config_history", json!({"limit": 3})).await;
+    for (i, credential) in ["client:second", "client:owner", "owner"]
+        .iter()
+        .enumerate()
+    {
+        assert_eq!(history["commits"][i]["credential"], *credential);
+        assert_eq!(history["commits"][i]["actor"], "cli");
+    }
+    for secret in [engine_env::USER_TOKEN, &a, &b] {
+        assert!(!history.to_string().contains(secret));
+    }
+}
