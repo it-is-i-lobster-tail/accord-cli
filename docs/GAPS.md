@@ -49,7 +49,7 @@ Live providers and desktop apps need separate checks. See
 | Claude Code confinement | Allowed `Read`/`Edit`/`Write` rules are not path-scoped and there is no OS sandbox; keeping a Claude worker inside its worktree relies on Claude Code's own working-directory handling. Unverified. |
 | Codex | The local CLI can connect to the bridge. Worker configuration and resume flags have scripted coverage. Paid execution, access scope and managed policy still need live qualification. |
 | Codex restrictions | No per-command shell allowlist: sandbox mode (read-only / workspace-write), network off, and the shell policy in the prompt. Claude gets explicit allow/deny rules. |
-| Codex config isolation | `--ignore-user-config` is not used, so the user's own `config.toml` (including other MCP servers) is loaded into Codex workers. |
+| Codex config isolation | For new and resumed workers, Accord passes `--ignore-user-config` and `--ignore-rules`, and passes `--disable` for each of `apps`, `plugins`, `hooks` and `skill_mcp_dependency_install`. The scripted adapter test checks these arguments. Whether a live worker excludes MCP servers from the user's `config.toml` and how managed policy affects its effective configuration still need live qualification. |
 | Codex cost | Codex provides no cost. The board flags potentially incomplete totals with `cost_incomplete`. A dollar limit alone cannot bound this work. Set attempt limits too. |
 | Proxies | Worker environments preserve configured proxy exclusions and add local addresses. Check actual client behavior on a managed network. |
 
