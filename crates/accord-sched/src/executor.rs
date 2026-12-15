@@ -1,7 +1,7 @@
 //! The executor, one per claimed attempt: context →
 //! workspace → prompt → launch → outcome from what the worker reported.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use accord_core::config::ProviderConfig;
 use accord_core::record::ArtifactRef;
@@ -16,7 +16,7 @@ use crate::context::{
     JobContext, NO_RESULT_PREFIX, TIMEOUT_PREFIX, prior_feedback, resolve_subjects,
 };
 use crate::workspace::{InspectorState, Layout, Workspace, cleanup, prepare};
-use crate::{MAX_LOG_BYTES, Scheduler, blocking, prompts, tools};
+use crate::{Scheduler, blocking, prompts, tools};
 
 /// Everything needed to launch the worker, computed on the blocking pool.
 struct Launch {
@@ -471,25 +471,8 @@ async fn prepare_log(path: &Path) {
 
 /// Stores the worker log (redacted, capped to its head and tail) as an
 /// artifact; the on-disk log is rewritten redacted as well.
-fn store_log(eng: &Engine, path: &PathBuf, attempt_id: &str, token: &str) -> Option<ArtifactRef> {
-    let b = std::fs::read(path).ok()?;
-    let text = String::from_utf8_lossy(&b);
-    let red = redact(&text, &[token]);
-    if red.as_bytes() != b.as_slice() {
-        let _ = std::fs::write(path, red.as_bytes());
-    }
-    let mut content = red.into_bytes();
-    if content.len() > MAX_LOG_BYTES {
-        let half = MAX_LOG_BYTES / 2;
-        let omitted = content.len() - 2 * half;
-        let mut capped = Vec::with_capacity(MAX_LOG_BYTES + 64);
-        capped.extend_from_slice(&content[..half]);
-        capped.extend_from_slice(
-            format!("\n\n[... {omitted} bytes omitted by Accord ...]\n\n").as_bytes(),
-        );
-        capped.extend_from_slice(&content[content.len() - half..]);
-        content = capped;
-    }
+fn store_log(eng: &Engine, path: &Path, attempt_id: &str, token: &str) -> Option<ArtifactRef> {
+    let content = accord_provider::archive_worker_log(path, token).ok()?;
     match eng.put_artifact(
         &Identity::User,
         PutArtifactRequest {

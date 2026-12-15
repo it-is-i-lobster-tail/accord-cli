@@ -904,7 +904,10 @@ contract; scoped task prompt; how the previous attempt ended, e.g. "you did
 not submit a result") → launch with the MCP endpoint, session/resume, model,
 effort, access, network, shell rules, `job_timeout`. If a resume produced no
 output, one fresh session is tried. Afterwards the log is stored redacted
-(capped at 8 MiB, head + tail) as an artifact.
+(capped at 8 MiB, head + tail) as an artifact. The provider buffers the rolling
+tail until the invocation closes. An abrupt scheduler process kill may lose this
+buffered tail. The local file stays redacted and capped. On retry, the cap
+applies to the retained log plus the new invocation’s output.
 
 **Commits** are observed via `WorkspaceInspector` (implemented by the
 scheduler, registered with the engine): on `task.submit` /
