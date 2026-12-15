@@ -425,11 +425,12 @@ impl Wtx<'_, '_> {
             .map(|x| x.config_commit.clone())
             .unwrap_or_default();
         let src = self.eng.plan_source();
-        let current = src.plan_text(&plan.plan, "")?;
+        let current = self.git.plan_text(src.as_ref(), &plan.plan, "")?;
         let recorded = if recorded_commit.is_empty() {
             current.clone()
         } else {
-            src.plan_text(&plan.plan, &recorded_commit)?
+            self.git
+                .plan_text(src.as_ref(), &plan.plan, &recorded_commit)?
         };
         let amendment = propose_interface(plan, current.as_deref(), &ask.request)
             .map_err(|probs| validation_error("the interface request cannot be made", &probs))?;
