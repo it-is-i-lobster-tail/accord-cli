@@ -78,7 +78,7 @@ pub struct InterfaceAsk {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub source_revision: Vec<String>,
     /// How it ended: empty while open, else `added`, `saved`, `answered`
-    /// or `declined`.
+    /// `declined` or `superseded`.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub outcome: String,
     /// The configuration commit *add and save* produced.

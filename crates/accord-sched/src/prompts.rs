@@ -843,6 +843,7 @@ impl P {
                 .map(|x| x.text.trim().to_owned())
                 .unwrap_or_default();
             let line = match a.outcome.as_str() {
+                "superseded" => continue,
                 "" => format!("- {}: {target} — waiting for the user", q.rec.id),
                 "added" | "saved" => {
                     let mut l = format!("- {}: {target} — added to the plan", q.rec.id);

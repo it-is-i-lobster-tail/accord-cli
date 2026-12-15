@@ -46,6 +46,7 @@ pub(crate) const OUT_ADDED: &str = "added";
 pub(crate) const OUT_SAVED: &str = "saved";
 pub(crate) const OUT_ANSWERED: &str = "answered";
 pub(crate) const OUT_DECLINED: &str = "declined";
+const OUT_SUPERSEDED: &str = "superseded";
 
 /// An `invalid` error listing `problems` (`details.kind = "validation"`).
 pub fn validation_error(message: &str, problems: &[Problem]) -> Error {
@@ -376,7 +377,7 @@ impl Wtx<'_, '_> {
         }
         let used = asks
             .iter()
-            .filter(|(_, x)| x.asker_phase == phase.id)
+            .filter(|(_, x)| x.asker_phase == phase.id && x.outcome != OUT_SUPERSEDED)
             .count();
         let bound = usize::try_from(phase.max_interface_requests).unwrap_or(usize::MAX);
         if used >= bound {
@@ -391,6 +392,30 @@ impl Wtx<'_, '_> {
                 )],
             ));
         }
+        let ask = self.prepare_interface(&b, &plan, probe)?;
+        let agent = if a.assignment.agent.is_empty() {
+            a.assignment.persona.as_str().to_owned()
+        } else {
+            a.assignment.agent.clone()
+        };
+        let mut q = Self::interface_question(&phase.id, &agent, &ask)?;
+        q.blocks = match a.job.kind {
+            _ if ticket.blocks == accord_core::record::TicketBlocks::Nothing => Vec::new(),
+            JobKind::Implement | JobKind::Review => vec![a.job.subject_id.clone()],
+            _ => Vec::new(),
+        };
+        q.source = self.actor_string();
+        q.subject_id = format!("{}:{}", phase.id, used + 1);
+        q.ticket = Some(ticket);
+        self.create_interface_question(q)
+    }
+
+    fn prepare_interface(
+        &self,
+        b: &Board,
+        plan: &ResolvedPlan,
+        mut ask: InterfaceAsk,
+    ) -> Result<InterfaceAsk> {
         // The plan file: as recorded when the objective chose its plan, and
         // now (what saving would change).
         let (_, od) = self.objective()?;
@@ -406,10 +431,10 @@ impl Wtx<'_, '_> {
         } else {
             src.plan_text(&plan.plan, &recorded_commit)?
         };
-        let amendment = propose_interface(&plan, current.as_deref(), &req)
+        let amendment = propose_interface(plan, current.as_deref(), &ask.request)
             .map_err(|probs| validation_error("the interface request cannot be made", &probs))?;
         if amendment.outcome == AmendOutcome::AlreadyAvailable {
-            let path = match &req {
+            let path = match &ask.request {
                 InterfaceRequest::Field {
                     from_phase, name, ..
                 } => format!("inputs.{from_phase}.{name}"),
@@ -420,7 +445,8 @@ impl Wtx<'_, '_> {
             ))
             .with_details(json!({"kind": ALREADY_AVAILABLE, "path": path})));
         }
-        let mut ask = probe;
+        ask.file = None;
+        ask.file_note.clear();
         ask.base_decision = od
             .plan
             .as_ref()
@@ -472,33 +498,20 @@ impl Wtx<'_, '_> {
         }
         if let InterfaceRequest::Field {
             from_phase, name, ..
-        } = &req
+        } = &ask.request
         {
             ask.supplier_finished = amended
                 .phase_by_id(from_phase)
                 .is_some_and(|s| b.can_supply(s, name));
         }
-        self.raise_interface_question(&b, &a, &phase, ask, used + 1, ticket)
+        Ok(ask)
     }
 
-    fn raise_interface_question(
-        &mut self,
-        b: &Board,
-        a: &crate::wtx::AgentCtx,
-        phase: &ResolvedPhase,
-        ask: InterfaceAsk,
-        n: usize,
-        ticket: accord_core::record::Ticket,
-    ) -> Result<()> {
+    fn interface_question(phase: &str, agent: &str, ask: &InterfaceAsk) -> Result<Question> {
         let what = describe(&ask.request);
-        let agent = if a.assignment.agent.is_empty() {
-            a.assignment.persona.as_str().to_owned()
-        } else {
-            a.assignment.agent.clone()
-        };
         let mut context = format!(
             "The {agent} of phase {} asks for a {what}.\n\nWhy: {}\n",
-            phase.id, ask.why
+            phase, ask.why
         );
         if !ask.without_it.is_empty() {
             context.push_str(&format!("Without it: {}\n", ask.without_it));
@@ -553,26 +566,18 @@ impl Wtx<'_, '_> {
             label: "Decline".into(),
             consequences: "The agent continues without it (your optional text is handed to it); repeating this request is refused.".into(),
         });
-        let blocks = match a.job.kind {
-            _ if ticket.blocks == accord_core::record::TicketBlocks::Nothing => Vec::new(),
-            JobKind::Implement | JobKind::Review => vec![a.job.subject_id.clone()],
-            _ => Vec::new(),
-        };
-        let q = Question {
+        Ok(Question {
             title: format!("The {agent} asks for a {what}"),
             context,
             options,
             recommendation: OPT_ADD.into(),
-            blocks,
-            source: self.actor_string(),
             escalation: Some(Escalation::InterfaceRequest),
-            subject_id: format!("{}:{n}", phase.id),
-            answer: None,
-            interface: Some(to_value(&ask)?),
-            ticket: Some(ticket),
-            manager: None,
-        };
-        let _ = b;
+            interface: Some(to_value(ask)?),
+            ..Default::default()
+        })
+    }
+
+    fn create_interface_question(&mut self, q: Question) -> Result<()> {
         let id = self.derived_id(Kind::Question.id_prefix());
         let actor = self.actor_string();
         let r = self.create(
@@ -622,9 +627,33 @@ impl Wtx<'_, '_> {
                         .as_ref()
                         .is_some_and(|p| p.decision_id == ask.base_decision)
                 {
-                    return Err(Error::conflict(
-                        "the objective plan changed; decline this proposal and request a fresh diff",
-                    ));
+                    let board = self.board()?;
+                    let current = board
+                        .plan()
+                        .ok_or_else(|| Error::gate("the objective has no current plan"))?;
+                    let refreshed = self.prepare_interface(&board, current, ask.clone())?;
+                    let assignment = if ask.asker_assignment.is_empty() {
+                        None
+                    } else {
+                        Some(self.tx.get_assignment(&ask.asker_assignment)?)
+                    };
+                    let agent = match &assignment {
+                        Some(a) if a.agent.is_empty() => a.persona.as_str(),
+                        Some(a) => &a.agent,
+                        None => "agent",
+                    };
+                    let mut next = Self::interface_question(&ask.asker_phase, agent, &refreshed)?;
+                    next.context.insert_str(0, "The objective plan changed. Review this updated proposal before approving it.\n\n");
+                    next.blocks.clone_from(&q.blocks);
+                    next.subject_id.clone_from(&q.subject_id);
+                    next.source.clone_from(&q.source);
+                    next.ticket.clone_from(&q.ticket);
+                    ask.outcome = OUT_SUPERSEDED.into();
+                    let mut old = q.clone();
+                    old.answer = None;
+                    old.interface = Some(to_value(&ask)?);
+                    self.update(qid, QuestionState::Withdrawn.as_str(), &old, &actor)?;
+                    return self.create_interface_question(next);
                 }
                 let mut commit = od
                     .plan
