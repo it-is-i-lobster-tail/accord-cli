@@ -83,9 +83,7 @@ pub(crate) fn plan_extras(
         let m = &plan.manager;
         out.agent = accord_plan::MANAGER.to_owned();
         if let Some(a) = m.agent.as_ref() {
-            out.instructions.clone_from(&a.instructions);
-            out.tools.clone_from(&a.tools);
-            out.tools_deny.clone_from(&a.tools_deny);
+            apply_agent(&mut out, a, engine, b, config_dir)?;
         }
         out.manager_can = m.can.iter().map(|a| a.name().to_owned()).collect();
         out.questions_forbidden = true;
@@ -110,10 +108,7 @@ pub(crate) fn plan_extras(
             .collect();
     }
     out.agent.clone_from(&agent.name);
-    out.instructions.clone_from(&agent.instructions);
-    out.tools.clone_from(&agent.tools);
-    out.tools_deny.clone_from(&agent.tools_deny);
-    out.network = agent.network;
+    apply_agent(&mut out, agent, engine, b, config_dir)?;
     out.handoff = phase.and_then(|p| p.role_inputs(checker).map(<[_]>::to_vec));
     out.phase = phase.cloned();
     out.interface_off =
@@ -130,6 +125,20 @@ pub(crate) fn plan_extras(
     if out.questions_forbidden {
         out.tools_deny.push(mcp_tool(tools::ASK_QUESTION.name));
     }
+    Ok(out)
+}
+
+fn apply_agent(
+    out: &mut PlanExtras,
+    agent: &accord_plan::ResolvedAgent,
+    engine: &accord_engine::Engine,
+    b: &Board,
+    config_dir: Option<&Path>,
+) -> Result<(), String> {
+    out.instructions.clone_from(&agent.instructions);
+    out.tools.clone_from(&agent.tools);
+    out.tools_deny.clone_from(&agent.tools_deny);
+    out.network = agent.network;
     for name in &agent.skills {
         if let Some(plan) = &b.objective_data().plan
             && !plan.config_commit.is_empty()
@@ -158,5 +167,5 @@ pub(crate) fn plan_extras(
             }
         }
     }
-    Ok(out)
+    Ok(())
 }

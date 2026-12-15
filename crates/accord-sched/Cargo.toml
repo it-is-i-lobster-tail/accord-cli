@@ -21,6 +21,7 @@ tokio-util = "0.7"
 tracing = { workspace = true }
 
 [dev-dependencies]
+accord-config = { path = "../accord-config" }
 serde.workspace = true
 async-trait = "0.1"
 tempfile = { workspace = true }
