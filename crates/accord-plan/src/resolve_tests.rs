@@ -361,12 +361,12 @@ fn hash_is_stable_and_canonical() {
     let reordered = full
         .replace("# Built-in plan", "# Another comment\n# Built-in plan")
         .replace(
-            "  researcher:\n    description: Writes the research brief.\n    profile: claude\n",
+            "  researcher:\n    description: Writes the research brief.\n    profile: claude\n    network: true\n",
             "",
         )
         .replace(
             "  tester:\n",
-            "  researcher:\n    profile: claude\n    description: Writes the research brief.\n    network: false\n  tester:\n",
+            "  researcher:\n    profile: claude\n    description: Writes the research brief.\n    network: true\n  tester:\n",
         );
     let c = PlanSpec::from_yaml(&reordered).unwrap();
     assert_eq!(a, c);

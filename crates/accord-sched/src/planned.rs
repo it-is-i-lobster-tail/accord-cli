@@ -76,6 +76,7 @@ pub(crate) fn plan_extras(
         return Ok(out);
     }
     let Some(plan) = b.plan() else {
+        out.network = kind == JobKind::Research;
         return Ok(out);
     };
     if kind == JobKind::Manage {
@@ -112,9 +113,7 @@ pub(crate) fn plan_extras(
     out.instructions.clone_from(&agent.instructions);
     out.tools.clone_from(&agent.tools);
     out.tools_deny.clone_from(&agent.tools_deny);
-    // A custom kind's `network: true` opens the network for every agent of
-    // its phases (author and checker).
-    out.network = agent.network || out.kind.as_ref().is_some_and(|k| k.network);
+    out.network = agent.network;
     out.handoff = phase.and_then(|p| {
         if checker {
             p.check.as_ref().and_then(|c| c.handoff.clone())

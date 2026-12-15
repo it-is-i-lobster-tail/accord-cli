@@ -396,14 +396,23 @@ pub(crate) fn shell_rules_text(inv: &Invocation) -> String {
     b
 }
 
+/// Plan tool grants consistent with the invocation's network policy.
+fn granted_tools(inv: &Invocation) -> impl Iterator<Item = &str> {
+    inv.tools.iter().map(|tool| tool.trim()).filter(|tool| {
+        let name = tool.split('(').next().unwrap_or(tool);
+        inv.allow_network || !matches!(name, "WebSearch" | "WebFetch")
+    })
+}
+
 /// The plan's tool additions and denials as prompt text (for providers
 /// without a per-tool allowlist); empty when there are none.
 pub(crate) fn tool_policy_text(inv: &Invocation) -> String {
     let mut b = String::new();
-    if !inv.tools.is_empty() {
+    let granted: Vec<_> = granted_tools(inv).collect();
+    if !granted.is_empty() {
         b.push_str(&format!(
             "- The plan grants you these tools: {}\n",
-            inv.tools.join("; ")
+            granted.join("; ")
         ));
     }
     if !inv.tools_deny.is_empty() {
