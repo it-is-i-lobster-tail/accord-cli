@@ -469,17 +469,16 @@ impl ConfigRepo {
         name: &str,
         expected: Option<&str>,
     ) -> Result<()> {
-        if let Some(expected) = expected {
-            if spec
+        if let Some(expected) = expected
+            && spec
                 .get(name)
                 .map(ProjectSpec::revision)
                 .unwrap_or_default()
                 != expected
-            {
-                return Err(Error::conflict(
-                    "Project changed. Reload and review the latest version.",
-                ));
-            }
+        {
+            return Err(Error::conflict(
+                "Project changed. Reload and review the latest version.",
+            ));
         }
         Ok(())
     }
