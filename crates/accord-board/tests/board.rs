@@ -1466,3 +1466,56 @@ fn overview_plan_decisions_lists_plan_selections_only() {
     let ids: Vec<&str> = ov.plan_decisions.iter().map(|d| d.id.as_str()).collect();
     assert_eq!(ids, vec!["dec_plan"]);
 }
+
+#[test]
+fn stored_context_cannot_hide_or_answer_distinct_decisions() {
+    let mut f = Fx::new();
+    for id in [
+        "approval_a",
+        "approval_b",
+        "ordinary",
+        "duplicate",
+        "other_options",
+        "other_context",
+    ] {
+        f.question(id, &[]);
+        f.rec(id).data["title"] = json!("Which separator?");
+    }
+    for id in ["approval_a", "approval_b"] {
+        let question = &mut f.rec(id).data;
+        question["escalation"] = json!("phase_approval");
+        question["subject_id"] = json!(id);
+    }
+    f.rec("other_context").data["context"] = json!("For the audit log");
+    f.rec("other_options").data["options"][0]["consequences"] = json!("does something else");
+    for (target, merges) in [
+        ("approval_a", vec!["approval_b", "ordinary"]),
+        (
+            "ordinary",
+            vec!["approval_b", "duplicate", "other_options", "other_context"],
+        ),
+    ] {
+        f.put(
+            Kind::ManagerNote,
+            &format!("note_{target}"),
+            "",
+            "recorded",
+            json!({"kind":"context", "target":target, "merges":merges}),
+        );
+    }
+    let b = f.board();
+    assert!(!b.can_merge_questions("approval_a", "approval_b"));
+    assert!(b.merged_open("approval_a").is_empty());
+    let inbox = b.inbox();
+    assert_eq!(inbox.len(), 5);
+    for (q, item) in inbox {
+        if q.rec.id == "ordinary" {
+            assert_eq!(item.merged, ["duplicate"]);
+        } else {
+            assert!(item.merged.is_empty());
+        }
+    }
+    let propagated = b.merged_open("ordinary");
+    assert_eq!(propagated.len(), 1);
+    assert_eq!(propagated[0].rec.id, "duplicate");
+}

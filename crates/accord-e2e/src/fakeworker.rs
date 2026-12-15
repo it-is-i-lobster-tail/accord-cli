@@ -500,6 +500,17 @@ impl Worker {
                 .call("accord_questions", json!({"include_closed": true}))
                 .await
         {
+            let mut open_ids: Vec<_> = qs["questions"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|q| q["state"] == "open")
+                .filter_map(|q| q["id"].as_str())
+                .collect();
+            open_ids.sort_unstable();
+            for (i, id) in open_ids.into_iter().enumerate() {
+                m.insert(format!("open_q:{i}"), id.to_owned());
+            }
             for q in qs["questions"].as_array().into_iter().flatten() {
                 if let (Some(t), Some(id)) = (q["title"].as_str(), q["id"].as_str()) {
                     m.insert(format!("q:{t}"), id.to_owned());
@@ -570,7 +581,10 @@ impl Worker {
         if mine.is_empty() {
             return;
         }
-        let with_q = mine.iter().any(|c| c.args.to_string().contains("{q:"));
+        let with_q = mine.iter().any(|c| {
+            let args = c.args.to_string();
+            args.contains("{q:") || args.contains("{open_q:")
+        });
         let ph = self.placeholders(with_q).await;
         if let Ok(c) = self.client.call("accord_checkin", json!({})).await {
             self.trace.raw_cursor.push(c["cursor"].clone());

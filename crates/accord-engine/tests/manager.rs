@@ -672,6 +672,79 @@ fn design_needs_human(y: &str) -> String {
 }
 
 #[test]
+fn answering_one_phase_approval_leaves_the_other_in_the_inbox() {
+    let mut h = Harness::new("manager_separate_approvals");
+    h.add_full_variant("ap", |y| {
+        format!(
+            "{}\nmanager:\n  can: [add_context]\n",
+            design_needs_human(y)
+        )
+    });
+    h.create_with(vec![], Some("ap"), None, None)
+        .expect("create");
+    h.run_all();
+    let q = h
+        .open_questions()
+        .into_iter()
+        .find(|q| q.data.escalation == Some(Escalation::PhaseApproval))
+        .expect("approval");
+    let other = "q_second_approval";
+    let mut second = h.rec(&q.rec.id);
+    second.id = other.into();
+    second.key.clear();
+    second.data["subject_id"] = json!("design:other@1");
+    h.eng
+        .exec(|tx| {
+            tx.create_record(second, "test", "second")?;
+            Ok(())
+        })
+        .expect("second approval");
+    ask(&mut h, "summarize decisions");
+    let c = h.claim(&live_manage(&h)[0].id);
+    let note = ManagerNoteOp {
+        kind: "context".into(),
+        target: q.rec.id.clone(),
+        merges: vec![other.into()],
+        text: "Both require approval".into(),
+        ..Default::default()
+    };
+    want_code(
+        h.report_as(&c.who, vec![ch(Op::ManagerNote, &note)]),
+        Code::Invalid,
+    );
+    // Older databases can already contain a context note joining these approvals.
+    let mut legacy = h.rec(&q.rec.id);
+    legacy.id = "note_legacy".into();
+    legacy.kind = accord_core::Kind::ManagerNote;
+    legacy.key.clear();
+    legacy.state = "recorded".into();
+    legacy.data = serde_json::to_value(note).expect("serialize");
+    h.eng
+        .exec(|tx| {
+            tx.create_record(legacy, "test", "legacy")?;
+            Ok(())
+        })
+        .expect("old context note");
+    h.answer(
+        &q.rec.id,
+        Answer {
+            option_key: "approve".into(),
+            ..Default::default()
+        },
+    );
+    let b = h.board();
+    assert_eq!(
+        b.question_by_id(&q.rec.id).unwrap().state,
+        QuestionState::Answered
+    );
+    assert!(
+        b.inbox()
+            .iter()
+            .any(|(q, _)| q.rec.id == other && q.data.answer.is_none())
+    );
+}
+
+#[test]
 fn approve_phases_approves_only_listed_phases_at_the_current_revision() {
     let mut h = Harness::new("manager_approve_phases");
     h.add_full_variant("ap", |y| {
@@ -1047,4 +1120,53 @@ fn approve_interfaces_adds_for_this_objective_only() {
         )],
     )
     .expect("consult");
+}
+
+#[test]
+fn stored_ordinary_merge_only_answers_the_same_question() {
+    let mut h = Harness::new("manager_ordinary_identity");
+    with_manager(&mut h, "context", "manager:\n  can: [add_context]");
+    h.create_with(vec![], Some("context"), None, None)
+        .expect("create");
+    let (_, original) = implementer_asks(&mut h);
+    let mut duplicate = h.rec(&original);
+    duplicate.id = "q_duplicate".into();
+    duplicate.key.clear();
+    let mut unrelated = duplicate.clone();
+    unrelated.id = "q_unrelated".into();
+    unrelated.data["title"] = json!("Which authentication provider?");
+    let mut legacy = h.rec(&original);
+    legacy.id = "note_ordinary".into();
+    legacy.kind = accord_core::Kind::ManagerNote;
+    legacy.key.clear();
+    legacy.state = "recorded".into();
+    legacy.data = json!({
+        "kind": "context",
+        "target": original,
+        "merges": ["q_duplicate", "q_unrelated"]
+    });
+    h.eng
+        .exec(|tx| {
+            tx.create_record(duplicate, "test", "duplicate")?;
+            tx.create_record(unrelated, "test", "unrelated")?;
+            tx.create_record(legacy, "test", "legacy")?;
+            Ok(())
+        })
+        .expect("test records");
+    h.answer(
+        &original,
+        Answer {
+            text: "equals".into(),
+            ..Default::default()
+        },
+    );
+    let b = h.board();
+    assert_eq!(
+        b.question_by_id("q_duplicate").unwrap().state,
+        QuestionState::Answered
+    );
+    assert_eq!(
+        b.question_by_id("q_unrelated").unwrap().state,
+        QuestionState::Open
+    );
 }
