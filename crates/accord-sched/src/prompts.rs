@@ -1308,6 +1308,16 @@ fn verify(jc: &JobContext<'_>) -> String {
         tools::REPORT_FINDING.name,
         tools::COMPLETE_VERIFICATION.name
     ));
+    if let Some(handoff) = jc
+        .job
+        .input
+        .as_ref()
+        .and_then(|i| i.get("verification_handoff"))
+    {
+        b.section("Verification handoff");
+        b.line("The same snapshot is in accord_checkin job.input.verification_handoff. Read criterion text from records matching source.id and source.rev. If the revision differs, use accord_record with id=source.id and history=true to find source.rev in revisions. Do not submit a stale result.");
+        b.line(handoff.to_string());
+    }
     b.objective(jc);
     b.criteria(&jc.active_criteria());
     b.section("Candidate");

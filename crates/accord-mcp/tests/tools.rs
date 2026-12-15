@@ -998,6 +998,103 @@ async fn play(env: &Env, obj: &str, c: &Claimed, commits: &mut u32) {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn verification_checkin_pins_criteria_across_a_late_correction() {
+    let env = Env::new().await;
+    let user = env.user().await;
+    let objective = env.start(&user).await;
+    let mut commits = 0;
+    let verifier = loop {
+        let job = env.queued(&objective).into_iter().next().expect("next job");
+        let claimed = env.claim(&job.id);
+        if job.kind == JobKind::Verify {
+            break claimed;
+        }
+        play(&env, &objective, &claimed, &mut commits).await;
+        env.finish(&claimed, OutcomeKind::Succeeded);
+    };
+    let worker = env.client(&verifier.token).await;
+    let first = Env::call(&worker, "accord_checkin", json!({})).await;
+    let snapshot = &verifier.job.input.as_ref().unwrap()["verification_handoff"];
+    assert_eq!(&first["job"]["input"]["verification_handoff"], snapshot);
+    assert_eq!(
+        first["verification_handoff_status"],
+        json!({"matches": true, "current_revision": snapshot["revision"]})
+    );
+
+    let source = &snapshot["criteria"][0]["source"];
+    let criterion_id = source["id"].as_str().unwrap();
+    let criterion_record = |checkin: &Value| {
+        checkin["records"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|record| record["id"] == criterion_id)
+            .unwrap()
+            .clone()
+    };
+    let original = criterion_record(&first);
+    assert_eq!(original["rev"], source["rev"]);
+    assert!(original["data"]["text"].is_string());
+
+    let mut legacy = verifier.job.clone();
+    legacy
+        .input
+        .as_mut()
+        .unwrap()
+        .as_object_mut()
+        .unwrap()
+        .remove("verification_handoff");
+    env.eng.exec(|tx| Ok(tx.update_job(&legacy)?)).unwrap();
+    let legacy_checkin = Env::call(&worker, "accord_checkin", json!({})).await;
+    assert_eq!(legacy_checkin["job"]["input"], legacy.input.unwrap());
+    assert!(legacy_checkin.get("verification_handoff_status").is_none());
+    env.eng
+        .exec(|tx| Ok(tx.update_job(&verifier.job)?))
+        .unwrap();
+
+    let correction = "CSV headers follow the corrected specification";
+    Env::call(
+        &user,
+        "accord_update_criterion",
+        json!({"criterion_id": criterion_id, "text": correction}),
+    )
+    .await;
+    let updated = Env::call(&worker, "accord_checkin", json!({})).await;
+    assert_eq!(&updated["job"]["input"]["verification_handoff"], snapshot);
+    let status = &updated["verification_handoff_status"];
+    assert_eq!(status["matches"], false);
+    assert!(status["current_revision"].is_string());
+    assert_ne!(status["current_revision"], snapshot["revision"]);
+    let current = criterion_record(&updated);
+    assert_ne!(current["rev"], source["rev"]);
+    assert_eq!(current["data"]["text"], correction);
+    let history = Env::call(
+        &worker,
+        "accord_record",
+        json!({"id": criterion_id, "history": true}),
+    )
+    .await;
+    let pinned = history["revisions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|revision| revision["rev"] == source["rev"])
+        .unwrap();
+    assert_eq!(pinned["data"]["text"], original["data"]["text"]);
+    let error = worker
+        .call(
+            "accord_complete_verification",
+            json!({"summary": "stale result"}),
+        )
+        .await
+        .expect_err("late correction prevents stale publication");
+    assert!(
+        error.message.contains("stale verification inputs"),
+        "{error:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn full_objective_through_tools_only() {
     let env = Env::new().await;
     let u = env.user().await;

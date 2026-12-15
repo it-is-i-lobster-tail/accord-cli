@@ -312,6 +312,33 @@ phases:
 - Conditions elsewhere in the plan (`human.when`, below) can test output
   fields.
 
+### Verification handoff pilot
+
+New verification jobs store a version 1 snapshot in
+`job.input.verification_handoff`. The verifier prompt prints that snapshot.
+Check-in returns the saved job input plus `verification_handoff_status`, which
+compares its revision with the current verification key. The snapshot pins the
+resolved verify phase ID, candidate revision and commit, environment key, and
+each active criterion's ID, revision, required flag and check level. Read
+criterion text from the check-in record at the matching ID and revision. An
+edited or removed criterion can leave the old text unavailable on check-in.
+For an edited criterion, call `accord_record` with `id` set to the source ID
+and `history: true`, then match the source revision in `revisions`.
+
+The existing verification key covers the candidate ID and commit, resolved
+verify phase, active criterion revisions, and environment. Changes to these
+dependencies retire the prior receipt and its phase approval. Partial evidence
+and title edits retain the same key. The snapshot supplements the existing job
+input. A running pre-pilot job continues with its original input. Skipped and
+custom phases still follow the plan's input rules. Objective text, answers
+and earlier phases' typed values remain live context outside this snapshot.
+
+In the two-criterion custom-phase regression fixture, compact job input grew
+from 460 to 1,067 bytes. The snapshot adds 607 bytes including its field name.
+Both criterion bodies resolve from current records at dispatch. The legacy
+job input alone held neither criterion's check level or required flag. These
+figures measure serialized job input only, excluding prompt and record bodies.
+
 ### Who a phase may talk to
 
 Agents do not talk to each other freely. A phase states which other phases
