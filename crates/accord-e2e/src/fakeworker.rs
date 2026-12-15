@@ -1383,18 +1383,18 @@ impl Worker {
                     }),
                 )
                 .await?;
-            self.must(
-                "accord_record_evidence",
-                json!({
-                    "criterion_id": id,
-                    "environment": "fake-linux (fresh worktree of the candidate)",
-                    "procedure": format!("cd <candidate worktree> && {cmdline}"),
-                    "result": res,
-                    "details": format!("exit status {code}; output: {}", tail_of(&out, 300)),
-                    "artifacts": [art],
-                }),
-            )
-            .await?;
+            let mut evidence = json!({
+                "criterion_id": id,
+                "procedure": format!("cd <candidate worktree> && {cmdline}"),
+                "command": cmdline,
+                "result": res,
+                "details": format!("exit status {code}; output: {}", tail_of(&out, 300)),
+                "artifacts": [art],
+            });
+            if code >= 0 {
+                evidence["exit_code"] = json!(code);
+            }
+            self.must("accord_record_evidence", evidence).await?;
             if res == "fail" && self.sc.open_findings {
                 self.must(
                     "accord_report_finding",

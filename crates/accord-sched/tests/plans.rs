@@ -626,3 +626,70 @@ async fn challenged_document_round_carries_the_previous_document_and_challenge()
     assert_eq!(out.data.round, 2);
     assert!(b.output_approved(out));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn integration_rejection_prompt_is_scoped_to_the_replacement() {
+    let fx = Fx::new();
+    let dir = tempfile::tempdir().unwrap();
+    install(
+        &fx,
+        dir.path(),
+        "version: 1
+name: tooled
+acceptance: none
+agents: {worker: {profile: claude}}
+phases:
+  - {id: implement, kind: implement, agent: worker}
+  - {id: assemble, kind: integrate, agent: worker, human: {approve: true}}
+",
+    );
+    play_all(&fx);
+    let obj = fx.create_plan("tooled");
+    let feedback = [
+        "preserve offline manifest XYZ",
+        "rebuild translation catalog ABC",
+    ];
+
+    for (idx, expected) in feedback.iter().enumerate() {
+        fx.step_until("integration awaiting approval", |fx| {
+            !fx.board(&obj).open_questions().is_empty()
+        })
+        .await;
+        let board = fx.board(&obj);
+        let candidate = &board.current_candidate().unwrap().rec.id;
+        let question = &board.open_questions()[0].rec.id;
+        let invocations = fx.calls_of(JobKind::Integrate);
+        let prompt = &invocations.last().unwrap().inv.prompt;
+        for (prior, text) in feedback.iter().enumerate() {
+            assert_eq!(prompt.contains(text), idx.checked_sub(1) == Some(prior));
+        }
+        fx.eng
+            .report(
+                &accord_core::Identity::User,
+                accord_core::ReportRequest {
+                    request_id: format!("reject-integration-{idx}"),
+                    objective_id: obj.clone(),
+                    changes: vec![ch_id(
+                        Op::QuestionAnswer,
+                        question,
+                        &accord_core::record::Answer {
+                            option_key: accord_board::OPT_REJECT.into(),
+                            text: (*expected).into(),
+                            ..Default::default()
+                        },
+                    )],
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        fx.step_until("replacement integrator invoked", |fx| {
+            fx.calls_of(JobKind::Integrate).len() > idx + 1
+        })
+        .await;
+        let invocations = fx.calls_of(JobKind::Integrate);
+        let retry = invocations.last().unwrap();
+        assert!(retry.inv.prompt.contains(candidate));
+        assert!(retry.inv.prompt.contains(expected));
+        assert!(!retry.inv.prompt.contains(feedback[1 - idx]));
+    }
+}

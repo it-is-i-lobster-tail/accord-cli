@@ -1110,9 +1110,15 @@ pub fn builtin_outputs(kind: PhaseKind) -> BuiltinOutputs {
                 ("result", FieldSpec::enumeration(&["pass", "fail"])),
                 (
                     "command",
-                    s().describe("The command that produced the evidence."),
+                    s().optional()
+                        .describe("Observed command, or null when unknown."),
                 ),
-                ("exit_code", FieldSpec::new(FieldType::Int)),
+                (
+                    "exit_code",
+                    FieldSpec::new(FieldType::Int)
+                        .optional()
+                        .describe("Observed exit code, or null when unknown."),
+                ),
             ]),
         },
     }

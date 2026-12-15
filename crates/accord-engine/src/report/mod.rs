@@ -379,9 +379,11 @@ pub(crate) fn report(inner: &Inner, who: &Identity, mut req: ReportRequest) -> R
                 let phase = b.plan_phase(accord_plan::PhaseKind::Verify)
                     .ok_or_else(|| Error::gate("missing verification phase"))?;
                 let key = b.verification_key(candidate).ok_or_else(|| Error::gate("missing verification inputs"))?;
+                let completion: accord_core::ops::VerifyComplete = req.changes[i].decode()?;
+                let result = b.verification_snapshot(candidate, completion.summary);
                 w.store_published(&phase.id, |published| {
                     published.service.insert(candidate.rec.id.clone(),
-                        serde_json::json!({"inputs": key, "request": req.request_id}));
+                        serde_json::json!({"inputs": key, "request": req.request_id, "result": result}));
                 })?;
             }
         }
