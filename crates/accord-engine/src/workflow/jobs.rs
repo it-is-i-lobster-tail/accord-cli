@@ -801,7 +801,7 @@ impl Wtx<'_, '_> {
                     });
                 }
                 TaskState::Approved if b.task_approved(t) && b.human_needed(phase) => {
-                    let subject = format!("{}:{}@{}", phase.id, t.rec.id, t.data.candidate_commit);
+                    let subject = Board::task_approval_subject(phase, t);
                     changed |=
                         self.ask_phase_approval(b, phase, &subject, vec![t.rec.id.clone()])?;
                 }
@@ -1065,22 +1065,13 @@ impl Wtx<'_, '_> {
         let Some(cc) = b.current_candidate() else {
             return Ok(Step::Wait);
         };
-        let mut lacking = Vec::new();
         let Some(inputs) = b.verification_key(cc) else {
             return Ok(Step::Wait);
         };
-        let mut needed = b.verification_receipt(cc).is_none();
-        for c in b.active_criteria() {
-            if b.evidence_for(&c.rec.id)
-                .iter()
-                .any(|e| b.evidence_current(e))
-            {
-                continue;
-            }
-            lacking.push(c.rec.id.clone());
-            needed |= c.data.required;
-        }
-        if !needed {
+        let criteria = b.verification_criteria(cc);
+        if b.verification_receipt(cc).is_some()
+            && !criteria.remaining.iter().any(|c| c.data.required)
+        {
             return Ok(Step::Wait);
         }
         let (_, od) = self.objective()?;
@@ -1099,7 +1090,7 @@ impl Wtx<'_, '_> {
             input: obj(vec![
                 ("candidate", to_value(&ref_of(&cc.rec))?),
                 ("commit", json!(cc.data.commit)),
-                ("criteria", json!(lacking)),
+                ("criteria", json!(criteria.remaining_ids())),
                 (
                     "criterion_revisions",
                     json!(

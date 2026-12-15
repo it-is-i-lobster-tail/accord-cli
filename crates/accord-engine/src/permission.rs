@@ -2,7 +2,7 @@
 //!
 //! * [`authenticate`] turns a bearer token into an [`Identity`]: the user
 //!   token, a current owner-issued MCP client credential, or an attempt token, which is valid
-//!   only while its attempt is `running`, its job `running` and its
+//!   only while this service owns its running attempt, its job is `running` and its
 //!   assignment `active`. Anything else is `unauthorized`.
 //! * [`allowed_ops_for`] is the op set the MCP layer filters tools by: for
 //!   the user every op the matrix grants the user; for a worker attempt
@@ -63,7 +63,7 @@ pub(crate) fn authenticate(inner: &Inner, bearer: Option<&str>) -> Result<Identi
         if !ids::token_matches(token, &at.token_hash) {
             return Err(Error::unauthorized("invalid or expired bearer token"));
         }
-        let ctx = validate_attempt(tx, &at.id)?;
+        let ctx = validate_attempt(tx, &at.id, &inner.instance)?;
         Ok(identity_of(&ctx))
     })
 }
@@ -106,11 +106,14 @@ fn identity_of(ctx: &AgentCtx) -> Identity {
     }
 }
 
-/// Loads an attempt and checks it may act: attempt running, job running,
-/// assignment active.
-fn validate_attempt(tx: &ReadTx<'_>, attempt_id: &str) -> Result<AgentCtx> {
+/// A restarted service can receive requests before recovery, or without
+/// running recovery at all. A persisted running state alone is insufficient.
+fn validate_attempt(tx: &ReadTx<'_>, attempt_id: &str, owner: &str) -> Result<AgentCtx> {
     let gone = || Error::unauthorized("invalid or expired bearer token");
     let attempt = tx.get_attempt(attempt_id).map_err(|_| gone())?;
+    if owner.is_empty() || attempt.owner != owner {
+        return Err(gone());
+    }
     if attempt.state != AttemptState::Running || attempt.token_hash.is_empty() {
         return Err(Error::unauthorized(format!(
             "attempt {} is {}",
@@ -140,7 +143,7 @@ fn validate_attempt(tx: &ReadTx<'_>, attempt_id: &str) -> Result<AgentCtx> {
 
 /// Re-validates an identity inside a transaction (the attempt may have ended
 /// since it authenticated). `None` for the user.
-pub(crate) fn resolve(tx: &ReadTx<'_>, who: &Identity) -> Result<Option<AgentCtx>> {
+pub(crate) fn resolve(tx: &ReadTx<'_>, who: &Identity, owner: &str) -> Result<Option<AgentCtx>> {
     match who {
         Identity::User | Identity::Client { .. } => Ok(None),
         Identity::Attempt {
@@ -150,7 +153,7 @@ pub(crate) fn resolve(tx: &ReadTx<'_>, who: &Identity) -> Result<Option<AgentCtx
             attempt_id,
             ..
         } => {
-            let ctx = validate_attempt(tx, attempt_id)?;
+            let ctx = validate_attempt(tx, attempt_id, owner)?;
             if &ctx.assignment.id != assignment_id
                 || &ctx.assignment.objective_id != objective_id
                 || &ctx.job.id != job_id

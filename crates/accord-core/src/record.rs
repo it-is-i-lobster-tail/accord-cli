@@ -1039,6 +1039,19 @@ pub struct Answer {
     pub value: Option<Value>,
 }
 
+/// Exact exception offered when correction rounds run out. The first
+/// finding triggered the question. The rest are earlier attempts to
+/// correct the same failures.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CorrectionScope {
+    /// Latest candidate at the time of the question, if any.
+    pub candidate: Option<Ref>,
+    /// Failed required criteria named by the initiating finding.
+    pub criteria: Vec<Ref>,
+    /// Blocking findings included in this decision.
+    pub findings: Vec<Ref>,
+}
+
 /// Escalates a material ambiguity to the user before dependent work.
 /// `blocks` lists the record IDs (tasks) whose work is blocked; empty means
 /// the whole objective waits.
@@ -1075,6 +1088,9 @@ pub struct Question {
     /// The user's answer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub answer: Option<Answer>,
+    /// Pinned exception for a correction-round question.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub correction: Option<CorrectionScope>,
     /// `interface_request` questions: the request, the proposed amendment
     /// and its outcome (see the engine's `InterfaceAsk`).
     #[serde(default, skip_serializing_if = "Option::is_none")]

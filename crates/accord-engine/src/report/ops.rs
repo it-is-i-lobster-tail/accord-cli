@@ -511,10 +511,11 @@ pub(crate) fn apply(w: &mut Wtx<'_, '_>, i: usize, ch: &Change) -> Result<()> {
             let d = validation::task_submit(t, &p, obs.as_ref())?;
             // Built-in `files`: what the candidate changes from its base.
             let files = match (w.eng.inspector(), d.base_commit.is_empty()) {
-                (Some(insp), false) => {
-                    let (_, od) = w.objective()?;
-                    w.authorize_repository()?;
-                    insp.changed_files(&od.repo_path, &d.base_commit, &d.candidate_commit)?
+                (Some(_), false) => {
+                    let repository = w.eng.repository(w.rtx(), &w.obj_id)?;
+                    crate::repository::pin(w.tx, &w.obj_id, &repository)?;
+                    w.git
+                        .changed_files(repository, &r, &d.base_commit, &d.candidate_commit)?
                 }
                 _ => None,
             };

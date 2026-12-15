@@ -541,10 +541,15 @@ fn revised_release_notes_require_fresh_acceptance_for_the_same_candidate() {
     let candidate = h.board().current_candidate().unwrap().clone();
     let original_notes = output_of(&h, "notes");
     let candidate_subject = format!("acceptance:{}@{}", candidate.rec.id, candidate.data.commit);
+    let requirements = h
+        .crit_ids()
+        .iter()
+        .map(|id| format!("+{id}@1"))
+        .collect::<String>();
     assert_eq!(
         first[0].data.subject_id,
         format!(
-            "{candidate_subject}+{}@{}",
+            "{candidate_subject}+{}@{}{requirements}",
             original_notes.rec.id, original_notes.data.submitted_rev
         )
     );
@@ -568,7 +573,7 @@ fn revised_release_notes_require_fresh_acceptance_for_the_same_candidate() {
     assert_eq!(
         next[0].data.subject_id,
         format!(
-            "{candidate_subject}+{}@{}",
+            "{candidate_subject}+{}@{}{requirements}",
             revised_notes.rec.id, revised_notes.data.submitted_rev
         )
     );
@@ -763,7 +768,13 @@ fn user_acceptance_uses_the_candidate_when_the_document_is_skipped() {
     assert!(board.output_for_phase("notes").is_none());
     assert_eq!(
         questions[0].data.subject_id,
-        format!("acceptance:{}@{}", candidate.rec.id, candidate.data.commit)
+        format!(
+            "acceptance:{}@{}+{}@1+{}@1",
+            candidate.rec.id,
+            candidate.data.commit,
+            h.crit_ids()[0],
+            h.crit_ids()[1]
+        )
     );
     h.answer(&questions[0].rec.id, answer_opt(accord_board::OPT_ACCEPT));
     assert_eq!(h.obj_state().0, ObjectiveState::Completed);

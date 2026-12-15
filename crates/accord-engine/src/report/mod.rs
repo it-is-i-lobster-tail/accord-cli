@@ -238,7 +238,12 @@ fn advisory_expected(op: Op) -> bool {
     )
 }
 
-pub(crate) fn report(inner: &Inner, who: &Identity, mut req: ReportRequest) -> Result<Receipt> {
+pub(crate) fn report(
+    inner: &Inner,
+    who: &Identity,
+    mut req: ReportRequest,
+    attempt_owner: &str,
+) -> Result<Receipt> {
     permission::check_write(who)?;
     if req.request_id.is_empty() {
         match who {
@@ -257,7 +262,7 @@ pub(crate) fn report(inner: &Inner, who: &Identity, mut req: ReportRequest) -> R
     let action = crate::effects::Action::Report(who.clone(), req.clone());
     inner.write_with_git(&req.objective_id,&action,|tx,git| {
         // 1. Authenticate.
-        let agent = permission::resolve(tx, who)?;
+        let agent = permission::resolve(tx, who, attempt_owner)?;
         if let Some(a) = &agent {
             if req.objective_id != a.assignment.objective_id {
                 return Err(Error::forbidden(format!(

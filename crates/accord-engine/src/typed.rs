@@ -25,7 +25,7 @@ use accord_core::ops::{FieldSupply, InterfaceRequest as RequestOp};
 use accord_core::record::{
     Escalation, Kind, Published, PublishedState, Question, QuestionOption, QuestionState,
 };
-use accord_core::{Error, EventType, JobKind, Result, WorkspaceRef};
+use accord_core::{Error, EventType, JobKind, Result, WorkspaceInspector, WorkspaceRef};
 use accord_plan::{
     AmendOutcome, DeferredCheck, FieldSpec, FieldType, InterfaceRequest, Problem, ResolvedPhase,
     ResolvedPlan, SelectionSource, TalkTarget, TalkWhen, deferred_checks, deferred_output_checks,
@@ -89,6 +89,53 @@ fn describe(req: &InterfaceRequest) -> String {
     }
 }
 
+/// Called outside the writer. Preserve the declaration order and field
+/// paths when mapping a single batch of commit results back to the report.
+pub(crate) fn inspect_checks(
+    inspector: &dyn WorkspaceInspector,
+    at: &WorkspaceRef,
+    checks: &[DeferredCheck],
+) -> Result<Vec<Problem>> {
+    let commits: Vec<_> = checks
+        .iter()
+        .filter_map(|check| match check {
+            DeferredCheck::CommitExists { commit, .. } => Some(commit.clone()),
+            _ => None,
+        })
+        .collect();
+    let mut found = if commits.is_empty() {
+        Vec::new()
+    } else {
+        inspector.commits_exist(&at.repo_path, &commits)?
+    }
+    .into_iter();
+    if found.len() != commits.len() {
+        return Err(Error::internal("incomplete batch of commit results"));
+    }
+    let mut problems = Vec::new();
+    for check in checks {
+        match check {
+            DeferredCheck::FileExists { path, file } => {
+                if inspector.file_exists(at, file)? == Some(false) {
+                    problems.push(Problem::new(
+                        path,
+                        format!("file {file:?} does not exist in your workspace"),
+                    ));
+                }
+            }
+            DeferredCheck::CommitExists { path, commit } => {
+                if found.next() == Some(Some(false)) {
+                    problems.push(Problem::new(
+                        path,
+                        format!("commit {commit} does not exist in the repository"),
+                    ));
+                }
+            }
+        }
+    }
+    Ok(problems)
+}
+
 impl Wtx<'_, '_> {
     /// The phase of the reporting agent's job.
     pub(crate) fn agent_phase(&self, b: &Board) -> Option<ResolvedPhase> {
@@ -116,37 +163,22 @@ impl Wtx<'_, '_> {
     /// Runs the repository checks `checks` (skipped when no inspector is
     /// configured or it cannot tell).
     pub(crate) fn run_deferred(&self, what: &str, checks: Vec<DeferredCheck>) -> Result<()> {
-        if checks.is_empty() {
+        if checks.is_empty() || self.eng.inspector().is_none() {
             return Ok(());
         }
-        let Some(insp) = self.eng.inspector() else {
+        let Some(at) = self.workspace_ref()? else {
             return Ok(());
         };
-        self.eng.repository(self.rtx(), &self.obj_id)?;
-        let (_, od) = self.objective()?;
-        let at = self.workspace_ref()?;
-        let mut problems = Vec::new();
-        for c in checks {
-            match c {
-                DeferredCheck::FileExists { path, file } => {
-                    let Some(at) = &at else { continue };
-                    if insp.file_exists(at, &file)? == Some(false) {
-                        problems.push(Problem::new(
-                            path,
-                            format!("file {file:?} does not exist in your workspace"),
-                        ));
-                    }
-                }
-                DeferredCheck::CommitExists { path, commit } => {
-                    if insp.commit_exists(&od.repo_path, &commit)? == Some(false) {
-                        problems.push(Problem::new(
-                            path,
-                            format!("commit {commit} does not exist in the repository"),
-                        ));
-                    }
-                }
-            }
-        }
+        let repository = self.eng.repository(self.rtx(), &self.obj_id)?;
+        let subject_rev = match self.tx.get_record(&at.subject_id) {
+            Ok(r) => Some(r.rev),
+            // Some jobs are scoped to a phase, not a record.
+            Err(accord_store::StoreError::NotFound(_)) => None,
+            Err(e) => return Err(e.into()),
+        };
+        let problems = self
+            .git
+            .check_references(repository, at, subject_rev, checks)?;
         if problems.is_empty() {
             Ok(())
         } else {

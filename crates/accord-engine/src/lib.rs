@@ -108,7 +108,7 @@ pub struct EngineOptions {
     pub config: Config,
     /// Build version (status, `service.started`).
     pub version: String,
-    /// Service instance ID (status, `service.started`).
+    /// Unique service start that owns this engine's attempts. Empty generates an ID.
     pub instance: String,
     /// The clock.
     pub clock: Arc<dyn Clock>,
@@ -223,7 +223,11 @@ impl Engine {
             store: o.store,
             cfg,
             version: o.version,
-            instance: o.instance,
+            instance: if o.instance.is_empty() {
+                accord_core::ids::new_instance_id()
+            } else {
+                o.instance
+            },
             clock: o.clock,
             user_token: o.user_token,
             inspector: RwLock::new(o.inspector),
@@ -262,6 +266,11 @@ impl Engine {
     /// The resolved service configuration.
     pub fn config(&self) -> &Config {
         &self.inner.cfg
+    }
+
+    /// The service instance that owns workers launched for this engine.
+    pub fn instance(&self) -> &str {
+        &self.inner.instance
     }
 
     /// The store.
@@ -340,14 +349,14 @@ impl Engine {
             Identity::User | Identity::Client { .. } => {
                 permission::allowed_ops_for(accord_core::Persona::User, None)
             }
-            Identity::Attempt {
-                persona, job_id, ..
-            } => {
+            Identity::Attempt { persona, .. } => {
                 let found = self
                     .inner
                     .store
                     .read(|tx| -> Result<_> {
-                        let j = tx.get_job(job_id)?;
+                        let j = permission::resolve(tx, who, self.instance())?
+                            .ok_or_else(|| Error::unauthorized("worker identity required"))?
+                            .job;
                         // A job outside any objective runs without a plan.
                         let plan = match tx.get_record(&j.objective_id) {
                             Ok(r) => {
@@ -378,7 +387,7 @@ impl Engine {
 
     /// The check-in protocol (see [`report`]).
     pub fn report(&self, who: &Identity, req: ReportRequest) -> Result<Receipt> {
-        report::report(&self.inner, who, req)
+        report::report(&self.inner, who, req, self.instance())
     }
 
     /// [`Engine::report`] on the blocking pool.
@@ -401,7 +410,8 @@ impl Engine {
             let attempt = tx.get_attempt(attempt_id)?;
             let job = tx.get_job(&attempt.job_id)?;
             let log = report::attempt_log(tx, attempt_id)?;
-            if attempt.state != accord_core::AttemptState::Running
+            if attempt.owner != self.instance()
+                || attempt.state != accord_core::AttemptState::Running
                 || job.state != accord_core::JobState::Running
                 || log.terminal.is_some()
                 || log.parked.is_some()
@@ -425,11 +435,34 @@ impl Engine {
         kinds: impl FnOnce(accord_core::JobKind) -> &'static [accord_core::record::Kind],
     ) -> Result<WorkerCheckin> {
         self.inner.store.read(|tx| {
-            let agent = permission::resolve(tx, who)?
+            let mut agent = permission::resolve(tx, who, self.instance())?
                 .ok_or_else(|| Error::unauthorized("worker check-in requires an attempt"))?;
             let objective = &agent.assignment.objective_id;
-            let records = tx.list_records(objective, kinds(agent.job.kind))?;
+            let mut records = tx.list_records(objective, kinds(agent.job.kind))?;
             let board = wtx::load_board(tx, &self.inner, objective, false)?;
+            if agent.job.kind == accord_core::JobKind::Verify {
+                // A running job may have reported more evidence since launch.
+                // Refresh just its work list, keeping the pinned handoff intact.
+                let candidate = board
+                    .current_candidate()
+                    .filter(|c| c.rec.id == agent.job.subject_id);
+                if let Some(candidate) = candidate
+                    && let Some(input) = agent.job.input.as_mut()
+                    && let Some(key) = input["verification_key"].as_str()
+                    && board.verification_key(candidate).as_deref() == Some(key)
+                {
+                    input["criteria"] =
+                        serde_json::json!(board.verification_criteria(candidate).remaining_ids());
+                }
+                records.retain(|record| {
+                    record.kind != accord_core::Kind::Evidence
+                        || candidate.is_some_and(|c| {
+                            board
+                                .evidence_by_id(&record.id)
+                                .is_some_and(|e| board.evidence_current_for(e, c))
+                        })
+                });
+            }
             let ops = permission::allowed_ops_in_plan(
                 board.plan(),
                 agent.assignment.persona,

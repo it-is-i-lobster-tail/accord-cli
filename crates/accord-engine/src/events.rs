@@ -66,7 +66,7 @@ pub(crate) fn events(inner: &Inner, who: &Identity, req: &EventsRequest) -> Resu
     permission::check_current(inner, who)?;
     inner.store.read(|tx| {
         permission::viewer_objective(tx, who, &req.objective_id)?;
-        let agent = permission::resolve(tx, who)?;
+        let agent = permission::resolve(tx, who, &inner.instance)?;
         let (consumer, scope) =
             permission::event_scope(agent.as_ref(), &req.consumer, &req.objective_id)?;
         // Viewers page with an explicit after position and never share writable cursors.
@@ -108,7 +108,7 @@ pub(crate) fn events(inner: &Inner, who: &Identity, req: &EventsRequest) -> Resu
 pub(crate) fn ack(inner: &Inner, who: &Identity, req: &AckRequest) -> Result<AckResponse> {
     permission::check_write(who)?;
     inner.store.write(|tx| {
-        let agent = permission::resolve(tx, who)?;
+        let agent = permission::resolve(tx, who, &inner.instance)?;
         let (consumer, scope) =
             permission::event_scope(agent.as_ref(), &req.consumer, &req.objective_id)?;
         if !scope.is_empty() {

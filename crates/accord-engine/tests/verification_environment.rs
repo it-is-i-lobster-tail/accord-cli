@@ -3,7 +3,7 @@
 mod common;
 
 use accord_core::record::ObjectiveState;
-use accord_core::{JobKind, Op};
+use accord_core::{JobKind, Kind, Op};
 use accord_engine::OutcomeKind;
 use common::{Harness, ch, job_input, verify_changes};
 
@@ -40,11 +40,37 @@ fn changed_setup_under_same_name_retires_running_verification() {
         job_input(&old)["environment"]
     );
     let claim = h.claim(&fresh.id);
-    let results = verify_changes(&fresh, &[]);
+    let mut results = verify_changes(&fresh, &[]);
     let done = results.last().unwrap().clone();
 
+    let start = h
+        .eng
+        .worker_checkin(&claim.who, |_| &[Kind::Evidence])
+        .unwrap();
+    assert_eq!(
+        job_input(&start.job)["criteria"],
+        job_input(&old)["criteria"]
+    );
+    assert!(
+        start.records.is_empty(),
+        "retired evidence must stay out of check-in"
+    );
     assert_ne!(h.obj_state().0, ObjectiveState::Completed);
     assert!(h.report_as(&claim.who, vec![done]).is_err());
+    h.report_as(&claim.who, vec![results.remove(0)]).unwrap();
+    let partial = h
+        .eng
+        .worker_checkin(&claim.who, |_| &[Kind::Evidence])
+        .unwrap();
+    assert_eq!(partial.records.len(), 1);
+    assert_eq!(
+        job_input(&partial.job)["criteria"],
+        serde_json::json!([h.crit_ids()[1]])
+    );
+    assert_eq!(
+        job_input(&partial.job)["verification_handoff"],
+        job_input(&fresh)["verification_handoff"]
+    );
     h.report_as(&claim.who, results).unwrap();
     h.finish(&claim, OutcomeKind::Succeeded, "", "");
     assert_eq!(h.obj_state().0, ObjectiveState::Completed);

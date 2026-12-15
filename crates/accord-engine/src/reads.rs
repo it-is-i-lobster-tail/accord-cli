@@ -21,7 +21,7 @@ use crate::{Inner, validation};
 pub(crate) fn snapshot(inner: &Inner, who: &Identity, req: SnapshotRequest) -> Result<Snapshot> {
     crate::permission::check_current(inner, who)?;
     inner.store.read(|tx| {
-        let agent = resolve(tx, who)?;
+        let agent = resolve(tx, who, &inner.instance)?;
         crate::permission::viewer_objective(tx, who, &req.objective_id)?;
         own_objective(agent.as_ref(), &req.objective_id)?;
         require_objective(tx, &req.objective_id)?;
@@ -38,7 +38,7 @@ pub(crate) fn snapshot(inner: &Inner, who: &Identity, req: SnapshotRequest) -> R
 pub(crate) fn view(inner: &Inner, who: &Identity, req: ViewRequest) -> Result<Value> {
     crate::permission::check_current(inner, who)?;
     inner.store.read(|tx| {
-        let agent = resolve(tx, who)?;
+        let agent = resolve(tx, who, &inner.instance)?;
         crate::permission::viewer_objective(tx, who, &req.objective_id)?;
         own_objective(agent.as_ref(), &req.objective_id)?;
         require_objective(tx, &req.objective_id)?;
@@ -50,7 +50,7 @@ pub(crate) fn view(inner: &Inner, who: &Identity, req: ViewRequest) -> Result<Va
 pub(crate) fn list_objectives(inner: &Inner, who: &Identity) -> Result<Vec<Record>> {
     crate::permission::check_current(inner, who)?;
     inner.store.read(|tx| {
-        let agent = resolve(tx, who)?;
+        let agent = resolve(tx, who, &inner.instance)?;
         if let Some(repo) = who.viewer().and_then(|v| v.repository()) {
             return Ok(tx.repository_objectives(repo)?);
         }
@@ -73,7 +73,7 @@ pub(crate) fn get_record(
 ) -> Result<RecordWithHistory> {
     crate::permission::check_current(inner, who)?;
     inner.store.read(|tx| {
-        let agent = resolve(tx, who)?;
+        let agent = resolve(tx, who, &inner.instance)?;
         let record = tx.get_record(&req.id)?;
         crate::permission::viewer_objective(tx, who, &record.objective_id)?;
         own_objective(agent.as_ref(), &record.objective_id)?;
@@ -89,7 +89,7 @@ pub(crate) fn get_record(
 pub(crate) fn activity(inner: &Inner, who: &Identity, objective_id: &str) -> Result<Activity> {
     crate::permission::check_current(inner, who)?;
     inner.store.read(|tx| {
-        let agent = resolve(tx, who)?;
+        let agent = resolve(tx, who, &inner.instance)?;
         crate::permission::viewer_objective(tx, who, objective_id)?;
         own_objective(agent.as_ref(), objective_id)?;
         require_objective(tx, objective_id)?;
@@ -112,7 +112,9 @@ pub(crate) fn put_artifact(
     req: PutArtifactRequest,
 ) -> Result<ArtifactRef> {
     crate::permission::check_write(who)?;
-    inner.store.read(|tx| resolve(tx, who).map(|_| ()))?;
+    inner
+        .store
+        .read(|tx| resolve(tx, who, &inner.instance).map(|_| ()))?;
     if validation::blank(&req.name) {
         return Err(Error::invalid("artifact name is required"));
     }
@@ -121,7 +123,7 @@ pub(crate) fn put_artifact(
         .artifacts()
         .put(&req.name, &req.media_type, &req.content)?;
     inner.store.write(|tx| -> Result<()> {
-        resolve(tx, who)?;
+        resolve(tx, who, &inner.instance)?;
         tx.put_artifact_meta(&artifact)?;
         if let Some(obj) = who.objective_id() {
             tx.set_meta(&upload_key(obj, &artifact.sha256), "1")?;
@@ -158,7 +160,7 @@ pub(crate) fn require_artifact(
 pub(crate) fn get_artifact(inner: &Inner, who: &Identity, sha256: &str) -> Result<Vec<u8>> {
     crate::permission::check_current(inner, who)?;
     inner.store.read(|tx| -> Result<()> {
-        resolve(tx, who)?;
+        resolve(tx, who, &inner.instance)?;
         if let Some(repo) = who.viewer().and_then(|v| v.repository()) {
             if tx.artifact_in_repository(repo, sha256)? {
                 return Ok(());
@@ -197,7 +199,7 @@ pub(crate) fn status(inner: &Inner, who: &Identity) -> Result<Status> {
         (st.scheduler_on, st.running_jobs) = f();
     }
     inner.store.read(|tx| -> Result<()> {
-        resolve(tx, who)?;
+        resolve(tx, who, &inner.instance)?;
         st.queued_jobs = tx.count_jobs(Some(JobState::Queued))?;
         if info.is_none() {
             st.running_jobs = tx.count_jobs(Some(JobState::Running))?;

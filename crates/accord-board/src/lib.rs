@@ -44,6 +44,7 @@ pub use board::{
     State, Task,
 };
 pub use comms::{InboxItem, TicketView, consultation_answer, inbox_rank, question_answer};
+pub use currency::VerificationCriteria;
 pub use interface::{
     InterfaceAsk, OPT_ADD, OPT_ADD_AND_SAVE, OPT_ANSWER, OPT_DECLINE, PlanFileChange,
 };
