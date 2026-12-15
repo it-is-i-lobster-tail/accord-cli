@@ -826,6 +826,68 @@ fn add_for_this_objective_runs_a_supply_job_without_reopening() {
 }
 
 #[test]
+fn pending_field_survives_difficulty_change_and_restart() {
+    let (mut h, job) = ask_setup("pending_field_replan", None);
+    let qid = raise(&mut h, &job);
+    h.answer(&qid, answer_key("add"));
+    h.user(vec![ch_id(
+        Op::ObjectiveSetPlan,
+        &h.obj,
+        &json!({"difficulty": "large"}),
+    )])
+    .unwrap();
+    h.reopen();
+    let jobs = h.queued();
+    assert_eq!(jobs.len(), 1);
+    assert_eq!(jobs[0].kind, JobKind::Supply);
+    h.run_job(&jobs[0]).unwrap();
+    let b = h.board();
+    let notes = b.plan().unwrap().phase_by_id("notes").unwrap();
+    assert_eq!(
+        b.job_inputs(Some(notes), false).value["threats"]["api_url"],
+        "https://example.com/x"
+    );
+}
+
+#[test]
+fn pending_field_without_source_returns_to_user() {
+    check_removed_source(false);
+    check_removed_source(true);
+}
+
+fn check_removed_source(reopen_supplier: bool) {
+    let (mut h, job) = ask_setup("pending_field_source_removed", None);
+    let qid = raise(&mut h, &job);
+    if reopen_supplier {
+        reopen_threats(&mut h);
+    }
+    h.answer(&qid, answer_key("add"));
+    typed_plan(
+        &mut h,
+        "replacement",
+        &format!("{NOTES}{IMPLEMENT}{VERIFY}"),
+    );
+    h.user(vec![ch_id(
+        Op::ObjectiveSetPlan,
+        &h.obj,
+        &json!({"plan": "replacement"}),
+    )])
+    .unwrap();
+    h.reopen();
+    let qs = interface_questions(&h);
+    assert_eq!(qs[0].state, QuestionState::Open);
+    assert!(qs[0].data.context.contains("threats"));
+    assert!(h.queued().iter().all(|j| j.kind != JobKind::Supply));
+    h.answer(&qid, answer_key("decline"));
+    assert_eq!(interface_questions(&h)[0].state, QuestionState::Answered);
+    assert!(h.queued().iter().any(|j| phase_of(j) == "notes"));
+    if !reopen_supplier {
+        h.run_all();
+        assert_eq!(h.obj_state().0, ObjectiveState::Completed);
+    }
+}
+
+#[test]
 fn supply_is_validated_against_the_field() {
     let (mut h, j) = ask_setup("typed_supply_invalid", None);
     let qid = raise(&mut h, &j);
@@ -1014,10 +1076,7 @@ fn a_phase_cannot_ask_itself() {
     assert!(interface_questions(&h).is_empty());
 }
 
-#[test]
-fn unfinished_supplier_publishes_the_field_as_a_required_output() {
-    let (mut h, j) = ask_setup("typed_unfinished", None);
-    let qid = raise(&mut h, &j);
+fn reopen_threats(h: &mut Harness) {
     // Before the user answers, a blocking finding reopens threats.
     let f = accord_core::ops::FindingOpen {
         title: "threat model misses the API".into(),
@@ -1029,7 +1088,20 @@ fn unfinished_supplier_publishes_the_field_as_a_required_output() {
         phase: "threats".into(),
     };
     h.must_user(vec![ch(Op::FindingOpen, &f)]);
+}
+
+#[test]
+fn unfinished_supplier_publishes_the_field_as_a_required_output() {
+    let (mut h, j) = ask_setup("typed_unfinished", None);
+    let qid = raise(&mut h, &j);
+    reopen_threats(&mut h);
     h.answer(&qid, answer_key("add"));
+    h.must_user(vec![ch_id(
+        Op::ObjectiveSetPlan,
+        &h.obj,
+        &json!({"difficulty": "large"}),
+    )]);
+    h.reopen();
     // No supply job: threats runs again and must publish api_url.
     assert!(kinds_of(&h).iter().all(|k| *k != JobKind::Supply));
     let plan = h.board().plan().cloned().expect("plan");

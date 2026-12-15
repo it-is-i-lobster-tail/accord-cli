@@ -293,8 +293,36 @@ impl Wtx<'_, '_> {
         let Some(plan) = b.plan().cloned() else {
             return self.selection_step(b);
         };
+        // Older objectives can have an accepted request whose declaration
+        // was lost on re-plan. Reconcile it before computing runnable jobs.
+        let fields = crate::typed::pending_fields(b);
+        if fields.iter().any(|(_, ask)| {
+            ask.field_target().is_some_and(|(from, name)| {
+                plan.phase_by_id(from)
+                    .and_then(|p| p.published_field(name))
+                    .is_none()
+            })
+        }) {
+            let mut repaired = plan.clone();
+            self.preserve_pending_fields(b, &mut repaired, COORDINATOR)?;
+            if repaired != plan {
+                let commit = &b
+                    .objective_data()
+                    .plan
+                    .as_ref()
+                    .expect("resolved plan")
+                    .config_commit;
+                self.apply_plan(
+                    &repaired,
+                    commit,
+                    "restored pending field requests",
+                    COORDINATOR,
+                )?;
+            }
+            return Ok(true);
+        }
         // Supply jobs owed to interface requests run whatever phase is open.
-        let mut wants: Vec<Want> = self.supply_wants(b, &plan)?;
+        let mut wants: Vec<Want> = self.supply_wants(&fields, &plan)?;
         wants.extend(self.comms_wants(b, &plan)?);
         let last_code = plan.last_code_phase().map(|p| p.id.clone());
         for phase in &plan.phases {
@@ -329,9 +357,13 @@ impl Wtx<'_, '_> {
     /// that had already finished, until the field is supplied. It runs on
     /// the phase author's assignment (its session), in a read-only
     /// checkout.
-    fn supply_wants(&self, b: &Board, plan: &ResolvedPlan) -> Result<Vec<Want>> {
+    fn supply_wants(
+        &self,
+        owed: &[(String, accord_board::InterfaceAsk)],
+        plan: &ResolvedPlan,
+    ) -> Result<Vec<Want>> {
         let mut out = Vec::new();
-        for (qid, ask) in crate::typed::owed_supplies(b) {
+        for (qid, ask) in owed.iter().filter(|(_, a)| a.supply_pending()) {
             let Some((from, name)) = ask.field_target() else {
                 continue;
             };
