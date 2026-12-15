@@ -31,6 +31,8 @@ pub struct State {
     pub attempts: Vec<Attempt>,
     /// The event seq the snapshot corresponds to.
     pub cursor: i64,
+    /// Configuration of the objective's selected verification environment.
+    pub verification_env: accord_core::config::VerificationEnv,
     /// Resolved limits (for showing rounds x/y).
     pub limits: Limits,
     /// The objective's resolved plan; `None` while the plan is being
@@ -137,6 +139,7 @@ pub struct Board {
     /// Job ID → indexes into `attempts`, ordered by attempt number.
     pub(crate) attempts_by: HashMap<String, Vec<usize>>,
     pub(crate) cursor: i64,
+    pub(crate) verification_env_key: String,
     pub(crate) limits: Limits,
     pub(crate) plan: Option<ResolvedPlan>,
 }
@@ -188,6 +191,11 @@ macro_rules! push {
 }
 
 impl Board {
+    /// Fingerprint of the selected environment name and configuration.
+    pub fn verification_env_key(&self) -> &str {
+        &self.verification_env_key
+    }
+
     /// Validates and decodes the snapshot.
     ///
     /// Fails (with an `internal` error) if the objective record is missing or
@@ -203,6 +211,7 @@ impl Board {
             jobs,
             attempts,
             cursor,
+            verification_env,
             limits,
             plan,
         } = s;
@@ -213,7 +222,13 @@ impl Board {
             )));
         }
         let (obj, obj_state) = decode::<model::Objective>(&o)?;
+        let environment = accord_core::config::verification_env_name(obj.overrides.as_ref());
+        let verification_env_key = accord_core::ids::sha256_hex(
+            serde_json::to_vec(&(environment, verification_env))
+                .map_err(|e| load_error(e.to_string()))?,
+        );
         let mut b = Board {
+            verification_env_key,
             objective: o,
             obj,
             obj_state,

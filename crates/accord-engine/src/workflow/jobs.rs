@@ -1040,6 +1040,7 @@ impl Wtx<'_, '_> {
                     ),
                 ),
                 ("verification_key", json!(inputs)),
+                ("environment_key", json!(b.verification_env_key())),
                 ("environment", json!(env)),
             ]),
         });
@@ -1084,8 +1085,21 @@ impl Wtx<'_, '_> {
     fn reconcile(&mut self, b: &Board, wants: Vec<Want>) -> Result<bool> {
         let cfg = self.config()?;
         // Cancel unwanted queued jobs first so a replacement can take their place.
-        let jobs = self.tx.list_jobs(&self.obj_id)?;
-        for j in &jobs {
+        let mut jobs = self.tx.list_jobs(&self.obj_id)?;
+        for j in &mut jobs {
+            if j.kind == JobKind::Verify
+                && j.state == JobState::Running
+                && j.input.as_ref().and_then(|i| i["environment_key"].as_str())
+                    != Some(b.verification_env_key())
+            {
+                self.set_job_state(
+                    j.clone(),
+                    JobState::Cancelled,
+                    "verification environment superseded",
+                )?;
+                j.state = JobState::Cancelled;
+                continue;
+            }
             // A user may reopen a task while its reviewer is still running.
             // Revoke the stale claim before it can block the replacement.
             if j.state == JobState::Running
