@@ -25,7 +25,9 @@ use accord_core::record::{
     BaselineState, CandidateState, Escalation, FindingState, OutputState, PlanState, Question,
     QuestionState, Ref, Route, Task as TaskData, TaskCommit, TaskState, Verdict,
 };
-use accord_core::{AssignmentState, EventType, Job, JobKind, JobState, Persona, Result, ids};
+use accord_core::{
+    AssignmentState, AttemptState, EventType, Job, JobKind, JobState, Persona, Result, ids,
+};
 use accord_plan::{PhaseKind, ResolvedPhase, ResolvedPlan};
 use serde_json::{Map, Value, json};
 use time::OffsetDateTime;
@@ -1119,6 +1121,17 @@ impl Wtx<'_, '_> {
                 continue;
             }
             if let Ok(mut j) = self.tx.get_job_by_dedupe_key(&wt.key) {
+                // Cancellation revokes publication immediately. Leave the job and its
+                // workspace assigned to the old attempt until finish_attempt settles it.
+                if j.state == JobState::Cancelled
+                    && self
+                        .tx
+                        .list_attempts_by_job(&j.id)?
+                        .iter()
+                        .any(|a| matches!(a.state, AttemptState::Running | AttemptState::Uncertain))
+                {
+                    continue;
+                }
                 if matches!(j.state, JobState::Queued | JobState::Cancelled)
                     && crate::plan::is_checker(j.kind)
                     && let Some(role) =
