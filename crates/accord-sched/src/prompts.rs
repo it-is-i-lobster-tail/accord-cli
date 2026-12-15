@@ -392,7 +392,7 @@ impl P {
                 self.line(format!("Summary: {}\n", o.data.summary.trim()));
             }
             self.line(&o.data.body);
-            if let Some(d) = &o.data.data {
+            if let Some(d) = &o.data.custom_data() {
                 let s = serde_json::to_string_pretty(d).unwrap_or_default();
                 self.line(format!("\nStructured data (JSON):\n```json\n{s}\n```"));
             }
@@ -1455,7 +1455,7 @@ fn custom_check(jc: &JobContext<'_>) -> String {
         b.line(format!("Summary: {}\n", o.data.summary.trim()));
     }
     b.line(&o.data.body);
-    if let Some(d) = &o.data.data {
+    if let Some(d) = &o.data.custom_data() {
         let s = serde_json::to_string_pretty(d).unwrap_or_default();
         b.line(format!("\nStructured data (JSON):\n```json\n{s}\n```"));
     }

@@ -340,7 +340,7 @@ pub struct PlanDecision {
 /// `plan.propose`: requires a current approved baseline and no approved
 /// current plan; every active required criterion covered; deps acyclic and
 /// within the plan. Earlier tasks with the same key and content are carried
-/// over; the other live non-corrective tasks are cancelled.
+/// over; the other live non-corrective planning tasks are cancelled.
 pub fn plan_propose(b: &Board, p: &PlanPropose) -> Result<PlanDecision> {
     let ab = b.approved_baseline();
     if ab.is_none() && b.binds_baseline() {
@@ -420,14 +420,14 @@ pub fn plan_propose(b: &Board, p: &PlanPropose) -> Result<PlanDecision> {
         }
     }
     let round = b.latest_plan().map_or(1, |lp| lp.data.round + 1);
-    // Carry-over candidates: the newest live non-corrective task per planner key.
+    let mut used_keys: BTreeSet<String> = b.tasks().iter().map(|t| t.rec.key.clone()).collect();
+    let planning_tasks: Vec<_> = b
+        .work_tasks()
+        .into_iter()
+        .filter(|t| t.data.corrects_finding.is_empty())
+        .collect();
     let mut existing: HashMap<String, &accord_board::Task> = HashMap::new();
-    let mut used_keys: BTreeSet<String> = BTreeSet::new();
-    for t in b.tasks() {
-        used_keys.insert(t.rec.key.clone());
-        if t.state == TaskState::Cancelled || !t.data.corrects_finding.is_empty() {
-            continue;
-        }
+    for &t in &planning_tasks {
         existing.insert(plan_key(&t.rec.key).to_owned(), t);
     }
     let mut id_by_key: HashMap<String, String> = HashMap::new();
@@ -483,10 +483,9 @@ pub fn plan_propose(b: &Board, p: &PlanPropose) -> Result<PlanDecision> {
             },
         ));
     }
-    let cancel = b
-        .live_tasks()
+    let cancel = planning_tasks
         .into_iter()
-        .filter(|t| t.data.corrects_finding.is_empty() && !kept.contains(&t.rec.id))
+        .filter(|t| !kept.contains(&t.rec.id))
         .map(|t| t.rec.id.clone())
         .collect();
     Ok(PlanDecision {
@@ -563,21 +562,6 @@ fn tester_candidate<'b>(b: &'b Board, who: Caller<'_>) -> Result<&'b accord_boar
         )));
     }
     Ok(c)
-}
-
-/// Whether evidence is for the current revision of an active criterion and
-/// for `cand` (ID and commit).
-fn evidence_current_on(
-    b: &Board,
-    e: &accord_board::Evidence,
-    cand: &accord_board::Candidate,
-) -> bool {
-    b.criterion_by_id(&e.data.criterion.id).is_some_and(|c| {
-        c.state == CriterionState::Active
-            && c.rec.rev == e.data.criterion.rev
-            && e.data.candidate_id == cand.rec.id
-            && e.data.candidate_commit == cand.data.commit
-    })
 }
 
 /// `approval.submit`: target at its current rev, the right judge for the
@@ -1060,16 +1044,19 @@ pub fn evidence_record(b: &Board, who: Caller<'_>, p: &EvidenceRecord) -> Result
         )));
     }
     permission::check_tester(who.assignment, &cand.rec.id)?;
-    let environment = if p.environment.is_empty() {
-        cand.data.environment.clone()
-    } else {
-        p.environment.clone()
-    };
+    let environment =
+        accord_core::config::verification_env_name(b.objective_data().overrides.as_ref());
+    if !p.environment.is_empty() && p.environment != environment {
+        return Err(Error::gate(format!(
+            "evidence must use the assigned environment {environment}"
+        )));
+    }
     Ok(Evidence {
         criterion: c.rec.to_ref(),
         candidate_id: cand.rec.id.clone(),
         candidate_commit: cand.data.commit.clone(),
-        environment,
+        environment: environment.to_owned(),
+        environment_key: b.verification_env_key().to_owned(),
         procedure: p.procedure.clone(),
         result: p.result,
         details: p.details.clone(),
@@ -1092,7 +1079,7 @@ pub fn verify_complete(b: &Board, who: Caller<'_>, created: &[String]) -> Result
     for e in b
         .evidence()
         .iter()
-        .filter(|e| mine(&e.rec.id) && evidence_current_on(b, e, cand))
+        .filter(|e| mine(&e.rec.id) && b.evidence_current_for(e, cand))
     {
         evidenced.insert(&e.data.criterion.id);
     }
@@ -1111,7 +1098,7 @@ pub fn verify_complete(b: &Board, who: Caller<'_>, created: &[String]) -> Result
         let earlier = b
             .evidence_for(&c.rec.id)
             .iter()
-            .any(|e| !mine(&e.rec.id) && evidence_current_on(b, e, cand));
+            .any(|e| !mine(&e.rec.id) && b.evidence_current_for(e, cand));
         if earlier || wide || explained.contains(c.rec.id.as_str()) {
             continue;
         }

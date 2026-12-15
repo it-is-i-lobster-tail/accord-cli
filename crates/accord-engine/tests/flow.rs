@@ -108,6 +108,79 @@ fn happy_path() {
 }
 
 #[test]
+fn large_task_batches_queue_once_when_ready() {
+    fn check<const N: usize>() {
+        let mut h = Harness::new(&format!("large_task_batch_{N}"));
+        h.plan_fn = Some(|h| {
+            let criteria = h.crit_ids();
+            (0..=N)
+                .map(|i| PlanTask {
+                    key: format!("task-{i}"),
+                    title: format!("Task {i}"),
+                    description: "d".into(),
+                    criteria: criteria.clone(),
+                    deps: if i == N {
+                        vec!["task-0".into()]
+                    } else {
+                        vec![]
+                    },
+                    tests: "go test".into(),
+                })
+                .collect()
+        });
+        h.create(vec![]);
+        let check = h.run_until(JobKind::PlanCheck);
+        h.run_job(&check).unwrap();
+        let b = h.board();
+        let tasks = b.tasks();
+        let dependent = tasks
+            .iter()
+            .find(|t| t.rec.key == format!("task-{N}"))
+            .unwrap();
+        assert_eq!(dependent.state, TaskState::Pending);
+        let jobs = h.queued();
+        assert_eq!(jobs.len(), N);
+        for task in tasks.iter().filter(|t| t.rec.id != dependent.rec.id) {
+            assert_eq!(task.state, TaskState::Implementing);
+            assert_eq!(
+                jobs.iter()
+                    .filter(|j| j.kind == JobKind::Implement && j.subject_id == task.rec.id)
+                    .count(),
+                1
+            );
+        }
+        let root = jobs
+            .iter()
+            .find(|j| j.subject_id == dependent.data.deps[0])
+            .unwrap();
+        h.run_job(root).unwrap();
+        let review = h
+            .queued()
+            .into_iter()
+            .find(|j| j.kind == JobKind::Review && j.subject_id == root.subject_id)
+            .unwrap();
+        h.run_job(&review).unwrap();
+        assert_eq!(
+            h.queued()
+                .iter()
+                .filter(|j| j.kind == JobKind::Implement && j.subject_id == dependent.rec.id)
+                .count(),
+            1
+        );
+        assert_eq!(
+            h.jobs_in(None)
+                .iter()
+                .filter(|j| j.kind == JobKind::Implement)
+                .count(),
+            N + 1
+        );
+    }
+    check::<65>();
+    check::<100>();
+    check::<150>();
+}
+
+#[test]
 fn overview_at_stages() {
     let mut h = Harness::new("overview_at_stages");
     h.create(vec![]);

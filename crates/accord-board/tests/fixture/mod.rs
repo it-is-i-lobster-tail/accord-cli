@@ -176,6 +176,7 @@ impl Fx {
             jobs: self.jobs.clone(),
             attempts: self.attempts.clone(),
             cursor: 42,
+            verification_env: Default::default(),
             limits: Config::default().limits,
             plan: Some(accord_board::builtin_default_plan().unwrap_or_else(|e| panic!("{e}"))),
         }
@@ -446,6 +447,7 @@ impl Fx {
                 candidate_id: cand.into(),
                 candidate_commit: c.commit,
                 environment: "default".into(),
+                environment_key: self.board().verification_env_key().into(),
                 procedure: "run the export".into(),
                 result,
                 details: format!("details of {id}"),
