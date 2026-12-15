@@ -353,7 +353,7 @@ pub(crate) fn apply(w: &mut Wtx<'_, '_>, i: usize, ch: &Change) -> Result<()> {
                     }
                 }
             }
-            // Engine obligation: earlier tasks not carried over are cancelled.
+            // Cancel only the earlier planning tasks that were not carried over.
             for id in &d.cancel {
                 w.set_state(id, TaskState::Cancelled.as_str(), COORDINATOR)?;
             }

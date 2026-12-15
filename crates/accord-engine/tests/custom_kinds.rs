@@ -386,6 +386,75 @@ fn changes_phase_after_implement_is_merged_and_verified() {
 }
 
 #[test]
+fn changes_phase_before_breakdown_keeps_its_approved_commit() {
+    let mut h = Harness::new("changes_before_breakdown");
+    let breakdown =
+        "  - {id: breakdown, kind: breakdown, agent: architect, check: {agent: checker}}\n";
+    h.add_plan(
+        "early-docs",
+        &plan(
+            "early-docs",
+            "evidence",
+            &format!("{DOCS}{breakdown}{IMPLEMENT}{VERIFY}"),
+        ),
+    );
+    h.plan_fn = Some(|h| {
+        let board = h.board();
+        let docs = board.phase_tasks("docs")[0];
+        vec![
+            accord_core::ops::PlanTask {
+                key: docs.rec.key.clone(),
+                title: docs.data.title.clone(),
+                description: docs.data.description.clone(),
+                criteria: docs.data.criteria.clone(),
+                deps: docs.data.deps.clone(),
+                tests: docs.data.tests.clone(),
+            },
+            accord_core::ops::PlanTask {
+                key: "export".into(),
+                title: "Implement export".into(),
+                description: "write it".into(),
+                criteria: h.crit_ids(),
+                deps: Vec::new(),
+                tests: "go test".into(),
+            },
+        ]
+    });
+    h.create_with(vec![], Some("early-docs"), None, None)
+        .expect("create");
+    h.run_until(JobKind::Plan);
+    let before = h.board();
+    let docs = before.phase_tasks("docs")[0];
+    assert_eq!(docs.state, TaskState::Approved);
+    assert!(!docs.data.candidate_commit.is_empty());
+    h.run_all();
+    assert_eq!(h.obj_state().0, ObjectiveState::Completed);
+    let b = h.board();
+    let after = b.phase_tasks("docs");
+    assert_eq!(after.len(), 1);
+    assert_eq!(after[0].rec.id, docs.rec.id);
+    assert_eq!(after[0].state, TaskState::Approved);
+    assert_eq!(after[0].data.candidate_commit, docs.data.candidate_commit);
+    assert_eq!(b.work_tasks().len(), 2);
+    assert!(b.work_tasks().iter().any(|t| t.rec.key == "phase-docs~r1"));
+    assert_eq!(
+        h.jobs_in(None)
+            .iter()
+            .filter(|j| j.kind == JobKind::Implement && j.subject_id == docs.rec.id)
+            .count(),
+        1
+    );
+    assert!(
+        b.current_candidate()
+            .expect("candidate")
+            .data
+            .tasks
+            .iter()
+            .any(|t| t.task_id == docs.rec.id && t.commit == docs.data.candidate_commit)
+    );
+}
+
+#[test]
 fn changes_phase_standing_alone_builds_the_candidate() {
     let mut h = Harness::new("changes_phase_standing_alone");
     h.add_plan(
