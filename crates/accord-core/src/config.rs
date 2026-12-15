@@ -437,21 +437,24 @@ fn ensure_dir(dir: &Path) -> Result<()> {
 /// Writes `b` to `path` atomically: a 0600 temporary file in the same
 /// directory, synced, then renamed over `path`.
 pub fn write_file_atomic(path: &Path, b: &[u8]) -> Result<()> {
+    write_file_atomic_with(path, |file| file.write_all(b))
+}
+
+fn write_file_atomic_with(
+    path: &Path,
+    write: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>,
+) -> Result<()> {
     let dir = path
         .parent()
         .filter(|d| !d.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
-    let name = path
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
     let ctx = |e: std::io::Error| io_err(&path.display().to_string(), e);
     // tempfile creates the file with mode 0600 on Unix.
     let mut tmp = tempfile::Builder::new()
-        .prefix(&format!(".{name}.tmp"))
+        .prefix(".accord.tmp")
         .tempfile_in(dir)
         .map_err(ctx)?;
-    tmp.write_all(b).map_err(ctx)?;
+    write(tmp.as_file_mut()).map_err(ctx)?;
     tmp.as_file().sync_all().map_err(ctx)?;
     tmp.persist(path).map_err(|e| ctx(e.error))?;
     Ok(())
@@ -746,5 +749,24 @@ pub fn verification_env_name(ov: Option<&ConfigOverrides>) -> &str {
     match ov {
         Some(ov) if !ov.verification_env.is_empty() => &ov.verification_env,
         _ => DEFAULT_VERIFICATION_ENV,
+    }
+}
+
+#[cfg(test)]
+mod atomic_write_tests {
+    use super::*;
+
+    #[test]
+    fn failed_write_preserves_destination() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("artifact");
+        std::fs::write(&path, b"previous").unwrap();
+        let result = write_file_atomic_with(&path, |file| {
+            file.write_all(b"partial")?;
+            Err(std::io::Error::other("simulated write failure"))
+        });
+        assert!(result.is_err());
+        assert_eq!(std::fs::read(path).unwrap(), b"previous");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 }
