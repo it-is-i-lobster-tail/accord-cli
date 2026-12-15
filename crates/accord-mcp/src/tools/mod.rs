@@ -364,7 +364,7 @@ impl EngineBackend {
 
     fn allowed(&self, who: &Identity) -> Vec<Op> {
         match who {
-            Identity::User => self.user_ops.clone(),
+            Identity::User | Identity::Client { .. } => self.user_ops.clone(),
             Identity::Attempt { attempt_id, .. } => {
                 let cached = self
                     .kinds
@@ -576,7 +576,7 @@ fn replay_with_original_pins(
         let made = first.records.iter().find(|r| r.id == c.id)?;
         pinned.push((i, made.rev));
     }
-    let actor = ctx.who.actor().to_string();
+    let actor = ctx.who.receipt_actor();
     let combos = PIN_SEARCH.checked_pow(u32::try_from(pinned.len()).ok()?)?;
     for n in 0..combos.min(MAX_PIN_COMBOS) {
         let mut k = n;

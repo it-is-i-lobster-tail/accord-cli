@@ -856,7 +856,7 @@ fn reads_never_write() {
         let _ = h.eng.activity(&who, &h.obj);
         let _ = h.eng.status(&who);
         let consumer = match &who {
-            Identity::User => "reader".to_string(),
+            Identity::User | Identity::Client { .. } => "reader".to_string(),
             Identity::Attempt { assignment_id, .. } => assignment_id.clone(),
         };
         let _ = h.eng.events(
@@ -895,4 +895,29 @@ fn reads_never_write() {
             .is_none(),
         "events created a cursor"
     );
+}
+
+#[test]
+fn client_report_audit_preserves_user_receipt_replay() {
+    let mut h = Harness::new("client_report_audit");
+    h.create(vec![]);
+    let token = accord_core::client_token::issue(h.dir.path(), "writer").unwrap();
+    let client = h.eng.authenticate(Some(&token)).unwrap();
+    let changes = vec![nb_finding("audit")];
+    let legacy = agent_report(&mut h, &Identity::User, "legacy", changes.clone()).unwrap();
+    let replay = agent_report(&mut h, &client, "legacy", changes.clone()).unwrap();
+    assert!(replay.replayed);
+    assert_eq!(legacy.last_seq, replay.last_seq);
+    let report = agent_report(&mut h, &client, "named", changes).unwrap();
+    let (events, _) = h
+        .store
+        .read(|tx| tx.events_after(&h.obj, report.first_seq - 1, 0))
+        .unwrap();
+    let event = events.iter().find(|e| e.seq == report.last_seq).unwrap();
+    assert_eq!(event.actor, "user:client:writer");
+    assert_eq!(
+        event.actor.parse::<accord_core::Actor>().unwrap(),
+        client.actor()
+    );
+    assert!(!serde_json::to_string(&events).unwrap().contains(&token));
 }

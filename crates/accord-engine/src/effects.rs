@@ -39,6 +39,16 @@ enum Output {
 }
 
 impl Work {
+    // Pre-audit journals cannot identify the original credential. Keep that
+    // attribution unknown when revalidating a completed or pending save.
+    fn preserve_legacy_attribution(&mut self, prior: &Self) {
+        if let (Self::Save(new), Self::Save(old)) = (self, prior)
+            && old.credential.is_none()
+        {
+            new.credential = None;
+        }
+    }
+
     fn execute(&self, inner: &Inner) -> Result<Output> {
         let authorized = |obj: &str| {
             inner
@@ -89,10 +99,11 @@ fn changed() -> Error {
 }
 
 impl Git {
-    fn lookup(&self, work: Work) -> Result<Option<Output>> {
+    fn lookup(&self, mut work: Work) -> Result<Option<Output>> {
         let mut journal = self.0.borrow_mut();
         let n = journal.cursor;
         if let Some((prior, result)) = journal.done.get(n) {
+            work.preserve_legacy_attribution(prior);
             if *prior != work {
                 return Err(changed());
             }
@@ -201,7 +212,7 @@ impl Inner {
                 }
                 Ok(pair)
             });
-            let Some(work) = git.0.borrow().pending.clone() else {
+            let Some(mut work) = git.0.borrow().pending.clone() else {
                 if recorded
                     && result.is_err()
                     && !git
@@ -216,8 +227,12 @@ impl Inner {
                 }
                 return result;
             };
-            if resume.take().is_some_and(|old| old != work) {
-                return Err(changed());
+            if let Some(old) = resume.take() {
+                work.preserve_legacy_attribution(&old);
+                if old != work {
+                    return Err(changed());
+                }
+                git.0.borrow_mut().pending = Some(work.clone());
             }
             // Plan writes require a successful dry run, including settlement.
             if matches!(work, Work::Save(_)) && !preview_ok {

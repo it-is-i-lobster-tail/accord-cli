@@ -41,11 +41,13 @@ pub(crate) fn authenticate(inner: &Inner, bearer: Option<&str>) -> Result<Identi
     if token.is_empty() {
         return Err(Error::unauthorized("missing bearer token"));
     }
-    if !inner.user_token.is_empty()
-        && (ids::token_matches(token, &ids::token_hash(&inner.user_token))
-            || accord_core::client_token::accepts(&inner.data_dir, token))
-    {
-        return Ok(Identity::User);
+    if !inner.user_token.is_empty() {
+        if ids::token_matches(token, &ids::token_hash(&inner.user_token)) {
+            return Ok(Identity::User);
+        }
+        if let Some(name) = accord_core::client_token::verified_name(&inner.data_dir, token) {
+            return Ok(Identity::Client { name: name.into() });
+        }
     }
     let hash = ids::token_hash(token);
     inner.store.read(|tx| {
@@ -106,7 +108,7 @@ fn validate_attempt(tx: &ReadTx<'_>, attempt_id: &str) -> Result<AgentCtx> {
 /// since it authenticated). `None` for the user.
 pub(crate) fn resolve(tx: &ReadTx<'_>, who: &Identity) -> Result<Option<AgentCtx>> {
     match who {
-        Identity::User => Ok(None),
+        Identity::User | Identity::Client { .. } => Ok(None),
         Identity::Attempt {
             assignment_id,
             objective_id,

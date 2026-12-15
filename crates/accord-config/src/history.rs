@@ -5,7 +5,9 @@ use serde::Serialize;
 use time::OffsetDateTime;
 
 use crate::layout::ConfigFile;
-use crate::{ACTOR_TRAILER, Actor, ChangeBy, Committed, ConfigRepo, MAX_HISTORY, fsutil};
+use crate::{
+    ACTOR_TRAILER, Actor, CREDENTIAL_TRAILER, ChangeBy, Committed, ConfigRepo, MAX_HISTORY, fsutil,
+};
 
 /// One commit of the configuration repository.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -22,6 +24,8 @@ pub struct CommitInfo {
     /// Who made the change through Accord; `None` for hand edits, the
     /// initial commit and commits made with git directly.
     pub actor: Option<Actor>,
+    /// Authenticated MCP credential when recorded.
+    pub credential: Option<String>,
     /// Whether this commit records edits made outside Accord.
     pub outside_edit: bool,
     /// First line of the message.
@@ -78,7 +82,7 @@ impl ConfigRepo {
         let _g = self.guard();
         self.sync_locked()?;
         let format = format!(
-            "--format={RS}%H{FS}%h{FS}%ct{FS}%an <%ae>{FS}%(trailers:key={ACTOR_TRAILER},valueonly,separator=%x2C){FS}%B{FS}"
+            "--format={RS}%H{FS}%h{FS}%ct{FS}%an <%ae>{FS}%(trailers:key={ACTOR_TRAILER},valueonly,separator=%x2C){FS}%(trailers:key={CREDENTIAL_TRAILER},valueonly,separator=%x2C){FS}%B{FS}"
         );
         let mut args: Vec<String> = vec![
             "log".into(),
@@ -97,8 +101,8 @@ impl ConfigRepo {
         let out = self.git().run(&args)?;
         let mut commits = Vec::new();
         for chunk in out.split(RS).filter(|c| !c.trim().is_empty()) {
-            let parts: Vec<&str> = chunk.splitn(7, FS).collect();
-            let [id, short, ts, author, actor, body, names] = parts.as_slice() else {
+            let parts: Vec<&str> = chunk.splitn(8, FS).collect();
+            let [id, short, ts, author, actor, credential, body, names] = parts.as_slice() else {
                 return Err(Error::internal(format!(
                     "configuration repository: unexpected git log output {chunk:?}"
                 )));
@@ -109,7 +113,10 @@ impl ConfigRepo {
             let actor_value = actor.trim();
             let message: String = body
                 .lines()
-                .filter(|l| !l.starts_with(&format!("{ACTOR_TRAILER}:")))
+                .filter(|l| {
+                    !l.starts_with(&format!("{ACTOR_TRAILER}:"))
+                        && !l.starts_with(&format!("{CREDENTIAL_TRAILER}:"))
+                })
                 .collect::<Vec<_>>()
                 .join("\n")
                 .trim()
@@ -119,6 +126,7 @@ impl ConfigRepo {
                 short_id: short.trim().to_owned(),
                 time: OffsetDateTime::from_unix_timestamp(ts).unwrap_or(OffsetDateTime::UNIX_EPOCH),
                 author: (*author).to_owned(),
+                credential: (!credential.trim().is_empty()).then(|| credential.trim().to_owned()),
                 actor: Actor::parse(actor_value),
                 outside_edit: actor_value == "outside",
                 subject: message.lines().next().unwrap_or_default().to_owned(),

@@ -48,6 +48,9 @@ pub struct SavePlan {
     pub yaml: String,
     /// Who agreed: the user's channel (`user`, `app`, `web_editor`, `cli`).
     pub actor: String,
+    /// Verified credential. Absent in journals written before credential auditing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential: Option<String>,
     /// Why: names the objective and the requesting agent.
     pub message: String,
 }
@@ -250,12 +253,15 @@ impl PlanSource for accord_config::ConfigRepo {
     /// in the commit body.
     fn save_plan(&self, req: &SavePlan) -> Result<String> {
         let actor = accord_config::Actor::parse(&req.actor).unwrap_or(accord_config::Actor::User);
-        let by = accord_config::ChangeBy::new(actor).with_message(req.message.clone());
+        let mut by = accord_config::ChangeBy::new(actor).with_message(req.message.clone());
+        by.credential.clone_from(&req.credential);
         let path = format!("plans/{}.yaml", req.name);
         // A crash may have happened after git commit but before the receipt.
         // Reconcile by proposal identity AND exact bytes, not by name alone.
         if let Some(c) = self.history(Some(&path), 1)?.first()
-            && c.message.contains(&req.message)
+            && c.credential == req.credential
+            && c.message.split_once("\n\n").map(|(_, body)| body)
+                == by.sanitized_message().as_deref()
             && self.show(&c.id, &path)? == req.yaml
         {
             return Ok(c.id.clone());
