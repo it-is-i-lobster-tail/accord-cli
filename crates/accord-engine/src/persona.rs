@@ -96,41 +96,50 @@ pub(crate) fn assignment_families(
 
 /// A required independent checker must avoid this historical author.
 #[derive(Default)]
-pub(crate) struct Exclusion {
-    name: String,
-    kind: Option<ProviderKind>,
+pub(crate) enum Exclusion {
+    #[default]
+    None,
+    Unknown,
+    Author {
+        name: String,
+        kind: Option<ProviderKind>,
+    },
 }
 
 impl Exclusion {
     pub(crate) fn from_assignment(b: &Board, a: &Assignment) -> Self {
-        Self {
+        Self::Author {
             name: a.provider.clone(),
             kind: b.assignment_family(&a.id),
         }
     }
 
+    /// Reviewable states are written by the submission itself. Use the
+    /// assignment stamped on that revision, including released assignments.
+    pub(crate) fn for_submission(b: &Board, rec: &accord_core::Record, persona: Persona) -> Self {
+        let actor = rec.updated_by.parse::<accord_core::Actor>().ok();
+        actor
+            .filter(|a| a.persona == persona)
+            .and_then(|a| b.assignment(&a.assignment_id))
+            .filter(|a| a.persona == persona)
+            .map_or(Self::Unknown, |a| Self::from_assignment(b, a))
+    }
+
     pub(crate) fn allows(&self, name: &str, kind: Option<ProviderKind>) -> bool {
-        self.name.is_empty()
-            || matches!((self.kind, kind), (Some(a), Some(b))
-            if a != b || (a == ProviderKind::Script && self.name != name))
+        match self {
+            Self::None => true,
+            Self::Unknown => false,
+            Self::Author {
+                name: author,
+                kind: family,
+            } => matches!((family, kind), (Some(a), Some(b))
+                if *a != b || (b == ProviderKind::Script && author != name)),
+        }
     }
 
     fn allows_configured(&self, cfg: &Config, name: &str) -> bool {
         self.allows(name, cfg.providers.get(name).map(|p| p.kind))
     }
-}
-
-pub(crate) fn historically_independent(
-    b: &Board,
-    author: &str,
-    id: &str,
-    checker: &Assignment,
-) -> bool {
-    let excluded = Exclusion {
-        name: author.to_owned(),
-        kind: b.assignment_family(id),
-    };
-    excluded.allows(&checker.provider, b.assignment_family(&checker.id))
 }
 
 /// The profiles a role may run on: the plan's candidates that exist in
@@ -142,9 +151,13 @@ pub fn candidate_profiles(
     choice: &ResolvedProfile,
     exclude: &str,
 ) -> std::result::Result<Vec<String>, String> {
-    let author = Exclusion {
-        name: exclude.to_owned(),
-        kind: cfg.providers.get(exclude).map(|p| p.kind),
+    let author = if exclude.is_empty() {
+        Exclusion::None
+    } else {
+        Exclusion::Author {
+            name: exclude.to_owned(),
+            kind: cfg.providers.get(exclude).map(|p| p.kind),
+        }
     };
     eligible_profiles(cfg, per, choice, &author)
 }
@@ -384,34 +397,32 @@ impl Wtx<'_, '_> {
         if !phase.check.as_ref().is_some_and(|c| c.independent_provider) {
             return Exclusion::default();
         }
-        let (persona, subject) = if phase.is_document() {
-            (Persona::Author, subject)
-        } else if phase.is_changes() {
-            (Persona::Implementer, subject)
+        let (persona, rec) = if phase.is_document() {
+            (
+                Persona::Author,
+                b.output_for_phase(phase_id).map(|o| &o.rec),
+            )
+        } else if phase.is_changes() || phase.kind.builtin() == Some(PhaseKind::Implement) {
+            // Manual reviewer selection can precede the first submission.
+            let task = b.task_by_id(subject);
+            if task.is_some_and(|t| t.state != accord_core::record::TaskState::InReview) {
+                return self
+                    .active_assignment(b, Persona::Implementer, subject, None)
+                    .map_or(Exclusion::Unknown, |a| Exclusion::from_assignment(b, &a));
+            }
+            (Persona::Implementer, task.map(|t| &t.rec))
         } else {
             match phase.kind.builtin() {
-                Some(PhaseKind::Design) => (Persona::Architect, self.obj_id.as_str()),
-                Some(PhaseKind::Breakdown) => (Persona::Planner, self.obj_id.as_str()),
-                Some(PhaseKind::Implement) => (Persona::Implementer, subject),
+                Some(PhaseKind::Design) => {
+                    (Persona::Architect, b.latest_baseline().map(|bl| &bl.rec))
+                }
+                Some(PhaseKind::Breakdown) => (Persona::Planner, b.latest_plan().map(|p| &p.rec)),
                 _ => return Exclusion::default(),
             }
         };
-        if let Some(a) = self.active_assignment(b, persona, subject, None) {
-            return Exclusion::from_assignment(b, &a);
-        }
-        if persona == Persona::Architect
-            && let Some(lb) = b.latest_baseline()
-            && let Some(a) = b
-                .approvals_for(&lb.rec.id)
-                .into_iter()
-                .find(|a| a.data.persona == persona && !a.data.provider.is_empty())
-        {
-            return Exclusion {
-                name: a.data.provider.clone(),
-                kind: b.assignment_family(&a.data.assignment_id),
-            };
-        }
-        Exclusion::default()
+        rec.map_or(Exclusion::Unknown, |rec| {
+            Exclusion::for_submission(b, rec, persona)
+        })
     }
 
     pub(crate) fn task_author_exclusion(
@@ -428,7 +439,7 @@ impl Wtx<'_, '_> {
                 .get_meta(&format!("{FAMILY_PREFIX}{}", author.id))?
                 .and_then(|v| v.parse().ok()),
         };
-        Ok(Exclusion {
+        Ok(Exclusion::Author {
             name: author.provider.clone(),
             kind,
         })
@@ -585,8 +596,7 @@ impl Wtx<'_, '_> {
         };
         if !cfg.allow_same_provider && !exclude.allows_configured(&cfg, &p.provider) {
             return Err(Error::invalid(format!(
-                "the {per} on profile {profile} must use a provider independent of {}",
-                exclude.name
+                "the {per} on profile {profile} must use a provider independent of the submission author"
             )));
         }
         let n = self
@@ -686,7 +696,7 @@ mod tests {
         for key in ["fixture-a", "fixture-b"] {
             cfg.providers.insert(key.into(), script.clone());
         }
-        let excluded = Exclusion {
+        let excluded = Exclusion::Author {
             name: "fixture-a".into(),
             kind: Some(ProviderKind::Script),
         };

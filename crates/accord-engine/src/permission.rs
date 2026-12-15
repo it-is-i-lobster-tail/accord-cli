@@ -337,24 +337,6 @@ pub(crate) fn event_scope(
     Ok((consumer.to_owned(), objective_id.to_owned()))
 }
 
-/// The newest active assignment of (`persona`, `subject`) on the board.
-pub(crate) fn active_assignment<'b>(
-    b: &'b Board,
-    persona: Persona,
-    subject: &str,
-) -> Option<&'b Assignment> {
-    b.assignments()
-        .iter()
-        .filter(|a| {
-            a.persona == persona && a.subject_id == subject && a.state == AssignmentState::Active
-        })
-        .max_by(|x, y| {
-            x.created_at
-                .cmp(&y.created_at)
-                .then_with(|| x.id.cmp(&y.id))
-        })
-}
-
 /// Who judges what (`approval.submit`), by target kind:
 ///
 /// * baseline — the challenger (on a provider other than the architect's
@@ -374,8 +356,18 @@ pub(crate) fn check_approval(
     target_kind: Kind,
     target_id: &str,
 ) -> Result<()> {
-    let separate = |author: &str, id: &str, checker: &Assignment| {
-        crate::persona::historically_independent(b, author, id, checker)
+    let require_independent = |author| {
+        let separate = b.record(target_id).zip(asg).is_some_and(|(rec, checker)| {
+            crate::persona::Exclusion::for_submission(b, rec, author)
+                .allows(&checker.provider, b.assignment_family(&checker.id))
+        });
+        if separate {
+            Ok(())
+        } else {
+            Err(Error::forbidden(format!(
+                "the {persona} must use a different provider than the {author}"
+            )))
+        }
     };
     let independent_in = |p: Option<&accord_plan::ResolvedPhase>| {
         !cfg.allow_same_provider
@@ -390,21 +382,8 @@ pub(crate) fn check_approval(
                     "baseline verdicts are the challenger's (or yours)",
                 ));
             }
-            if persona == Persona::Challenger
-                && independent(accord_plan::PhaseKind::Design)
-                && let Some(asg) = asg
-            {
-                for a in b.approvals_for(target_id) {
-                    if a.data.persona == Persona::Architect
-                        && !a.data.provider.is_empty()
-                        && !separate(&a.data.provider, &a.data.assignment_id, asg)
-                    {
-                        return Err(Error::forbidden(format!(
-                            "the challenger must use a different provider than the architect ({})",
-                            a.data.provider
-                        )));
-                    }
-                }
+            if persona == Persona::Challenger && independent(accord_plan::PhaseKind::Design) {
+                require_independent(Persona::Architect)?;
             }
         }
         Kind::Plan => {
@@ -413,18 +392,8 @@ pub(crate) fn check_approval(
                     "plan verdicts are the architect's (or yours)",
                 ));
             }
-            if persona == Persona::Architect
-                && independent(accord_plan::PhaseKind::Breakdown)
-                && let (Some(asg), Some(planner)) = (
-                    asg,
-                    active_assignment(b, Persona::Planner, &b.objective().id),
-                )
-                && !separate(&planner.provider, &planner.id, asg)
-            {
-                return Err(Error::forbidden(format!(
-                    "the plan checker must use a different provider than the planner ({})",
-                    planner.provider
-                )));
+            if persona == Persona::Architect && independent(accord_plan::PhaseKind::Breakdown) {
+                require_independent(Persona::Planner)?;
             }
         }
         Kind::Task => {
@@ -435,15 +404,8 @@ pub(crate) fn check_approval(
                     )));
                 }
                 let phase = b.task_by_id(target_id).and_then(|t| b.task_phase(t));
-                if independent_in(phase)
-                    && let (Some(asg), Some(imp)) =
-                        (asg, active_assignment(b, Persona::Implementer, target_id))
-                    && !separate(&imp.provider, &imp.id, asg)
-                {
-                    return Err(Error::forbidden(format!(
-                        "the reviewer must use a different provider than the implementer ({})",
-                        imp.provider
-                    )));
+                if independent_in(phase) {
+                    require_independent(Persona::Implementer)?;
                 }
             } else if persona != Persona::User {
                 return Err(Error::forbidden(
@@ -464,15 +426,8 @@ pub(crate) fn check_approval(
                         o.data.phase
                     )));
                 }
-                if independent_in(phase)
-                    && let (Some(asg), Some(author)) =
-                        (asg, active_assignment(b, Persona::Author, &subject))
-                    && !separate(&author.provider, &author.id, asg)
-                {
-                    return Err(Error::forbidden(format!(
-                        "the checker must use a different provider than the author ({})",
-                        author.provider
-                    )));
+                if independent_in(phase) {
+                    require_independent(Persona::Author)?;
                 }
             } else if persona != Persona::User {
                 return Err(Error::forbidden(

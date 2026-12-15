@@ -590,6 +590,8 @@ impl Wtx<'_, '_> {
     /// tasks of custom `changes` phases the plan no longer has, and releases
     /// assignments that no longer fit.
     fn replan(&mut self, plan: &ResolvedPlan) -> Result<()> {
+        let b = self.board()?;
+        let cfg = self.config()?;
         for j in self.tx.list_jobs(&self.obj_id)? {
             if !matches!(j.state, JobState::Queued | JobState::Running) || j.kind == JobKind::Select
             {
@@ -608,7 +610,8 @@ impl Wtx<'_, '_> {
                                 profile: agent.profile.clone(),
                                 phase: Some((ph.id.clone(), checker)),
                             },
-                        )
+                        ) && (!checker
+                            || crate::permission::check_checker_job(&b, &cfg, &j, &a).is_ok())
                     })
                 })
             });
@@ -616,7 +619,6 @@ impl Wtx<'_, '_> {
                 self.set_job_state(j, JobState::Cancelled, "removed by a re-plan")?;
             }
         }
-        let b = self.board()?;
         for t in b.live_tasks() {
             if !t.data.phase.is_empty()
                 && !plan
