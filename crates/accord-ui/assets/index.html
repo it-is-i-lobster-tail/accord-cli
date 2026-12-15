@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<meta name="referrer" content="no-referrer">
+<title>Accord configuration</title>
+<link rel="icon" href="assets/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="assets/app.css">
+<script type="module" src="assets/app.js"></script>
+</head>
+<body>
+<a class="skip-link" href="#main">Skip to content</a>
+<div id="app" class="app" hidden>
+  <nav class="sidebar" aria-label="Sections">
+    <div class="brand"><span class="brand-mark" aria-hidden="true"></span><span>Accord</span></div>
+    <p class="brand-sub">Configuration</p>
+    <ul class="nav">
+      <li><a class="nav-link" data-section="plans" href="#/plans"><svg class="icon" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path d="M4 5h16"/><path d="M4 12h10"/><path d="M4 19h13"/></svg><span>Plans</span></a></li>
+      <li><a class="nav-link" data-section="selector" href="#/selector"><svg class="icon" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path d="M4 7h9"/><path d="M17 7h3"/><path d="M15 5v4"/><path d="M4 17h3"/><path d="M11 17h9"/><path d="M9 15v4"/></svg><span>Selector</span></a></li>
+      <li><a class="nav-link" data-section="projects" href="#/projects"><svg class="icon" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg><span>Projects</span></a></li>
+      <li><a class="nav-link" data-section="skills" href="#/skills"><svg class="icon" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path d="M5 4h11l3 3v13H5z"/><path d="M9 10h6"/><path d="M9 14h6"/></svg><span>Skills</span></a></li>
+      <li><a class="nav-link" data-section="history" href="#/history"><svg class="icon" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path d="M12 7v5l3 2"/><path d="M3.5 12a8.5 8.5 0 1 0 2.5-6"/><path d="M3 4v4h4"/></svg><span>History</span></a></li>
+    </ul>
+    <div class="sidebar-foot">
+      <span class="who" id="who"></span>
+      <button type="button" class="btn btn-ghost btn-sm" id="signout">Sign out</button>
+    </div>
+  </nav>
+  <main id="main" class="main" tabindex="-1"></main>
+</div>
+<div id="signin" class="signin" hidden></div>
+<div id="toast" class="toast" role="status" aria-live="polite"></div>
+<noscript><p class="noscript">The Accord configuration editor needs JavaScript.</p></noscript>
+</body>
+</html>

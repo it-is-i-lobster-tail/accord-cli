@@ -1,0 +1,91 @@
+// JSON API client. The token lives in sessionStorage (this tab only) and is
+// sent as a bearer header; it is never put in a URL.
+
+const KEY = 'accord-ui-token';
+
+export function getToken() {
+  try { return sessionStorage.getItem(KEY) || ''; } catch { return memoryToken; }
+}
+
+export function setToken(token) {
+  try {
+    if (token) sessionStorage.setItem(KEY, token);
+    else sessionStorage.removeItem(KEY);
+  } catch { /* storage unavailable: keep the token in memory only */ }
+  memoryToken = token || '';
+}
+
+let memoryToken = '';
+
+export class ApiError extends Error {
+  constructor(status, code, message, problems) {
+    super(message);
+    this.status = status;
+    this.code = code;
+    this.problems = problems || [];
+  }
+}
+
+async function request(method, path, body) {
+  const token = getToken() || memoryToken;
+  const headers = { Accept: 'application/json' };
+  if (token) headers.Authorization = `Bearer ${token}`;
+  const init = { method, headers, cache: 'no-store', credentials: 'omit', redirect: 'error' };
+  if (body !== undefined) {
+    headers['Content-Type'] = 'application/json';
+    init.body = JSON.stringify(body);
+  }
+  let res;
+  try {
+    res = await fetch(`api${path}`, init);
+  } catch {
+    throw new ApiError(0, 'network', 'Accord is not reachable. Is the daemon running?');
+  }
+  let data = null;
+  const text = await res.text();
+  if (text) {
+    try { data = JSON.parse(text); } catch { data = null; }
+  }
+  if (!res.ok) {
+    const err = new ApiError(res.status, data?.code || 'error', data?.message || `${res.status} ${res.statusText}`, data?.problems);
+    // detail.token: the token that was refused (a late answer to a request
+    // sent with an older token must not end the current session).
+    if (res.status === 401) window.dispatchEvent(new CustomEvent('accord:unauthorized', { detail: { token } }));
+    throw err;
+  }
+  return data;
+}
+
+const enc = encodeURIComponent;
+const q = (params) => {
+  const parts = Object.entries(params).filter(([, v]) => v !== undefined && v !== null && v !== '').map(([k, v]) => `${enc(k)}=${enc(v)}`);
+  return parts.length ? `?${parts.join('&')}` : '';
+};
+
+export const api = {
+  session: () => request('GET', '/session'),
+  plans: () => request('GET', '/plans'),
+  plan: (name) => request('GET', `/plans/${enc(name)}`),
+  validatePlan: (yaml) => request('POST', '/plans/validate', { yaml }),
+  previewPlan: (yaml, skips) => request('POST', '/plans/preview', { yaml, skips: skips || [] }),
+  savePlan: (name, yaml, message, expected_sha256) => request('PUT', `/plans/${enc(name)}`, { yaml, message, expected_sha256 }),
+  deletePlan: (name) => request('DELETE', `/plans/${enc(name)}`),
+  selector: () => request('GET', '/selector'),
+  validateSelector: (yaml) => request('POST', '/selector/validate', { yaml }),
+  saveSelector: (yaml, message) => request('PUT', '/selector', { yaml, message }),
+  projects: () => request('GET', '/projects'),
+  validateProjects: (yaml) => request('POST', '/projects/validate', { yaml }),
+  saveProjects: (yaml, message) => request('PUT', '/projects', { yaml, message }),
+  saveProject: (name, project, message) => request('PUT', `/projects/${enc(name)}`, { project, message }),
+  deleteProject: (name) => request('DELETE', `/projects/${enc(name)}`),
+  status: () => request('GET', '/status'),
+  skills: () => request('GET', '/skills'),
+  skill: (name) => request('GET', `/skills/${enc(name)}`),
+  saveSkill: (name, markdown, message) => request('PUT', `/skills/${enc(name)}`, { markdown, message }),
+  deleteSkill: (name) => request('DELETE', `/skills/${enc(name)}`),
+  profiles: () => request('GET', '/profiles'),
+  schema: () => request('GET', '/schema'),
+  history: (file) => request('GET', `/history${q({ file })}`),
+  diff: (commit, file) => request('GET', `/history/${enc(commit)}/diff${q({ file })}`),
+  rollback: (commit, file, message) => request('POST', `/history/${enc(commit)}/rollback`, { file: file || null, message }),
+};

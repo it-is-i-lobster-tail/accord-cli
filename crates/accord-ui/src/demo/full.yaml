@@ -1,0 +1,92 @@
+version: 1
+name: full
+description: Research, dual design approval, cross-provider review, integration and system testing.
+use_when: Changes that cross components or whose design is not obvious.
+
+acceptance: evidence
+
+defaults:
+  questions: allowed
+  on_attempts_exhausted: ask_human
+
+agents:
+  researcher:
+    description: Reads the code base and the outside world before anything is designed.
+    profile: claude-high
+    tools: [WebSearch, WebFetch]
+  architect:
+    description: Owns the design.
+    instructions: |
+      Prefer the smallest design that meets every criterion.
+      Name the alternatives you rejected and why.
+    profile:
+      default: claude-high
+      large: claude-max
+  challenger:
+    description: Argues against the design until it holds.
+    profile: [codex-high, claude-high]
+  planner:
+    description: Breaks the approved design into tasks.
+    profile:
+      default: claude-high
+      trivial: claude-fast
+  implementer:
+    profile:
+      default: claude-high
+      small: claude-fast
+      large: claude-max
+  reviewer:
+    description: Reviews every task candidate on a different provider.
+    profile: [codex-high, claude-high]
+  integrator:
+    profile: claude-high
+  tester:
+    description: Runs the system tests and records evidence per criterion.
+    profile: claude-high
+    network: false
+
+phases:
+  - id: research
+    kind: research
+    agent: researcher
+    optional: true
+    handoff: [objective, criteria, decisions]
+  - id: design
+    kind: design
+    agent: architect
+    handoff: [objective, criteria, brief, decisions, findings]
+    talk_to:
+      - {phase: research, when: anytime, max: 2}
+    check:
+      agent: challenger
+      independent_provider: true
+      max_rounds: 3
+      on_no_accord: ask_human
+    human:
+      approve: false
+  - id: breakdown
+    kind: breakdown
+    agent: planner
+    check:
+      agent: architect
+      max_rounds: 3
+      on_no_accord: ask_human
+  - id: implement
+    kind: implement
+    agent: implementer
+    tools: ["Bash(cargo test:*)"]
+    talk_to:
+      - {phase: design, when: anytime, max: 3}
+    check:
+      agent: reviewer
+      independent_provider: true
+      max_rounds: 4
+      on_no_accord: [{consult: design}, ask_human]
+  - id: integrate
+    kind: integrate
+    agent: integrator
+  - id: verify
+    kind: verify
+    agent: tester
+    max_correction_rounds: 3
+    on_no_accord: [{consult: design}, ask_human]

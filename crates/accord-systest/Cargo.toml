@@ -1,0 +1,22 @@
+[package]
+name = "accord-systest"
+description = "Black-box system tests of Accord: real accordd processes, the accord CLI, the stdio bridge and a fake MCP-client worker."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "accord_systest"
+path = "src/lib.rs"
+
+[[bin]]
+name = "accord-fakeworker"
+path = "src/bin/accord-fakeworker.rs"
+
+[dependencies]
+accord-mcp = { path = "../accord-mcp" }
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+tokio.workspace = true

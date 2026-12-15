@@ -1,0 +1,86 @@
+# Built-in plan "full": today's complete pipeline.
+#
+# Copy to <data>/config/plans/full.yaml to change it; a user file with the
+# same name replaces the built-in. Its round limits are not set here, so
+# the limits in config.json apply (defaults: design 4, breakdown 3,
+# implement 4, verify corrections 3), as they did before plans. Profiles name entries of `profiles` in
+# config.json (the defaults are `claude` and `codex`).
+#
+# When the implementer and its reviewer, or the implementer and the tester,
+# cannot agree, the architect (the design phase's author) rules first; only
+# if the next round still ends without accord is the user asked. The
+# implementer may also consult the architect while it works. No `manager:`
+# block: the objective gets the thin default manager.
+version: 1
+name: full
+description: Research, dual design approval, cross-provider review, integration and system testing.
+use_when: Changes that cross components or whose design is not obvious.
+
+acceptance: evidence
+
+defaults:
+  questions: allowed
+  on_attempts_exhausted: ask_human
+
+agents:
+  researcher:
+    description: Writes the research brief.
+    profile: claude
+  architect:
+    description: Owns the design; checks the work plan.
+    profile: claude
+  challenger:
+    description: Challenges the design baseline, on a different provider from the architect.
+    profile: [claude, codex]
+  planner:
+    description: Breaks the design down into tasks.
+    profile: claude
+  implementer:
+    description: Implements one task at a time.
+    profile: [claude, codex]
+  reviewer:
+    description: Reviews each task candidate, on a different provider from the implementer.
+    profile: [claude, codex]
+  integrator:
+    description: Builds the integration candidate.
+    profile: claude
+  tester:
+    description: Tests the integrated candidate against every criterion, in a fresh session.
+    profile: [claude, codex]
+
+phases:
+  - id: research
+    kind: research
+    agent: researcher
+    optional: true
+  - id: design
+    kind: design
+    agent: architect
+    talk_to:
+      - {phase: research, when: anytime, max: 2}   # passed over when research is skipped
+    check:
+      agent: challenger
+      independent_provider: true
+      on_no_accord: ask_human
+  - id: breakdown
+    kind: breakdown
+    agent: planner
+    check:
+      agent: architect
+      on_no_accord: ask_human
+  - id: implement
+    kind: implement
+    agent: implementer
+    talk_to:
+      - {phase: design, when: anytime, max: 3}
+    check:
+      agent: reviewer
+      independent_provider: true
+      on_no_accord: [{consult: design}, ask_human]
+  - id: integrate
+    kind: integrate
+    agent: integrator
+  - id: verify
+    kind: verify
+    agent: tester
+    on_no_accord: [{consult: design}, ask_human]   # implementer and tester cannot agree

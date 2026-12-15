@@ -1,0 +1,23 @@
+version: 1
+name: quick
+description: One implementation pass with a quick cross-provider look, accepted by the user.
+use_when: Typos, one-line fixes and other changes that are obviously right.
+
+acceptance: user
+
+agents:
+  implementer:
+    profile: claude-fast
+    skills: [house-style]
+  reviewer:
+    profile: codex-fast
+
+phases:
+  - id: implement
+    kind: implement
+    agent: implementer
+    check:
+      agent: reviewer
+      independent_provider: true
+      max_rounds: 1
+      on_no_accord: accept

@@ -1,0 +1,60 @@
+version: 1
+name: docs
+description: Documentation changes, reviewed for accuracy against the code.
+use_when: README, guides and doc comments; no behaviour changes.
+
+acceptance: user
+
+kinds:
+  release-notes:
+    description: Notes for the changelog.
+    produces: document
+    instructions: |
+      Summarise what changed for readers of the changelog, one bullet per change.
+    check_instructions: Reject notes that describe behaviour the change does not have.
+
+agents:
+  writer:
+    description: Writes in the house style.
+    instructions: |
+      Write for a reader who has never seen the code.
+      Every claim about behaviour must be checked against the source.
+    profile: claude-high
+    skills: [house-style]
+  fact-checker:
+    profile: codex-high
+
+phases:
+  - id: write
+    kind: implement
+    agent: writer
+    handoff: [objective, criteria, decisions]
+    outputs:
+      audience: {type: enum, values: [users, contributors, operators], description: Who the change is written for.}
+      breaking: {type: bool, description: The docs describe a change in behaviour.}
+      pages: {type: list, of: file-path, max_items: 40, required: false}
+    check:
+      agent: fact-checker
+      independent_provider: true
+      max_rounds: 2
+      on_no_accord: ask_human
+    human:
+      approve: when
+      when:
+        - difficulty: [large]
+        - output: {breaking: true}
+  - id: notes
+    kind: release-notes
+    agent: writer
+    inputs: [objective, write.audience, write.pages]
+    outputs:
+      headline: {type: str, max_len: 120, description: One line for the top of the changelog entry.}
+    talk_to:
+      - {phase: write, when: anytime, max: 2}
+    check:
+      agent: fact-checker
+      on_no_accord: [{consult: write}, {consult: manager}, ask_human]
+
+manager:
+  can: [add_context, digest, rule_disputes, {approve_phases: [notes]}]
+  max_turns: 120

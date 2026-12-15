@@ -1,0 +1,6 @@
+{
+  "name": "accord-browser-tests",
+  "private": true,
+  "devDependencies": { "playwright": "1.66.0" },
+  "scripts": { "test": "node ui.test.js && node access.test.js && node authoring.test.js && node real.test.js" }
+}

@@ -1,0 +1,40 @@
+[package]
+name = "accordd"
+description = "The Accord service: owns the data directory, runs the engine (and scheduler) and serves MCP over loopback Streamable HTTP."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "accordd"
+path = "src/lib.rs"
+
+[[bin]]
+name = "accordd"
+path = "src/main.rs"
+
+[dependencies]
+accord-core = { path = "../accord-core" }
+accord-engine = { path = "../accord-engine" }
+accord-store = { path = "../accord-store" }
+accord-mcp = { path = "../accord-mcp" }
+accord-sched = { path = "../accord-sched" }
+accord-config = { path = "../accord-config" }
+accord-plan = { path = "../accord-plan" }
+accord-ui = { path = "../accord-ui" }
+async-trait = "0.1"
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
+serde_json.workspace = true
+time.workspace = true
+clap = { version = "4.5", features = ["derive"] }
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util = "0.7"
+tracing.workspace = true
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "ansi", "env-filter"] }
+
+[dev-dependencies]
+tempfile.workspace = true
+reqwest = { version = "0.13", default-features = false }
+clap = { version = "4.5", features = ["derive"] }

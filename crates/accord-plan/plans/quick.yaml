@@ -1,0 +1,17 @@
+# Built-in plan "quick": one implementation, accepted by the user.
+version: 1
+name: quick
+description: A single unchecked implementation that the user accepts.
+use_when: Trivial, low-risk changes the user will look at anyway.
+
+acceptance: user
+
+agents:
+  implementer:
+    description: Implements the change.
+    profile: [claude, codex]
+
+phases:
+  - id: implement
+    kind: implement
+    agent: implementer

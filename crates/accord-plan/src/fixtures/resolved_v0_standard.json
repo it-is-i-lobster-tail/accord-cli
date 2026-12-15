@@ -1,0 +1,92 @@
+{
+  "plan": "standard",
+  "hash": "9babdb1f72f5dbd5a72153f619b44a7b2e0454a5e03a226bb93f7775a99dbfba",
+  "difficulty": "medium",
+  "source": "user",
+  "acceptance": "evidence",
+  "phases": [
+    {
+      "id": "design",
+      "kind": "design",
+      "optional": false,
+      "author": {
+        "name": "architect",
+        "profile": {
+          "fixed": "claude"
+        },
+        "network": false
+      },
+      "check": {
+        "agent": {
+          "name": "challenger",
+          "profile": {
+            "one_of": [
+              "claude",
+              "codex"
+            ]
+          },
+          "network": false
+        },
+        "independent_provider": true,
+        "max_rounds": 3,
+        "on_no_accord": "ask_human"
+      },
+      "human_approve": false,
+      "questions": "allowed",
+      "on_attempts_exhausted": "ask_human"
+    },
+    {
+      "id": "implement",
+      "kind": "implement",
+      "optional": false,
+      "author": {
+        "name": "implementer",
+        "profile": {
+          "one_of": [
+            "claude",
+            "codex"
+          ]
+        },
+        "network": false
+      },
+      "check": {
+        "agent": {
+          "name": "reviewer",
+          "profile": {
+            "one_of": [
+              "claude",
+              "codex"
+            ]
+          },
+          "network": false
+        },
+        "independent_provider": true,
+        "max_rounds": 3,
+        "on_no_accord": "ask_human"
+      },
+      "human_approve": false,
+      "questions": "allowed",
+      "on_attempts_exhausted": "ask_human"
+    },
+    {
+      "id": "verify",
+      "kind": "verify",
+      "optional": false,
+      "author": {
+        "name": "tester",
+        "profile": {
+          "one_of": [
+            "claude",
+            "codex"
+          ]
+        },
+        "network": false
+      },
+      "human_approve": false,
+      "questions": "allowed",
+      "on_attempts_exhausted": "ask_human",
+      "max_correction_rounds": 2,
+      "on_no_accord": "ask_human"
+    }
+  ]
+}

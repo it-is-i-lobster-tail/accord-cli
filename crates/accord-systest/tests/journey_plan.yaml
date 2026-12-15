@@ -1,0 +1,48 @@
+version: 1
+name: journey-full
+description: Typed data, consultations and a widened manager.
+use_when: system test of the whole journey
+acceptance: user
+agents:
+  researcher: {profile: claude}
+  architect: {profile: claude}
+  challenger: {profile: codex}
+  dev: {profile: claude}
+  rev: {profile: codex}
+  tester: {profile: claude}
+  mgr: {profile: claude}
+phases:
+  - id: research
+    kind: research
+    agent: researcher
+    outputs:
+      sources_count: {type: int, min: 0}
+  - id: design
+    kind: design
+    agent: architect
+    inputs: [objective, criteria, research.sources_count]
+    outputs:
+      risk: {type: enum, values: [low, high]}
+      breaking: {type: bool}
+    talk_to:
+      - {phase: research, when: anytime, max: 2}
+    check: {agent: challenger, max_rounds: 2, on_no_accord: ask_human}
+    human:
+      approve: when
+      when:
+        - output: {risk: [high]}
+  - id: implement
+    kind: implement
+    agent: dev
+    inputs: [objective, criteria, design.risk, design.breaking]
+    talk_to: [{phase: design, when: anytime, max: 3}]
+    check: {agent: rev, max_rounds: 2, on_no_accord: [{consult: design}, ask_human]}
+  - id: verify
+    kind: verify
+    agent: tester
+    max_correction_rounds: 2
+    on_no_accord: [{consult: design}, ask_human]
+manager:
+  agent: mgr
+  can: [add_context, answer_from_record, digest, guide, rule_disputes, approve_interfaces, {approve_phases: [design]}]
+  max_turns: 50

@@ -1,0 +1,58 @@
+# Private Homebrew formula for Apple Silicon
+
+This formula installs a matching local build of `accord` and `accordd` into the current user's writable Homebrew prefix. Both binaries live together under the keg's `libexec`, with links in `bin`. The archive stays on this Mac. Installation and upgrades use Homebrew's normal keg management and require no administrator privileges.
+
+Use an Apple Silicon Mac with working Git, Homebrew and Python 3.9 or newer. Before installing, check `brew list --formula --full-name`, `brew list --cask --full-name` and `type -a accord accordd` for an existing installation. Formulae from different taps can share a Cellar name, and the Accord installer or another package may already provide these commands. Use a separate writable prefix for a conflicting installation. Use the full tap name on each Homebrew command.
+
+## Build and install
+
+From the checkout, build both binaries together. Choose a permanent, new bundle directory. The generated formula records the archive's absolute file URL and SHA-256.
+
+```sh
+cargo build --locked --release -p accord -p accordd --bins
+bundle="$HOME/accord-packages/0.1.0-r0"
+python3 -B packaging/homebrew.py --bin-dir target/release --out "$bundle"
+```
+
+Create the local tap once. Copy its formula and install the fully qualified package.
+
+```sh
+brew tap-new local/accord-tools
+tap_dir="$(brew --repo local/accord-tools)"
+mkdir -p "$tap_dir/Formula"
+cp "$bundle/Formula/accord.rb" "$tap_dir/Formula/accord.rb"
+brew install --formula local/accord-tools/accord
+brew test local/accord-tools/accord
+```
+
+The test uses a temporary home, checks both installed version strings and links, and validates the default configuration. Run `accordd` in the foreground when ready to start the daemon. For an optional per-user LaunchAgent, pass the stable Homebrew path so the job can start a newer version after an upgrade.
+
+```sh
+accord service install --accordd "$(brew --prefix local/accord-tools/accord)/libexec/accordd"
+```
+
+## Upgrade and uninstall
+
+For another build of the same workspace version, rebuild the pair and increment the Homebrew revision. For a new workspace version, use the new version in the bundle directory name and start with revision zero. Keep previously generated archives in place while formulae reference them.
+
+```sh
+bundle="$HOME/accord-packages/0.1.0-r1"
+python3 -B packaging/homebrew.py --bin-dir target/release --revision 1 --out "$bundle"
+cp "$bundle/Formula/accord.rb" "$tap_dir/Formula/accord.rb"
+brew upgrade --formula local/accord-tools/accord
+brew test local/accord-tools/accord
+```
+
+Restart any running daemon with the newly installed binary after upgrading. For the optional LaunchAgent, rerun the service install command above. Before removing the keg, stop the foreground daemon or run `accord service uninstall` if you installed the LaunchAgent. Then run `brew uninstall --formula local/accord-tools/accord`. Accord's data directory belongs to the user and lives outside the keg. The native installer and its cask are documented in the [packaging guide](README.md).
+
+## Qualify the formula in a disposable account
+
+Use a dedicated, idle macOS 26 or 27 Apple Silicon test account with its own writable Homebrew, working Command Line Tools, Git, Python 3.9+ and Node.js. Supply a trusted build of both binaries from this checkout. Start with Accord absent from the account and prefix. Run this separately on each macOS version you intend to qualify.
+
+```sh
+bash scripts/check-homebrew.sh --disposable-account "$PWD/target/release"
+```
+
+The script checks for conflicting installations, generates local revisions zero and one, and installs both in turn through a temporary tap. For each revision it runs `brew test` and compares the installed binary paths, version strings and SHA-256 digests with the input pair. The upgraded pair runs the [recovery rehearsal](../scripts/check-recovery.mjs) with a temporary home and the scheduler disabled. After uninstall, the script checks that a repository grant created by the first revision still matches its original digest. It then removes the test data and tap. If it cannot establish ownership of a tap or keg during cleanup, it prints the tap name and scratch directory for inspection.
+
+Homebrew's normal platform checks and macOS execution protections apply. Homebrew required CLT 27.0 on a rehearsal machine with 26.6 installed. During a separate test-cask run, macOS blocked ad hoc binaries. Use a test image with compatible CLT and binaries that its execution policy accepts. A passing local formula run covers the unprivileged Homebrew path. Production qualification of the signed and notarized `.pkg` distributed through its cask requires its own artifacts and tests.

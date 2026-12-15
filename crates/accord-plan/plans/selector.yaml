@@ -1,0 +1,35 @@
+# Selector: which plan an objective runs, at which difficulty, with which
+# phases skipped. Delete this file to get the built-in behaviour (mode
+# fixed, plan full, difficulty medium).
+#
+# A project's entry in projects.yaml overrides any of these fields for that
+# project; a plan, difficulty or skips given when the objective is started
+# override everything.
+version: 1
+
+# agent | fixed | ask
+#   fixed: no selector job; default_plan at default_difficulty (plus the
+#          rule for that difficulty).
+#   agent: a selector agent reads the objective and the repository and
+#          reports a difficulty; the rules below map it to a plan.
+#   ask:   the user is asked for plan and difficulty.
+# Fixed keeps today's behaviour; switch to agent to let Accord choose.
+mode: fixed
+
+default_plan: full
+default_difficulty: medium     # trivial | small | medium | large
+
+agent:                         # the selector agent (mode: agent)
+  profile: claude              # a profile in config.json; a cheap, fast one is best
+  instructions: |
+    Judge by blast radius and uncertainty, not by line count.
+
+confirm: never                 # never | always | large   (ask the user to confirm the selection)
+agent_levels: true             # false: every agent uses its `default` profile
+may_skip_optional: true        # the selector agent may skip phases marked optional
+
+rules:                         # difficulty -> plan and skipped phase ids
+  trivial: {plan: quick}
+  small:   {plan: standard}
+  medium:  {plan: full}        # e.g. {plan: full, skip: [research]}
+  large:   {plan: full}

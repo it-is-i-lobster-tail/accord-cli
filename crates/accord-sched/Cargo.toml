@@ -1,0 +1,26 @@
+[package]
+name = "accord-sched"
+description = "Accord scheduler (claims, leases, budgets, recovery, sleep) and executor (workspace prep, prompt, launch, outcome)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+accord-core = { path = "../accord-core" }
+accord-store = { path = "../accord-store" }
+accord-board = { path = "../accord-board" }
+accord-plan = { path = "../accord-plan" }
+accord-engine = { path = "../accord-engine" }
+accord-provider = { path = "../accord-provider" }
+accord-worktree = { path = "../accord-worktree" }
+serde_json = { workspace = true }
+time = { workspace = true }
+tokio = { workspace = true }
+tokio-util = "0.7"
+tracing = { workspace = true }
+
+[dev-dependencies]
+serde.workspace = true
+async-trait = "0.1"
+tempfile = { workspace = true }

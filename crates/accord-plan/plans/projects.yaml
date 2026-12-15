@@ -1,0 +1,13 @@
+# Per-project defaults. A project is matched by its repository's absolute
+# path. Every field of `selector` is optional and overrides selector.yaml
+# for this project; rules are merged per difficulty.
+version: 1
+projects:
+  - name: example
+    repo: /path/to/repository
+    # plan: standard           # default plan; omit to let the selector decide
+    selector:
+      mode: fixed
+      rules:
+        trivial: {plan: quick}
+    notes: Free text shown to apps and the selector agent.

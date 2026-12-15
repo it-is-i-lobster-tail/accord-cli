@@ -1,0 +1,17 @@
+# How Accord picks a plan for a new objective.
+version: 1
+mode: agent
+default_plan: full
+default_difficulty: medium
+agent:
+  profile: claude-fast
+  instructions: |
+    Judge by blast radius and uncertainty, not by line count.
+confirm: large
+agent_levels: true
+may_skip_optional: true
+rules:
+  trivial: {plan: quick}
+  small: {plan: standard}
+  medium: {plan: full, skip: [research]}
+  large: {plan: full}

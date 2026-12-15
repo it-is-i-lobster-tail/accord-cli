@@ -1,0 +1,295 @@
+// Browser test of the web editor against the REAL daemon: `accordd` with a
+// fresh home, the built-in plans written by `accord plan init`, and every
+// change checked in the configuration repository with git.
+//
+//   cargo build -p accordd -p accord
+//   node crates/accord-ui/tests/browser/real.test.js [target/debug dir] [screenshot-dir]
+//
+// Defaults: $CARGO_TARGET_DIR/debug (or target/debug), and screenshots in
+// $UI_SHOTS or ./ui-shots-real. Uses the pre-installed Playwright.
+'use strict';
+
+const { spawn, execFileSync } = require('child_process');
+const path = require('path');
+const fs = require('fs');
+const os = require('os');
+const { chromium } = require('playwright');
+
+const binDir = process.argv[2] || require('./binaries').binDir;
+const shots = process.argv[3] || process.env.UI_SHOTS || path.join(process.cwd(), 'ui-shots-real');
+fs.mkdirSync(shots, { recursive: true });
+
+let failures = 0;
+let passes = 0;
+function check(cond, what) {
+  if (cond) { passes += 1; console.log(`  ok   ${what}`); } else { failures += 1; console.log(`  FAIL ${what}`); }
+}
+
+const home = fs.mkdtempSync(path.join(os.tmpdir(), 'accord-ui-real-'));
+const cfg = path.join(home, 'config');
+
+function accord(...args) {
+  return execFileSync(path.join(binDir, 'accord'), ['--home', home, ...args], { encoding: 'utf8' });
+}
+function git(...args) {
+  return execFileSync('git', ['-C', cfg, ...args], { encoding: 'utf8' });
+}
+
+async function startDaemon() {
+  const child = spawn(path.join(binDir, 'accordd'), ['--home', home, '--bind', '127.0.0.1:0', '--no-scheduler'],
+    { stdio: ['ignore', 'ignore', 'pipe'] });
+  let err = '';
+  child.stderr.on('data', (d) => { err += d; });
+  const ep = path.join(home, 'endpoint.json');
+  for (let i = 0; i < 300; i += 1) {
+    if (child.exitCode !== null) throw new Error(`accordd exited ${child.exitCode}: ${err}`);
+    if (fs.existsSync(ep)) {
+      try {
+        const { url } = JSON.parse(fs.readFileSync(ep, 'utf8'));
+        const token = fs.readFileSync(path.join(home, 'user.token'), 'utf8').trim();
+        return { child, base: `${url.replace(/\/mcp$/, '')}/ui/`, token };
+      } catch { /* being written */ }
+    }
+    await new Promise((r) => setTimeout(r, 50));
+  }
+  throw new Error(`accordd did not write endpoint.json: ${err}`);
+}
+
+function watch(page, problems) {
+  page.on('console', (m) => { if (m.type() === 'error' || m.type() === 'warning') problems.push(`console ${m.type()}: ${m.text()}`); });
+  page.on('pageerror', (e) => problems.push(`page error: ${e.message}`));
+  page.on('requestfailed', (r) => problems.push(`request failed: ${r.url()}`));
+  page.on('request', (r) => { if (!r.url().startsWith('http://127.0.0.1')) problems.push(`external request: ${r.url()}`); });
+}
+
+async function newPage(browser, scheme, problems) {
+  const ctx = await browser.newContext({ viewport: { width: 1440, height: 900 }, deviceScaleFactor: 2, colorScheme: scheme });
+  const page = await ctx.newPage();
+  watch(page, problems);
+  return page;
+}
+
+async function shot(page, name) {
+  await page.waitForTimeout(250);
+  await page.screenshot({ path: path.join(shots, `${name}.png`) });
+}
+
+async function noToast(page) {
+  await page.waitForFunction(() => !document.querySelector('.toast.show'), null, { timeout: 10000 }).catch(() => {});
+}
+
+(async () => {
+  let daemon = null;
+  let browser = null;
+  const problems = [];
+  try {
+    daemon = await startDaemon();
+    const { base, token } = daemon;
+    console.log(`accordd at ${base} (home ${home})`);
+    accord('plan', 'init');
+    check(git('log', '-1', '--format=%s').includes('built-in plans'), 'accord plan init committed the built-ins');
+    const uiLine = accord('ui').trim();
+    const signInPrefix = `${base}#token=`;
+    const editorToken = uiLine.slice(signInPrefix.length);
+    if (!uiLine.startsWith(signInPrefix) || !/^[A-Za-z0-9_-]+$/.test(editorToken) || uiLine.includes(token)) {
+      throw new Error('accord ui must print a link with a distinct editor token in the fragment');
+    }
+    check(true, 'accord ui prints the editor sign-in URL');
+
+    browser = await chromium.launch({ executablePath: process.env.E2E_CHROMIUM_PATH });
+    const page = await newPage(browser, 'light', problems);
+
+    console.log('sign in with the fragment');
+    await page.goto(uiLine);
+    await page.getByRole('heading', { name: 'Plans', level: 1 }).waitFor();
+    check(!page.url().includes(editorToken) && !page.url().includes(token), 'address bar has no token');
+    check(await page.evaluate((session) => sessionStorage.getItem('accord-ui-token') === session, editorToken),
+      'the editor runs with the session token');
+    const cards = page.locator('.plan-card');
+    await cards.first().waitFor();
+    check((await cards.count()) === 3, 'three plans (the built-ins) listed');
+    check(await page.locator('.plan-card', { hasText: 'standard' }).getByText('Override').isVisible(), 'standard is an override after init');
+    await shot(page, 'real-plans-list');
+
+    console.log('edit and save a plan');
+    await page.goto(`${base}#/plans/standard`);
+    const yaml = page.getByRole('textbox', { name: 'YAML', exact: true });
+    await yaml.waitFor();
+    await page.waitForFunction(() => document.querySelector('.code-text')?.value.includes('name: standard'));
+    const before = await yaml.inputValue();
+    check(before.startsWith('# Built-in plan "standard"'), 'the file is shown with its comments');
+    const edited = before.replace('max_rounds: 3', 'max_rounds: 4');
+    check(edited !== before, 'found a max_rounds to change');
+    await yaml.fill(edited);
+    await page.waitForFunction(() => !document.querySelector('.page-actions .btn-primary').disabled);
+    await page.getByRole('button', { name: 'Save', exact: true }).click();
+    await page.getByLabel('Message (optional)').fill('Four design rounds');
+    await page.locator('dialog').getByRole('button', { name: 'Save' }).click();
+    await page.locator('.toast.show', { hasText: 'Saved · commit' }).waitFor();
+    check(true, 'saved through the daemon');
+    await shot(page, 'real-plan-saved');
+    const head = git('log', '-1', '--format=%H%n%s%n%b');
+    check(head.includes('Four design rounds'), 'git log has the message');
+    check(/web editor/i.test(head), 'commit records the web editor as the actor');
+    check(fs.readFileSync(path.join(cfg, 'plans', 'standard.yaml'), 'utf8') === edited, 'the file on disk is the saved YAML, comments kept');
+
+    console.log('history');
+    await noToast(page);
+    await page.getByRole('link', { name: 'History' }).click();
+    await page.locator('.commit').first().waitFor();
+    check((await page.locator('.commit .commit-msg').first().textContent()).includes('Update plan standard'), 'the save is first in History');
+    await page.locator('.diff-lines').first().waitFor();
+    check((await page.locator('.detail-pane, main').first().textContent()).includes('Four design rounds'), 'the commit message is shown');
+    const rows = await page.locator('.diff-lines .dl-ctx .dt').allTextContents();
+    check(!rows.some((t) => /^\s*(ndex|index) [0-9a-f]+\.\./.test(t)), 'git headers are not shown as diff lines');
+    check(await page.locator('.dl-add', { hasText: 'max_rounds: 4' }).isVisible(), 'diff shows the added line');
+    await shot(page, 'real-history');
+
+    console.log('roll back');
+    await page.getByLabel('File', { exact: true }).selectOption('plans/standard.yaml');
+    await page.waitForFunction(() => location.hash.includes('file=plans%2Fstandard.yaml'));
+    await page.locator('.commit', { hasText: 'built-in plans' }).click();
+    await page.getByRole('button', { name: 'Roll back to this version' }).click();
+    const dlg = page.locator('dialog');
+    await dlg.getByRole('heading', { name: 'Roll back this file?' }).waitFor();
+    await dlg.getByRole('button', { name: 'Roll back' }).click();
+    await page.locator('.toast.show', { hasText: 'Rolled back' }).waitFor();
+    await page.locator('.commit .commit-msg', { hasText: 'Roll back plans/standard.yaml' }).first().waitFor();
+    check(true, 'rollback shown as a new commit');
+    check(git('log', '-1', '--format=%s').includes('Roll back plans/standard.yaml'), 'git log has the rollback commit');
+    check(fs.readFileSync(path.join(cfg, 'plans', 'standard.yaml'), 'utf8') === before, 'the file is back to the init version');
+    await noToast(page);
+    await shot(page, 'real-rollback');
+
+    console.log('custom kinds');
+    await page.goto(`${base}#/plans/new`);
+    await yaml.waitFor();
+    await page.waitForFunction(() => document.querySelector('.code-text')?.value.includes('name: new-plan'));
+    await page.locator('.form-section').first().getByLabel('Name', { exact: true }).fill('secure');
+    await page.getByRole('button', { name: 'Add kind' }).click();
+    await page.waitForFunction(() => document.querySelector('.code-text').value.includes('\nkinds:\n  kind-1:\n'));
+    check(true, 'adding a kind writes `kinds:` to the YAML');
+    const instrError = page.locator('[data-path="kinds.kind-1.instructions"] .field-error');
+    await instrError.waitFor();
+    check(true, 'the daemon\'s problem for the missing instructions is shown at the field');
+    let kcard = page.locator('.kind-card').first();
+    const kname = kcard.getByLabel('Name', { exact: true });
+    await kname.fill('threat-model');
+    await kname.press('Tab');
+    await page.waitForFunction(() => document.querySelector('.code-text').value.includes('  threat-model:'));
+    kcard = page.locator('.kind-card', { hasText: 'threat-model' });
+    await kcard.getByLabel('Instructions', { exact: true }).fill('List assets, entry points and trust boundaries.');
+    await kcard.getByLabel('Check instructions', { exact: true }).fill('Reject if a trust boundary has no threat.');
+    await page.waitForFunction(() => document.querySelector('.problems-ok')?.textContent.includes('Valid'));
+    check((await page.locator('.form-pane .field-error').count()) === 0, 'the daemon accepts the completed kind');
+    await page.getByLabel('Kind of the new phase').selectOption('threat-model');
+    await page.getByRole('button', { name: 'Add phase' }).click();
+    const tm = page.locator('[data-path="phases[1]"]');
+    await tm.locator('.phase-id', { hasText: 'threat-model' }).waitFor();
+    check(await tm.getByText('A document.').isVisible(), 'the custom phase says it produces a document');
+    await tm.getByRole('button', { name: 'Move threat-model up' }).click();
+    await page.locator('[data-path="phases[1]"] .pgroup-summary', { hasText: 'Data' }).click();
+    const implChip = page.locator('[data-path="phases[1]"]').getByRole('group', { name: 'Earlier phases' }).getByRole('button', { name: 'threat-model', exact: true });
+    await implChip.waitFor();
+    await implChip.click();
+    await page.waitForFunction(() => document.querySelector('.code-text').value.includes('inputs: [threat-model]'));
+    await page.waitForFunction(() => !document.querySelector('.page-actions .btn-primary').disabled);
+    check(true, 'the daemon validates the input of the earlier document');
+    await page.getByRole('tab', { name: 'Preview' }).click();
+    await page.locator('.pv-table').waitFor();
+    const pv = await page.locator('.pv-table tbody').textContent();
+    check(pv.includes('threat-model') && pv.includes('produces a document'), 'the daemon\'s preview shows the custom phase');
+    await shot(page, 'real-custom-preview');
+    await page.getByRole('tab', { name: 'YAML' }).click();
+    const kyaml = await yaml.inputValue();
+    await page.getByRole('button', { name: 'Save', exact: true }).click();
+    await page.getByLabel('Message (optional)').fill('Secure plan with a threat model');
+    await page.locator('dialog').getByRole('button', { name: 'Save' }).click();
+    await page.waitForFunction(() => location.hash === '#/plans/secure');
+    check(fs.readFileSync(path.join(cfg, 'plans', 'secure.yaml'), 'utf8') === kyaml, 'the saved file has the kinds');
+    check(git('log', '-1', '--format=%B').includes('Secure plan with a threat model'), 'git log has the save');
+    const listed = JSON.parse(accord('plan', 'list'));
+    const secure = (Array.isArray(listed) ? listed : listed.plans || []).find((p) => p.name === 'secure');
+    check(secure && secure.valid !== false, 'accord plan list sees the custom-kind plan as valid');
+    await noToast(page);
+    await page.getByRole('link', { name: 'History' }).click();
+    await page.locator('.commit').first().waitFor();
+    check((await page.locator('.commit .commit-msg').first().textContent()).includes('secure'), 'the save is first in History');
+    await page.locator('.diff-lines').first().waitFor();
+    check(await page.locator('.dl-add', { hasText: 'produces: document' }).isVisible(), 'the diff shows the kind');
+    await noToast(page);
+
+    console.log('per-project editing');
+    const repoDir = fs.mkdtempSync(path.join(os.tmpdir(), 'accord-ui-repo-'));
+    accord('project', 'set', 'site', '--repo', repoDir, '--plan', 'quick');
+    accord('project', 'set', 'api', '--repo', `${repoDir}-api`, '--plan', 'standard');
+    await page.goto(`${base}#/projects`);
+    await page.locator('.plan-card', { hasText: 'site' }).click();
+    await page.getByLabel('Notes').waitFor();
+    check(await page.getByLabel('Name').evaluate((e) => e.readOnly), 'an existing project\'s name is read-only');
+    await page.getByLabel('Notes').fill('Static site. Content changes only.');
+    await page.waitForFunction(() => !document.querySelector('.page-actions .btn-primary').disabled);
+    await shot(page, 'real-project-edit');
+    await page.getByRole('button', { name: 'Save', exact: true }).click();
+    await page.locator('dialog').getByRole('button', { name: 'Save' }).click();
+    await page.locator('.toast.show', { hasText: 'Saved · commit' }).waitFor();
+    const projects = git('show', 'HEAD:projects.yaml');
+    check(projects.includes('Static site. Content changes only.'), 'projects.yaml has the new notes');
+    check(projects.includes('name: api'), 'the other project is kept');
+    check(/web editor/i.test(git('log', '-1', '--format=%s%n%b')), 'project commit by the web editor');
+    const shown = JSON.parse(accord('project', 'show', 'site'));
+    check(shown.project.notes === 'Static site. Content changes only.', 'accord project show sees the edit');
+
+    console.log('edits made outside Accord');
+    await noToast(page);
+    const broken = before.replace('name: standard', 'name: broken').replace('max_rounds: 3', 'max_rounds: 0');
+    fs.writeFileSync(path.join(cfg, 'plans', 'broken.yaml'), broken);
+    await page.goto(`${base}#/selector`);
+    await page.getByRole('heading', { name: 'Selector', level: 1 }).waitFor();
+    await page.locator('[data-banner="outside"]').waitFor();
+    check((await page.locator('[data-banner="outside"]').textContent()).includes('plans/broken.yaml'), 'outside-edit banner names the file');
+    await page.locator('[data-banner="problems"]').waitFor();
+    check((await page.locator('[data-banner="problems"]').textContent()).includes('plans/broken.yaml'), 'problems-elsewhere banner names the file');
+    check(git('log', '-1', '--format=%s').length > 0 && git('status', '--porcelain').trim() === '', 'the hand edit was committed');
+    await shot(page, 'real-outside-edit');
+
+    console.log('typed data and chains from the daemon');
+    await page.goto(`${base}#/plans/full`);
+    await page.locator('.code-text').waitFor();
+    const fullImpl = page.locator('.phase-card', { has: page.locator('.phase-id', { hasText: /^implement$/ }) });
+    await fullImpl.locator('.pgroup-summary', { hasText: 'Communication' }).click();
+    await fullImpl.locator('.chain-step', { hasText: 'design' }).first().waitFor();
+    check(true, 'the built-in full plan shows its consult-design chain in the form');
+    check((await fullImpl.getByLabel('Contact 1').inputValue()) === 'design', 'and its talk_to entry');
+    await fullImpl.locator('.pgroup-summary', { hasText: 'Data' }).click();
+    await fullImpl.locator('.builtin-list').waitFor();
+    check((await fullImpl.locator('.builtin-list').textContent()).includes('worktree'), 'the daemon sends the built-in fields of each kind');
+    await page.getByRole('tab', { name: 'Preview' }).click();
+    await page.locator('.pv-details').waitFor();
+    const pvImpl = page.locator('.pv-detail', { has: page.locator('.pv-detail-id', { hasText: /^implement$/ }) });
+    await pvImpl.locator('summary').click();
+    check((await pvImpl.locator('.pv-chain').first().textContent()).startsWith('consult design'), 'the daemon\'s preview resolves the no-accord chain');
+    check((await page.locator('.pv-manager').textContent()).includes('Built-in manager'), 'the daemon\'s preview shows the manager');
+    await shot(page, 'real-full-preview-details');
+    await page.getByRole('tab', { name: 'Flow' }).click();
+    await page.locator('.flow-svg').waitFor();
+    check((await page.locator('.flow-node').count()) >= 5, 'the flow view draws the daemon\'s plan');
+    await page.getByRole('tab', { name: 'YAML' }).click();
+
+    console.log('dark');
+    const dark = await newPage(browser, 'dark', problems);
+    await dark.goto(uiLine);
+    await dark.locator('.plan-card').first().waitFor();
+    await shot(dark, 'real-plans-list-dark');
+
+    check(problems.length === 0, `no console errors or external requests${problems.length ? `: ${problems.join(' | ')}` : ''}`);
+  } catch (e) {
+    failures += 1;
+    console.log(`  FAIL ${e.stack || e}`);
+  } finally {
+    if (browser) await browser.close();
+    if (daemon) daemon.child.kill();
+  }
+  console.log(`\n${passes} passed, ${failures} failed; screenshots in ${shots}; home ${home}`);
+  process.exit(failures ? 1 : 0);
+})();

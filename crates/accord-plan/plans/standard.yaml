@@ -1,0 +1,53 @@
+# Built-in plan "standard": design and implementation, each checked, then
+# system testing. No research, no separate breakdown (one task covers every
+# criterion) and no integrator (the service merges approved commits).
+# Disputes between implementer and reviewer, or implementer and tester, go
+# to the architect first, then to the user.
+version: 1
+name: standard
+description: Checked design, cross-provider reviewed implementation and system testing.
+use_when: Contained changes with a clear goal that still deserve a reviewed design.
+
+acceptance: evidence
+
+agents:
+  architect:
+    description: Owns the design.
+    profile: claude
+  challenger:
+    description: Challenges the design baseline, on a different provider from the architect.
+    profile: [claude, codex]
+  implementer:
+    description: Implements the task.
+    profile: [claude, codex]
+  reviewer:
+    description: Reviews the candidate, on a different provider from the implementer.
+    profile: [claude, codex]
+  tester:
+    description: Tests the candidate against every criterion, in a fresh session.
+    profile: [claude, codex]
+
+phases:
+  - id: design
+    kind: design
+    agent: architect
+    check:
+      agent: challenger
+      independent_provider: true
+      max_rounds: 3
+      on_no_accord: ask_human
+  - id: implement
+    kind: implement
+    agent: implementer
+    talk_to:
+      - {phase: design, when: anytime, max: 3}
+    check:
+      agent: reviewer
+      independent_provider: true
+      max_rounds: 3
+      on_no_accord: [{consult: design}, ask_human]
+  - id: verify
+    kind: verify
+    agent: tester
+    max_correction_rounds: 2
+    on_no_accord: [{consult: design}, ask_human]

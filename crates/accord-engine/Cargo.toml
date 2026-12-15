@@ -1,0 +1,23 @@
+[package]
+name = "accord-engine"
+description = "Accord's service core: check-in protocol, permissions, validation and gate rules, persona assignment, the workflow engine, event dispatch and the scheduler runtime."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+accord-core = { path = "../accord-core" }
+accord-store = { path = "../accord-store" }
+accord-board = { path = "../accord-board" }
+accord-plan = { path = "../accord-plan" }
+accord-config = { path = "../accord-config" }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+time.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

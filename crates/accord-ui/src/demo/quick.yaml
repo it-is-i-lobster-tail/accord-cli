@@ -1,0 +1,15 @@
+version: 1
+name: quick
+description: One implementation pass, accepted by the user.
+use_when: Typos, one-line fixes and other changes that are obviously right.
+
+acceptance: user
+
+agents:
+  implementer:
+    profile: claude-fast
+
+phases:
+  - id: implement
+    kind: implement
+    agent: implementer

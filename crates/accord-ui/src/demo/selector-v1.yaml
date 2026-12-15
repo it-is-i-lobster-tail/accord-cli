@@ -1,0 +1,4 @@
+version: 1
+mode: fixed
+default_plan: full
+default_difficulty: medium

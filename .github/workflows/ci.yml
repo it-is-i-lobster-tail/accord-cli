@@ -1,0 +1,103 @@
+name: Accord
+on:
+  pull_request:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  check:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 75
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.16.0'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Record the revision and test environment
+        run: |
+          mkdir -p evidence
+          {
+            git rev-parse HEAD
+            uname -srm
+            git --version
+            rustc -Vv
+            cargo --version
+            node --version
+          } | tee evidence/environment.txt
+      - run: cargo fmt --all -- --check
+      - name: Check platform scripts and endurance reporting
+        run: |
+          python3 -B -m unittest discover -s scripts/tests -p 'test_*.py'
+          bash -n scripts/check-homebrew.sh
+          sh -n scripts/check-wsl.sh
+      - name: Check Windows guest selection and artifact matching
+        if: runner.os == 'Linux'
+        shell: pwsh
+        run: ./scripts/tests/test-wsl-host.ps1
+      - name: Check packaging and inventory the locked dependencies
+        run: |
+          python3 -B -m unittest discover -s packaging -p 'test_*.py'
+          cargo fetch --locked
+          python3 packaging/inventory.py --out evidence/inventory.json --require-complete
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo build --workspace --bins --locked
+      - run: cargo test --workspace --locked --no-fail-fast -- --test-threads=4 2>&1 | tee evidence/workspace.log
+        env:
+          ACCORD_TEST_BIN_DIR: ${{ github.workspace }}/target/debug
+      - run: cargo build --workspace --release --bins --locked
+      - name: Identify the tested executables
+        run: shasum -a 256 target/{debug,release}/{accord,accordd,accord-ui-dev,accord-fakeworker} | tee evidence/sha256.txt
+      - name: Exercise the local packaging recipes without signing or publishing
+        run: |
+          target=$(rustc -vV | awk '/^host:/{print $2}')
+          python3 packaging/package.py source --out dist/source
+          python3 packaging/package.py build --target "$target" --bin-dir target/release --out dist/native
+          cp dist/source/manifest.json evidence/source.json
+          cp dist/native/manifest.json evidence/native.json
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            python3 packaging/package.py apt --packages dist/native --out dist/apt
+            dpkg-deb --extract dist/native/*.deb dist/extracted
+            base=dist/extracted/usr/lib/accord
+          else
+            pkgutil --expand-full dist/native/*.pkg dist/extracted
+            base=dist/extracted/Payload/usr/local/libexec/accord
+          fi
+          for tool in accord accordd; do
+            cmp "target/release/$tool" "$base/$tool"
+            "$base/$tool" --version
+          done
+          node scripts/check-recovery.mjs --bin-dir "$base" 2>&1 | tee evidence/recovery.log
+      - name: Install the pinned browser
+        working-directory: crates/accord-ui/tests/browser
+        run: |
+          npm ci
+          npx playwright install --with-deps chromium
+      - name: Browser suites against debug and release builds
+        working-directory: crates/accord-ui/tests/browser
+        run: |
+          for profile in debug release; do
+            ACCORD_TEST_PROFILE="$profile" UI_SHOTS="$PWD/ui-shots-$profile" \
+              npm test 2>&1 | tee "$GITHUB_WORKSPACE/evidence/browser-$profile.log"
+          done
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: evidence-${{ matrix.os }}-${{ github.sha }}
+          path: |
+            evidence/
+            crates/accord-ui/tests/browser/ui-shots*/
+          if-no-files-found: ignore
+          retention-days: 7

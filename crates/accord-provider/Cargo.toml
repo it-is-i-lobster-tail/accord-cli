@@ -1,0 +1,20 @@
+[package]
+name = "accord-provider"
+description = "Launches worker CLIs (Claude Code, Codex, scripts) that connect back to Accord as MCP clients"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+async-trait = "0.1"
+nix = { version = "0.30", default-features = false, features = ["signal", "process"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tempfile = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tokio-util = "0.7"
+
+[dev-dependencies]
+tempfile = { workspace = true }
