@@ -1018,6 +1018,59 @@ fn answer_directly_delivers_the_value_without_a_plan_change() {
 }
 
 #[test]
+fn superseded_addition_requires_approval_of_the_latest_proposal() {
+    let (mut h, job) = ask_setup("refresh_two_additions", Some(2));
+    let (claim, report) = report_in(
+        &mut h,
+        &job,
+        vec![
+            request("field", "threats", "api_url", url_field()),
+            request("field", "threats", "owner", json!({"type": "str"})),
+        ],
+    );
+    report.unwrap();
+    h.finish(&claim, accord_engine::OutcomeKind::Succeeded, "", "");
+    let qs = interface_questions(&h);
+    assert_eq!(qs.len(), 2);
+    let first = qs
+        .iter()
+        .find(|q| q.data.title.contains("api_url"))
+        .unwrap();
+    let second = qs.iter().find(|q| q.data.title.contains("owner")).unwrap();
+    h.answer(&first.rec.id, answer_key("add"));
+    h.answer(&second.rec.id, answer_key("add_and_save"));
+    assert!(h.plan_source().saved().is_empty());
+    assert_eq!(h.board().plan().unwrap().amendments.len(), 1);
+    let old = interface_questions(&h)
+        .into_iter()
+        .find(|q| q.rec.id == second.rec.id)
+        .unwrap();
+    assert_eq!(old.state, QuestionState::Withdrawn);
+    assert_eq!(old.data.interface.unwrap()["outcome"], "superseded");
+    assert!(
+        h.user(vec![ch_id(
+            Op::QuestionAnswer,
+            &old.rec.id,
+            &answer_key("add")
+        )])
+        .is_err()
+    );
+    let next = h
+        .open_questions()
+        .into_iter()
+        .find(|q| q.data.title.contains("owner"))
+        .unwrap();
+    assert_ne!(next.rec.id, old.rec.id);
+    assert_eq!(next.data.ticket, second.data.ticket);
+    h.answer(&next.rec.id, answer_key("add"));
+    let b = h.board();
+    let amended = b.plan().unwrap();
+    let fields = &amended.phase_by_id("threats").unwrap().outputs.declared;
+    assert!(fields.contains_key("api_url") && fields.contains_key("owner"));
+    assert_eq!(amended.amendments.len(), 2);
+}
+
+#[test]
 fn decline_is_final_and_a_repeat_is_refused_without_asking() {
     let (mut h, j) = ask_setup("typed_decline", None);
     let qid = raise(&mut h, &j);
