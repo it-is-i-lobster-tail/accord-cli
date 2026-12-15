@@ -191,8 +191,32 @@ fn configure(conn: &Connection, query_only: bool) -> Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "test-query-count")]
+thread_local! {
+    static READER_STATEMENTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Number of SQLite statements executed on reader connections on this test thread.
+#[cfg(feature = "test-query-count")]
+pub fn reader_statement_count() -> usize {
+    READER_STATEMENTS.get()
+}
+
 pub(crate) fn open_conn(path: &Path, query_only: bool) -> Result<Connection> {
     let conn = Connection::open(path)?;
+    #[cfg(feature = "test-query-count")]
+    let conn = {
+        let mut conn = conn;
+        if query_only {
+            conn.trace_v2(
+                rusqlite::trace::TraceEventCodes::SQLITE_TRACE_STMT,
+                Some(|_: rusqlite::trace::TraceEvent<'_>| {
+                    READER_STATEMENTS.set(READER_STATEMENTS.get() + 1);
+                }),
+            )?;
+        }
+        conn
+    };
     configure(&conn, query_only)?;
     Ok(conn)
 }
