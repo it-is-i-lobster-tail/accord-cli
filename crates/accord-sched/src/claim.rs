@@ -73,14 +73,11 @@ fn claim_tx(
     instance: &str,
     now: OffsetDateTime,
     service: &Limits,
+    candidates: &[Job],
     cfgs: &HashMap<String, Config>,
 ) -> Result<(Vec<Claimed>, Vec<BudgetHit>)> {
     let mut started = Vec::new();
     let mut hits = Vec::new();
-    let jobs = tx.claimable_jobs(now, 0)?;
-    if jobs.is_empty() {
-        return Ok((started, hits));
-    }
     let mut asgs: HashMap<String, Option<Assignment>> = HashMap::new();
     let mut get_asg = |tx: &WriteTx<'_>, id: &str| -> Option<Assignment> {
         asgs.entry(id.to_owned())
@@ -123,7 +120,12 @@ fn claim_tx(
     let mut obj_state: HashMap<String, Option<ObjectiveState>> = HashMap::new();
     let mut usage: HashMap<String, (i64, f64)> = HashMap::new();
     let mut hit_seen: HashSet<String> = HashSet::new();
-    for mut j in jobs {
+    for candidate in candidates {
+        let mut j = match tx.get_job(&candidate.id) {
+            Ok(j) if j.state == JobState::Queued && j.not_before <= now => j,
+            Ok(_) | Err(StoreError::NotFound(_)) => continue,
+            Err(e) => return Err(e.into()),
+        };
         let Some(cfg) = cfgs.get(&j.objective_id) else {
             continue;
         };
@@ -269,10 +271,42 @@ impl Scheduler {
         let eng = self.engine.clone();
         let instance = self.instance.clone();
         let now = self.clock.now();
-        let started = blocking(move || {
-            let cands = eng.query(|tx| Ok(tx.claimable_jobs(now, 0)?))?;
+        const PAGE_SIZE: usize = 32;
+        let cursors = self.lock().claim_cursors.clone();
+        let (started, page) = blocking(move || {
+            let service = eng.config().limits;
+            let (cands, mode) = eng.query(|tx| {
+                let (active, managers) = tx.occupied_slots()?;
+                let full = service.max_concurrent_jobs > 0
+                    && active - managers.min(1) >= service.max_concurrent_jobs;
+                if full && managers > 0 {
+                    return Ok((Vec::new(), None));
+                }
+                let mode = usize::from(full);
+                let after = cursors[mode].as_ref();
+                let mut jobs = tx.claim_page(now, full, after, PAGE_SIZE)?;
+                if jobs.is_empty() && after.is_some() {
+                    jobs = tx.claim_page(now, full, None, PAGE_SIZE)?;
+                }
+                Ok((jobs, Some(mode)))
+            })?;
+            let page = mode.map(|mode| {
+                (
+                    mode,
+                    cands.last().filter(|_| cands.len() == PAGE_SIZE).map(|j| {
+                        (
+                            if mode == 1 {
+                                j.not_before
+                            } else {
+                                j.created_at
+                            },
+                            j.id.clone(),
+                        )
+                    }),
+                )
+            });
             if cands.is_empty() {
-                return Ok(Vec::new());
+                return Ok((Vec::new(), page));
             }
             // Resolve configs outside the write transaction.
             let mut cfgs: HashMap<String, Config> = HashMap::new();
@@ -291,16 +325,18 @@ impl Scheduler {
                         "objective config unavailable; skipping its jobs"),
                 }
             }
-            let service = eng.config().limits;
             eng.exec(|tx| {
-                let (started, hits) = claim_tx(tx, &instance, now, &service, &cfgs)?;
+                let (started, hits) = claim_tx(tx, &instance, now, &service, &cands, &cfgs)?;
                 for hit in hits {
                     eng.budget_exhausted_in(tx, &hit.objective_id, &hit.reason)?;
                 }
-                Ok(started)
+                Ok((started, page))
             })
         })
         .await?;
+        if let Some((mode, cursor)) = page {
+            self.lock().claim_cursors[mode] = cursor;
+        }
         let n = started.len();
         for c in started {
             self.start(c);

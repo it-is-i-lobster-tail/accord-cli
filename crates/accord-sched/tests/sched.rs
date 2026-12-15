@@ -61,6 +61,73 @@ fn running_per_provider(fx: &Fx) -> (usize, usize) {
 // ---------------------------------------------------------------- claims
 
 #[tokio::test(flavor = "multi_thread")]
+async fn saturated_queue_skips_admission_and_pages_past_ineligible_jobs() {
+    let mut cfg = test_config();
+    cfg.limits.max_concurrent_jobs = 1;
+    let fx = Fx::with_config(cfg);
+    let gate = Gate::new();
+    fx.set_all(gate.behavior());
+    let first = fx.create(None);
+    let template = research_job(&fx, &first);
+    assert_eq!(fx.sched.tick_once().await.unwrap(), 1);
+    let later = fx.create(None);
+    let eligible = research_job(&fx, &later);
+    fx.eng
+        .exec(|tx| {
+            let rec = tx.get_record(&first)?;
+            for i in 0..1000 {
+                let mut paused = rec.clone();
+                paused.id = format!("paused-{i}");
+                paused.objective_id = paused.id.clone();
+                paused.state = "paused".into();
+                tx.create_record(paused, "user", "")?;
+                let mut job = template.clone();
+                job.id = format!("backlog-{i}");
+                job.dedupe_key = job.id.clone();
+                job.objective_id = format!("paused-{i}");
+                job.created_at = eligible.created_at - time::Duration::seconds(1);
+                tx.insert_job(&job)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    // Every admission of an unpinned objective writes its repository pin.
+    let pins = || {
+        fx.eng
+            .query(|tx| {
+                let mut count = 0;
+                for i in 0..1000 {
+                    count += usize::from(
+                        tx.get_meta(&format!("engine.repository.paused-{i}"))?
+                            .is_some(),
+                    );
+                }
+                Ok(count)
+            })
+            .unwrap()
+    };
+    assert_eq!(fx.sched.tick_once().await.unwrap(), 0);
+    assert_eq!(pins(), 0);
+    gate.open();
+    fx.sched.wait_idle().await;
+    let mut previous = 0;
+    for _ in 0..35 {
+        fx.sched.tick_once().await.unwrap();
+        fx.sched.wait_idle().await;
+        let current = pins();
+        assert!(
+            current - previous <= 32,
+            "admission writes exceeded one page"
+        );
+        previous = current;
+        if fx.job(&eligible.id).attempts > 0 {
+            return;
+        }
+    }
+    panic!("later eligible job starved");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn claim_respects_global_and_provider_limits() {
     let mut cfg = test_config();
     cfg.limits.max_concurrent_jobs = 3;
