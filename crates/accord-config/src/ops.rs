@@ -171,7 +171,10 @@ impl ConfigRepo {
         outside: Option<SyncReport>,
     ) -> Result<Committed> {
         let paths: Vec<String> = edits.iter().map(Edit::pathspec).collect();
-        let result = self.apply_inner(edits, &paths, subject, by);
+        let tx = crate::IndexTransaction::begin(self)?;
+        let result = self
+            .apply_inner(edits)
+            .and_then(|()| tx.commit_staged(Some(&paths), subject, by));
         match result {
             Ok((committed_id, changed, files, subject)) => Ok(Committed {
                 short_id: self.short(&committed_id)?,
@@ -183,19 +186,13 @@ impl ConfigRepo {
                 outside_edits: outside,
             }),
             Err(e) => {
-                self.restore(&paths);
+                tx.repo.restore(&paths)?;
                 Err(e)
             }
         }
     }
 
-    fn apply_inner(
-        &self,
-        edits: &[Edit],
-        paths: &[String],
-        subject: &str,
-        by: &ChangeBy,
-    ) -> Result<(String, bool, Vec<String>, String)> {
+    fn apply_inner(&self, edits: &[Edit]) -> Result<()> {
         let root = self.root().to_path_buf();
         for e in edits {
             match e {
@@ -217,42 +214,30 @@ impl ConfigRepo {
                 }
             }
         }
-        self.commit_staged(Some(paths), subject, by)
+        Ok(())
     }
 
-    /// Stages `paths` (everything for `None`) and commits; no commit when
-    /// nothing changed.
-    pub(crate) fn commit_staged(
-        &self,
-        paths: Option<&[String]>,
-        subject: &str,
-        by: &ChangeBy,
-    ) -> Result<(String, bool, Vec<String>, String)> {
-        let staged = self.stage(paths)?;
-        let (subject, msg) = commit_message(subject, by);
-        if staged.is_empty() {
-            return Ok((self.head_locked()?, false, Vec::new(), subject));
-        }
-        let id = self.git_commit(&msg)?;
-        Ok((id, true, staged, subject))
-    }
-
-    /// Best effort: puts `paths` back to their HEAD content.
-    pub(crate) fn restore(&self, paths: &[String]) {
-        let mut reset = vec!["reset", "-q", "--"];
-        reset.extend(paths.iter().map(String::as_str));
-        let _ = self.git().run(&reset);
+    /// Restore the work tree independently of a Git writer holding index.lock.
+    pub(crate) fn restore(&self, paths: &[String]) -> Result<()> {
+        self.git().run(&["read-tree", "HEAD"])?;
         for p in paths {
-            let spec = format!("HEAD:{p}");
-            if self.git().run(&["cat-file", "-e", &spec]).is_ok() {
-                let _ = self.git().run(&["checkout", "-q", "HEAD", "--", p]);
-            } else {
+            if self
+                .git()
+                .run_bytes(&["ls-tree", "-z", "HEAD", "--", p])?
+                .is_empty()
+            {
                 let full = self.root().join(p);
-                let _ = fsutil::remove_file(&full);
-                let _ = fsutil::remove_dir_all(&full);
+                if full.is_dir() {
+                    fsutil::remove_dir_all(&full)
+                } else {
+                    fsutil::remove_file(&full)
+                }
+                .map_err(|e| fsutil::io_error(&full, &e))?;
+            } else {
+                self.git().run(&["restore", "--worktree", "--", p])?;
             }
         }
-        let _ = fsutil::privatise_tree(self.root());
+        fsutil::privatise_tree(self.root()).map_err(|e| fsutil::io_error(self.root(), &e))
     }
 
     /// Validates and commits plan `name` (`plans/<name>.yaml`). Refused,
@@ -273,7 +258,7 @@ impl ConfigRepo {
     ) -> Result<Committed> {
         files::check_name("plan", name)?;
         check_size(yaml, crate::MAX_YAML_BYTES)?;
-        let _g = self.guard();
+        let _g = self.guard()?;
         let outside = self.sync_locked()?;
         let state = self.read_state()?;
         let before = state.evaluate(&self.config());
@@ -309,7 +294,7 @@ impl ConfigRepo {
     /// error's details list the `referrers`.
     pub fn delete_plan(&self, name: &str, by: &ChangeBy) -> Result<Committed> {
         files::check_name("plan", name)?;
-        let _g = self.guard();
+        let _g = self.guard()?;
         let outside = self.sync_locked()?;
         let state = self.read_state()?;
         if !state.plans.contains_key(name) {
@@ -386,7 +371,7 @@ impl ConfigRepo {
     /// `projects.yaml` invalid.
     pub fn save_selector(&self, yaml: &str, by: &ChangeBy) -> Result<Committed> {
         check_size(yaml, crate::MAX_YAML_BYTES)?;
-        let _g = self.guard();
+        let _g = self.guard()?;
         let outside = self.sync_locked()?;
         let state = self.read_state()?;
         let before = state.evaluate(&self.config());
@@ -403,7 +388,7 @@ impl ConfigRepo {
     /// Validates and commits the whole `projects.yaml`.
     pub fn save_projects(&self, yaml: &str, by: &ChangeBy) -> Result<Committed> {
         check_size(yaml, crate::MAX_YAML_BYTES)?;
-        let _g = self.guard();
+        let _g = self.guard()?;
         let outside = self.sync_locked()?;
         let state = self.read_state()?;
         let before = state.evaluate(&self.config());
@@ -456,7 +441,7 @@ impl ConfigRepo {
         if let Ok(v) = serde_json::to_value(project) {
             check_value_chars(&format!("project {:?}", project.name), "", &v)?;
         }
-        let _g = self.guard();
+        let _g = self.guard()?;
         let outside = self.sync_locked()?;
         let state = self.read_state()?;
         let before = state.evaluate(&self.config());
@@ -479,7 +464,7 @@ impl ConfigRepo {
     /// parsed form, see [`ConfigRepo::save_project`]).
     pub fn delete_project(&self, name: &str, by: &ChangeBy) -> Result<Committed> {
         files::check_name("project", name)?;
-        let _g = self.guard();
+        let _g = self.guard()?;
         let outside = self.sync_locked()?;
         let state = self.read_state()?;
         let before = state.evaluate(&self.config());
@@ -497,7 +482,7 @@ impl ConfigRepo {
     /// `skills/<name>/SKILL.md`.
     pub fn save_skill(&self, name: &str, content: &str, by: &ChangeBy) -> Result<Committed> {
         files::check_name("skill", name)?;
-        let _g = self.guard();
+        let _g = self.guard()?;
         let outside = self.sync_locked()?;
         let state = self.read_state()?;
         let before = state.evaluate(&self.config());
@@ -518,7 +503,7 @@ impl ConfigRepo {
     /// `referrers` in the details, while a valid plan references it.
     pub fn delete_skill(&self, name: &str, by: &ChangeBy) -> Result<Committed> {
         files::check_name("skill", name)?;
-        let _g = self.guard();
+        let _g = self.guard()?;
         let outside = self.sync_locked()?;
         let state = self.read_state()?;
         if !state.skills.contains_key(name) {
@@ -544,7 +529,7 @@ impl ConfigRepo {
     /// problems (e.g. the service configuration lacks a profile the
     /// built-ins name); they are reported.
     pub fn init_builtins(&self, force: bool, by: &ChangeBy) -> Result<InitOutcome> {
-        let _g = self.guard();
+        let _g = self.guard()?;
         let outside = self.sync_locked()?;
         let state = self.read_state()?;
         let mut targets: Vec<(ConfigFile, &str)> = builtin::BUILTIN_PLANS
@@ -582,5 +567,88 @@ impl ConfigRepo {
             files: entries,
             committed,
         })
+    }
+}
+
+impl crate::IndexTransaction {
+    pub(crate) fn commit_staged(
+        &self,
+        paths: Option<&[String]>,
+        subject: &str,
+        by: &ChangeBy,
+    ) -> Result<(String, bool, Vec<String>, String)> {
+        self.repo.stage(paths)?;
+        let staged = self.repo.staged_files(paths)?;
+        let (subject, message) = commit_message(subject, by);
+        if staged.is_empty() {
+            return Ok((self.repo.head_locked()?, false, Vec::new(), subject));
+        }
+        let id = self.commit(&message)?;
+        Ok((id, true, staged, subject))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::process::{Command, Stdio};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn index_locked_after_sync_restores_every_edited_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = ConfigRepo::open(
+            dir.path(),
+            &accord_core::Config::default(),
+            Arc::new(accord_core::TestClock::default()),
+        )
+        .unwrap();
+        let plan = ConfigFile::Plan("existing".to_owned());
+        let new = ConfigFile::Plan("new".to_owned());
+        let by = ChangeBy::new(crate::Actor::Cli);
+        let _guard = repo.guard().unwrap();
+        repo.apply(
+            &[Edit::Write(plan.clone(), "original".into())],
+            "seed",
+            &by,
+            None,
+        )
+        .unwrap();
+        let head = repo.head_locked().unwrap();
+        assert!(repo.sync_locked().unwrap().is_none());
+
+        let mut git = Command::new("git")
+            .current_dir(repo.root())
+            .args(["update-index", "--index-info"])
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let lock = repo.root().join(".git/index.lock");
+        let start = Instant::now();
+        while !lock.exists() {
+            assert!(git.try_wait().unwrap().is_none() && start.elapsed() < Duration::from_secs(10));
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let index = repo.root().join(".git/index");
+        let before = fs::read(&index).unwrap();
+        let edits = [
+            Edit::Write(plan.clone(), "rejected".into()),
+            Edit::Write(new.clone(), "rejected".into()),
+        ];
+        let error = repo.apply(&edits, "rejected", &by, None).unwrap_err();
+        assert!(error.to_string().contains("index.lock"), "{error}");
+        assert_eq!(
+            fs::read_to_string(repo.root().join(plan.rel_path())).unwrap(),
+            "original"
+        );
+        assert!(!repo.root().join(new.rel_path()).exists());
+        assert!(lock.exists());
+        assert_eq!(fs::read(index).unwrap(), before);
+        drop(git.stdin.take());
+        assert!(git.wait().unwrap().success());
+        assert!(repo.sync_locked().unwrap().is_none());
+        assert_eq!(repo.head_locked().unwrap(), head);
     }
 }

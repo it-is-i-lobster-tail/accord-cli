@@ -134,6 +134,16 @@ Directories are created 0700.
 | `logs/` | `<attempt>.log` worker logs (0600, token redacted); launchd stdout/stderr |
 | `backups/<timestamp>/` | backups (`accord backup`; files 0600); retention keeps `retention.keep_backups` automatically named snapshots, including the one just written. Explicit destinations and legacy snapshots without a retention marker are preserved |
 
+Configuration operations, including first-time initialization, require an exclusive
+lock on `config/.git/accord.lock`. Keep this file in place. Accord stages
+changes in a private index. To commit, it acquires Git’s index lock, verifies
+the shared index still matches its starting state, and publishes the new index.
+If Git reports a
+lock such as `config/.git/index.lock`, allow the writer to finish and retry.
+For crash recovery, stop Accord and verify that every Git process or editor
+using this repository has exited. Remove only the abandoned lock named by
+Git, inspect the repository with `git status`, and retry the operation.
+
 Branches created in the user's repository: `accord/<objective>/<task>`,
 `accord/<objective>/integration`. Nothing is pushed.
 
