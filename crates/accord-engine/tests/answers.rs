@@ -323,3 +323,69 @@ fn escalation_answer_does_not_revisit() {
     assert_eq!(q[0].kind, JobKind::Design);
     assert!(!job_input(&q[0]).to_string().contains(&qid));
 }
+
+#[test]
+fn worker_checkin_consistent_during_answer() {
+    let mut h = Harness::new("worker_checkin_consistent_during_answer");
+    h.create(vec![]);
+    let claimed = h.claim(&h.queued()[0].id);
+    h.report_as(&claimed.who, vec![wide_question("format?", None)])
+        .expect("ask");
+    let question = h.open_questions()[0].rec.id.clone();
+    let cursor = h.max_seq();
+    let eng = h.eng.clone();
+    let before = eng
+        .worker_checkin(&claimed.who, |_| {
+            h.must_user(vec![ch_id(Op::QuestionAnswer, &question, &opt("eq"))]);
+            &[accord_core::record::Kind::Question]
+        })
+        .unwrap();
+    let after = eng
+        .worker_checkin(&claimed.who, |_| &[accord_core::record::Kind::Question])
+        .unwrap();
+    assert_eq!(before.board.cursor(), cursor);
+    assert_eq!(after.board.cursor(), h.max_seq());
+    assert!(after.board.cursor() > cursor);
+    for (checkin, status) in [(before, "open"), (after, "answered")] {
+        assert_eq!(
+            checkin
+                .records
+                .iter()
+                .find(|r| r.id == question)
+                .unwrap()
+                .state,
+            status
+        );
+        assert_eq!(checkin.board.job_tickets(&checkin.job.id)[0].status, status);
+    }
+}
+
+#[test]
+fn worker_checkin_query_count_is_constant() {
+    let mut h = Harness::new("worker_checkin_query_count_is_constant");
+    h.create(vec![]);
+    let job = h.queued().remove(0);
+    let claimed = h.claim(&job.id);
+    let measure = |jobs| {
+        let start = accord_store::reader_statement_count();
+        let checkin = h.eng.worker_checkin(&claimed.who, |_| &[]).unwrap();
+        let count = accord_store::reader_statement_count() - start;
+        assert_eq!(checkin.board.jobs().len(), jobs);
+        assert!(count > 0);
+        eprintln!("{jobs} jobs: {count} reader statements");
+        count
+    };
+    let one = measure(1);
+    h.eng
+        .exec(|tx| {
+            for i in 1..100 {
+                let mut copy = job.clone();
+                copy.id = format!("job_extra_{i}");
+                copy.dedupe_key = copy.id.clone();
+                assert!(tx.insert_job(&copy)?);
+            }
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(measure(100), one);
+}
