@@ -328,10 +328,11 @@ async fn legacy_document_fields_in_checkin() {
     let obj = start(&env, &user).await;
     let author = next_job(&env, &obj, JobKind::Custom);
     let worker = env.client(&author.token).await;
+    let approved_body = "x".repeat(64 * 1024);
     Env::call(
         &worker,
         "accord_submit_output",
-        json!({"title": "T", "summary": "S", "body": "B", "data": {"risk_level": "high"}}),
+        json!({"title": "T", "summary": "S", "body": approved_body, "data": {"risk_level": "high"}}),
     )
     .await;
     env.finish(&author, OutcomeKind::Succeeded);
@@ -364,7 +365,7 @@ async fn legacy_document_fields_in_checkin() {
     let checkin = Env::call(&worker, "accord_checkin", json!({})).await;
     assert_eq!(
         checkin["inputs"]["threats"],
-        json!({"title": "T", "summary": "S", "body": "B", "risk_level": "high"})
+        json!({"title": "T", "summary": "S", "body": approved_body, "risk_level": "high"})
     );
     let documents = checkin["records"].as_array().unwrap();
     let output = documents

@@ -389,8 +389,40 @@ fn call_phase(c: &Call) -> String {
 async fn custom_kinds_reach_prompts_tools_and_workspaces() {
     let fx = Fx::new();
     let cfg_dir = tempfile::tempdir().unwrap();
-    install_as(&fx, cfg_dir.path(), "kinds", KINDS_PLAN);
-    play_all(&fx);
+    let plan = KINDS_PLAN.replace(
+        "[objective, task, threats]",
+        "[objective, task, threats.body]",
+    );
+    install_as(&fx, cfg_dir.path(), "kinds", &plan);
+    fn threats_body() -> String {
+        let prefix = "DOC-BODY-threats";
+        format!("{prefix}{}", "x".repeat(64 * 1024 - prefix.len()))
+    }
+    fx.set_all(behave(|c: Ctx| async move {
+        let job = c.job.as_ref().unwrap();
+        let result = if job.kind == JobKind::Custom
+            && job
+                .input
+                .as_ref()
+                .is_some_and(|input| input["phase"] == "threats")
+        {
+            c.report(vec![ch(
+                Op::OutputSubmit,
+                &accord_core::ops::OutputSubmit {
+                    phase: String::new(),
+                    title: "DOC-TITLE-threats".into(),
+                    summary: "DOC-SUMMARY-threats".into(),
+                    body: threats_body(),
+                    data: Some(serde_json::json!({"marker": "DOC-DATA-threats"})),
+                },
+            )])
+            .await
+        } else {
+            c.play().await
+        };
+        result.map_err(|e| ProviderError::Config(format!("{e:?}")))?;
+        Ok(c.ok())
+    }));
     let obj = fx.create_plan("kinds");
     let (stop, h) = fx.start();
     fx.wait_for("objective completed", 60, |fx| {
@@ -477,6 +509,7 @@ async fn custom_kinds_reach_prompts_tools_and_workspaces() {
             work.inv.prompt
         );
     }
+    assert_eq!(work.inv.prompt.matches(&threats_body()).count(), 1);
     assert!(!work.inv.allow_network);
     assert!(!work.inv.system_prompt.contains("KIND-INSTR-DOCS"));
 
@@ -493,7 +526,14 @@ async fn custom_kinds_reach_prompts_tools_and_workspaces() {
     assert!(!inv.system_prompt.contains(tools::SUBMIT_OUTPUT.name));
     assert!(!inv.allow_network, "the docs kind grants no network");
     // Its handoff lists threats only.
-    assert!(inv.prompt.contains("DOC-BODY-threats"), "{}", inv.prompt);
+    assert_eq!(inv.prompt.matches(&threats_body()).count(), 1);
+    for unrelated in [
+        "DOC-TITLE-threats",
+        "DOC-SUMMARY-threats",
+        "DOC-DATA-threats",
+    ] {
+        assert!(!inv.prompt.contains(unrelated), "unexpected {unrelated}");
+    }
     assert!(!inv.prompt.contains("DOC-BODY-notes"), "{}", inv.prompt);
     let revs = fx.calls_of(JobKind::Review);
     let rev = revs.iter().find(|c| call_phase(c) == "docs").unwrap();
