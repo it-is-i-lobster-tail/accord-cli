@@ -659,6 +659,7 @@ impl Wtx<'_, '_> {
         wants: &mut Vec<Want>,
     ) -> Result<Option<Step>> {
         let custom = phase.kind.is_custom().then(|| phase.id.clone());
+        let mut changed = false;
         for t in tasks {
             if b.task_blocked_by_question(&t.rec.id) {
                 continue;
@@ -674,9 +675,7 @@ impl Wtx<'_, '_> {
                     if !ready {
                         continue;
                     }
-                    if self.start_task(b, t)? {
-                        return Ok(Some(Step::Changed));
-                    }
+                    changed |= self.start_task(b, t)?;
                 }
                 TaskState::Implementing => {
                     let mut input = vec![
@@ -724,7 +723,8 @@ impl Wtx<'_, '_> {
                         let commit = t.data.candidate_commit.clone();
                         self.approve_as(&t.rec, &commit, Persona::Coordinator, NO_CHECK)?;
                         self.set_state(&t.rec.id, TaskState::Approved.as_str(), COORDINATOR)?;
-                        return Ok(Some(Step::Changed));
+                        changed = true;
+                        continue;
                     }
                     let mut input = vec![
                         ("task", tref),
@@ -755,14 +755,14 @@ impl Wtx<'_, '_> {
                 }
                 TaskState::Approved if b.task_approved(t) && b.human_needed(phase) => {
                     let subject = format!("{}:{}@{}", phase.id, t.rec.id, t.data.candidate_commit);
-                    if self.ask_phase_approval(b, phase, &subject, vec![t.rec.id.clone()])? {
-                        return Ok(Some(Step::Changed));
-                    }
+                    changed |=
+                        self.ask_phase_approval(b, phase, &subject, vec![t.rec.id.clone()])?;
                 }
                 _ => {}
             }
         }
-        Ok(None)
+        // Rebuild wants from the updated revisions before reconciling jobs.
+        Ok(changed.then_some(Step::Changed))
     }
 
     /// A custom `changes` phase: the service opens the phase's task (once),
