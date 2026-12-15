@@ -459,6 +459,9 @@ impl Wtx<'_, '_> {
                         "{id} cannot share an answer with {target}: only equivalent ordinary questions can be merged"
                     )));
                 }
+                if b.merge_would_cycle(&target, &p.merges) {
+                    return Err(Error::invalid("merged questions would form a cycle"));
+                }
                 "add_context"
             }
             "digest" => {
@@ -474,7 +477,22 @@ impl Wtx<'_, '_> {
                 )));
             }
         };
+        let context_sequence = if p.kind == "context" {
+            let last = b
+                .manager_notes()
+                .iter()
+                .filter_map(|n| n.data.context_sequence)
+                .max()
+                .unwrap_or(0);
+            Some(
+                last.checked_add(1)
+                    .ok_or_else(|| Error::invalid("context sequence exhausted"))?,
+            )
+        } else {
+            None
+        };
         self.manager_note(ManagerNote {
+            context_sequence,
             ability: ability.into(),
             kind: p.kind.clone(),
             target,
