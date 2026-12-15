@@ -1009,6 +1009,41 @@ async fn resume_failure_falls_back_to_fresh_session() {
     let a = &fx.attempts(&j.id)[1];
     assert_eq!(a.state, AttemptState::Succeeded);
     assert_eq!(a.session_id, "fresh-thread");
+    let log = fx
+        .eng
+        .get_artifact(&Identity::User, &a.log.as_ref().unwrap().sha256)
+        .unwrap();
+    assert_eq!(
+        String::from_utf8(log)
+            .unwrap()
+            .matches("fake worker log")
+            .count(),
+        2
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn resume_submission_before_empty_exit_ends_attempt() {
+    let fx = Fx::new();
+    fx.set_all(behave(|c: Ctx| async move {
+        if c.inv.resume {
+            c.play().await.unwrap();
+            return Err(ProviderError::Exit {
+                code: 1,
+                stderr_tail: String::new(),
+                message: "no such session".into(),
+                partial: None,
+            });
+        }
+        Ok(c.ok())
+    }));
+    let obj = fx.create(None);
+    let j = research_job(&fx, &obj);
+    fx.tick().await;
+    fx.step_until("second attempt", |fx| fx.attempts(&j.id).len() == 2)
+        .await;
+    assert_eq!(fx.calls_of(JobKind::Research).len(), 2);
+    assert_eq!(fx.attempts(&j.id)[1].state, AttemptState::Succeeded);
 }
 
 #[tokio::test(flavor = "multi_thread")]
