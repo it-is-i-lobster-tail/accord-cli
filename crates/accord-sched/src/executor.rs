@@ -72,9 +72,6 @@ fn prepare_attempt(
         .assignment(&c.asg.id)
         .cloned()
         .unwrap_or_else(|| c.asg.clone());
-    if let Err(e) = accord_engine::permission::check_checker_job(&board, &cfg, &c.job, &asg) {
-        return done(OutcomeKind::Failed, e.code.as_str(), e.message);
-    }
     let Some(profile) = cfg.profiles.get(&asg.profile).cloned() else {
         return done(
             OutcomeKind::Failed,
@@ -130,6 +127,9 @@ fn prepare_attempt(
             );
         }
     };
+    if let Err(e) = accord_engine::permission::check_checker_job(&board, &cfg, &c.job, &asg) {
+        return done(OutcomeKind::Failed, e.code.as_str(), e.message);
+    }
     let feedback = prior_feedback(&board, &c.job, &c.attempt);
     let config_dir = eng.plan_snapshot().ok().and_then(|s| s.config_dir);
     let extras = match crate::planned::plan_extras(eng, &board, &c.job, config_dir.as_deref()) {
