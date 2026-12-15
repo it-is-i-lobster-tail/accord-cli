@@ -132,7 +132,7 @@ Directories are created 0700.
 | `worktrees/<objective>/` | Task and integration checkouts with original base in `.origin`, task base in `.base.json` and a guard for a recovered integration. Review, verification and read checkouts are disposable. |
 | `trust/` | Local grants binding the canonical checkout and its Git metadata to this home |
 | `logs/` | `<attempt>.log` worker logs (0600, token redacted); launchd stdout/stderr |
-| `backups/<timestamp>/` | backups (`accord backup`; files 0600); the newest `retention.keep_backups` kept |
+| `backups/<timestamp>/` | backups (`accord backup`; files 0600); retention keeps `retention.keep_backups` automatically named snapshots, including the one just written. Explicit destinations and legacy snapshots without a retention marker are preserved |
 
 Branches created in the user's repository: `accord/<objective>/<task>`,
 `accord/<objective>/integration`. Nothing is pushed.
