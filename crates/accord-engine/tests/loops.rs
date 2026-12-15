@@ -368,6 +368,58 @@ phases:
 }
 
 #[test]
+fn running_implementation_reassigns_only_after_its_attempt_ends() {
+    let mut h = Harness::new("running_implementation_reassigns");
+    for profile in ["claude", "codex"] {
+        h.add_plan(
+            profile,
+            &format!(
+                "version: 1
+name: {profile}
+acceptance: none
+agents:
+  author: {{profile: {profile}}}
+phases:
+  - id: implement
+    kind: implement
+    agent: author
+"
+            ),
+        );
+    }
+    h.create_with(vec![], Some("claude"), None, None).unwrap();
+    let job = h.run_until(JobKind::Implement);
+    let old = h.claim(&job.id);
+    let changes = default_behavior(&mut h, &job);
+    h.must_user(vec![ch_id(
+        Op::ObjectiveSetPlan,
+        &h.obj,
+        &ObjectiveSetPlan {
+            plan: Some("codex".into()),
+            ..Default::default()
+        },
+    )]);
+    assert_eq!(h.job(&job.id).state, JobState::Cancelled);
+    assert_eq!(h.job(&job.id).assignment_id, job.assignment_id);
+    want_code(
+        h.report_as(&old.who, changes.clone()),
+        accord_core::Code::Unauthorized,
+    );
+
+    h.finish(&old, OutcomeKind::Abandoned, "", "");
+    let queued = h.queued();
+    assert_eq!(queued.len(), 1);
+    assert_eq!(queued[0].id, job.id);
+    assert_eq!(h.asg(&queued[0].assignment_id).provider, "codex");
+    h.run_job(&queued[0]).expect("replacement publishes");
+    assert_eq!(h.job(&job.id).attempts, 2);
+    want_code(
+        h.report_as(&old.who, changes),
+        accord_core::Code::Unauthorized,
+    );
+}
+
+#[test]
 fn review_cycles_escalation() {
     let mut h = Harness::new("review_cycles_escalation");
     h.on.insert(JobKind::Review, always_challenge());
