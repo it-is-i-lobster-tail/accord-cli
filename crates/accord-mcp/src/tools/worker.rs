@@ -1156,6 +1156,13 @@ fn checkin(ctx: &Ctx<'_>, _: &Args) -> Result<Value, ToolError> {
             }
             Kind::Criterion if r.state == CriterionState::Removed.as_str() => {}
             Kind::Section if r.state == SectionState::Removed.as_str() => {}
+            Kind::Output => {
+                let mut record = to_json(r)?;
+                if let Some(extra) = record["data"].get_mut("data") {
+                    accord_core::record::Output::remove_canonical_fields(extra);
+                }
+                records.push(record);
+            }
             _ => records.push(to_json(r)?),
         }
     }
