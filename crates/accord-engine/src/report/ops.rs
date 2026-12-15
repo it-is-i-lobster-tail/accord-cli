@@ -718,13 +718,10 @@ pub(crate) fn apply(w: &mut Wtx<'_, '_>, i: usize, ch: &Change) -> Result<()> {
                 qv.state = QuestionState::Open;
             }
             validation::question_answer(&qv, &ans)?;
-            // Duplicates the manager merged into this item share its answer
-            // (an interface request keeps its own answer: its outcome is
-            // specific to the request), when the answer fits them.
+            // Only ordinary duplicates returned by the board share the answer.
             let merged: Vec<accord_board::Question> = b
                 .merged_open(&r.id)
                 .into_iter()
-                .filter(|m| m.data.escalation != Some(Escalation::InterfaceRequest))
                 .filter(|m| validation::question_answer(m, &ans).is_ok())
                 .cloned()
                 .collect();
