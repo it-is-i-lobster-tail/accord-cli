@@ -160,7 +160,7 @@ picks what it receives with `inputs`: built-in items (`objective`,
 `criteria`, `task`, ...), a whole earlier phase (`design`) or one field
 (`design.risk`). Only earlier phases can be named. Without `inputs` the
 phase gets the default set for its kind plus every earlier typed field, so
-list inputs only to narrow. `handoff` is the older name of `inputs`; write
+list inputs only to narrow. Independent verifiers omit breakdown, implementation and task-scoped outputs by default. Use `inputs: [$defaults, implement.head]` to retain the defaults and grant a single implementation field. A checker uses its own `check.inputs`. `handoff` is the older name of `inputs`; write
 `inputs` in new plans.
 
 ```yaml

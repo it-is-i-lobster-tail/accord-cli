@@ -30,6 +30,10 @@ pub enum InterfaceRequest {
         from_phase: String,
         /// The phase that asks for it.
         to_phase: String,
+        /// Whether the receiving worker checks this phase.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        checker: bool,
+
         /// The field name.
         name: String,
         /// Its declaration.
@@ -51,6 +55,14 @@ pub enum InterfaceRequest {
 }
 
 impl InterfaceRequest {
+    /// The receiving role for a field request.
+    pub fn field_checker(&self) -> Option<bool> {
+        match self {
+            Self::Field { checker, .. } => Some(*checker),
+            Self::TalkTo { .. } => None,
+        }
+    }
+
     /// The asking phase (whose `max_interface_requests` applies).
     pub fn asker(&self) -> &str {
         match self {
@@ -80,6 +92,9 @@ pub enum InterfaceChange {
         phase: String,
         /// The entry.
         input: Handoff,
+        /// Whether the receiving worker checks this phase.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        checker: bool,
     },
     /// A `talk_to` entry added.
     TalkTo {
@@ -230,6 +245,7 @@ fn plan_changes(
             from_phase,
             name,
             field,
+            checker,
             ..
         } => {
             let supplier = present(plan, from_phase, "supplying")?;
@@ -266,7 +282,11 @@ fn plan_changes(
                     field: field.clone(),
                 }),
             }
-            if let Some(list) = &asker.handoff {
+            if *checker && asker.check.is_none() {
+                return refuse("the receiving phase has no checker");
+            }
+            {
+                let list = asker.typed_inputs(plan, *checker);
                 let covered = list.iter().any(|h| {
                     h.phase() == Some(supplier.id.as_str())
                         || h.field() == Some((supplier.id.as_str(), name.as_str()))
@@ -274,6 +294,7 @@ fn plan_changes(
                 if !covered {
                     changes.push(InterfaceChange::Input {
                         phase: asker.id.clone(),
+                        checker: *checker,
                         input: Handoff::Field(supplier.id.clone(), name.clone()),
                     });
                 }
@@ -329,11 +350,20 @@ fn apply_resolved(plan: &mut ResolvedPlan, change: &InterfaceChange) {
                 p.outputs.declared.insert(name.clone(), field.clone());
             }
         }
-        InterfaceChange::Input { phase, input } => {
+        InterfaceChange::Input {
+            phase,
+            input,
+            checker,
+        } => {
             if let Some(p) = plan.phases.iter_mut().find(|p| p.id == *phase)
-                && let Some(list) = &mut p.handoff
+                && let Some(list) = if *checker {
+                    p.check.as_mut().map(|c| &mut c.handoff)
+                } else {
+                    Some(&mut p.handoff)
+                }
             {
-                list.push(input.clone());
+                list.get_or_insert_with(|| vec![Handoff::Defaults])
+                    .push(input.clone());
             }
         }
         InterfaceChange::TalkTo { phase, entry } => {
@@ -393,23 +423,29 @@ fn amend_file(
                     ));
                 }
             },
-            InterfaceChange::Input { input, .. } => {
-                let key = if phase.inputs.is_some() {
-                    "inputs"
+            InterfaceChange::Input { input, checker, .. } => {
+                let (inputs, handoff) = if *checker {
+                    let Some(check) = &mut phase.check else {
+                        problems.push(Problem::new(
+                            format!("phases.{id}.check"),
+                            "the receiving phase has no checker",
+                        ));
+                        continue;
+                    };
+                    (&mut check.inputs, &mut check.handoff)
                 } else {
-                    "handoff"
+                    (&mut phase.inputs, &mut phase.handoff)
                 };
-                let list = if phase.inputs.is_some() {
-                    phase.inputs.as_mut()
+                let (key, list) = if handoff.is_some() {
+                    ("handoff", handoff)
                 } else {
-                    phase.handoff.as_mut()
+                    ("inputs", inputs)
                 };
-                if let Some(list) = list
-                    && !list.iter().any(|h| {
-                        h == input
-                            || (input.source_phase().is_some() && h.phase() == input.source_phase())
-                    })
-                {
+                let list = list.get_or_insert_with(|| vec![Handoff::Defaults]);
+                if !list.iter().any(|h| {
+                    h == input
+                        || (input.source_phase().is_some() && h.phase() == input.source_phase())
+                }) {
                     list.push(input.clone());
                     edits.push((
                         id.clone(),
@@ -507,7 +543,17 @@ fn fragment_diff(plan: &str, changes: &[InterfaceChange]) -> String {
                     to_flow(&serde_json::to_value(field).unwrap_or_default())
                 ),
             ),
-            InterfaceChange::Input { phase, input } => (phase, format!("+    inputs: + {input}")),
+            InterfaceChange::Input {
+                phase,
+                input,
+                checker,
+            } => (
+                phase,
+                format!(
+                    "+    {}inputs: + {input}",
+                    if *checker { "check." } else { "" }
+                ),
+            ),
             InterfaceChange::TalkTo { phase, entry } => {
                 (phase, format!("+    talk_to: + {}", talk_flow(entry)))
             }

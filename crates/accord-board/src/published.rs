@@ -45,6 +45,45 @@ pub struct Inputs {
     pub notes: Vec<String>,
 }
 
+impl Inputs {
+    /// Paths in this job's inputs for a field requested by its worker.
+    pub fn request_paths(&self, plan: &ResolvedPlan, request: &InterfaceAsk) -> Vec<String> {
+        let Some((phase, name)) = request.field_target() else {
+            return Vec::new();
+        };
+        plan.phase_by_id(phase)
+            .map(|p| self.field_paths(p, name))
+            .unwrap_or_default()
+    }
+
+    /// Concrete check-in paths to a published field, including one path per
+    /// task or criterion when the worker receives a whole scoped phase.
+    pub fn field_paths(&self, source: &ResolvedPhase, name: &str) -> Vec<String> {
+        let phase = &self.value[&source.id];
+        if phase.get(name).is_some() {
+            return vec![format!("inputs.{}.{name}", source.id)];
+        }
+        let builtin = source.builtin_outputs();
+        let scope = if builtin.fields.contains_key(name) {
+            builtin.scope
+        } else {
+            source.outputs.scope
+        };
+        let group = match scope {
+            OutputScope::Task => TASKS_KEY,
+            OutputScope::Criterion => CRITERIA_KEY,
+            OutputScope::Phase => return Vec::new(),
+        };
+        phase[group]
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter(|(_, fields)| fields.get(name).is_some())
+            .map(|(id, _)| format!("inputs.{}.{group}.{id}.{name}", source.id))
+            .collect()
+    }
+}
+
 fn obj() -> Map<String, Value> {
     Map::new()
 }
@@ -388,46 +427,20 @@ impl Board {
             return out;
         };
         let mut m = obj();
-        let list = if checker {
-            phase.check.as_ref().and_then(|c| c.handoff.clone())
-        } else {
-            phase.handoff.clone()
-        };
-        let earlier = plan.phases_before(&phase.id);
-        match &list {
-            None => {
-                // The tester works with fresh eyes: by default it sees
-                // nothing of the work plan or the implementation.
-                let fresh = phase.kind.builtin() == Some(PhaseKind::Verify);
-                for p in earlier {
-                    if fresh
-                        && (matches!(
-                            p.kind.builtin(),
-                            Some(PhaseKind::Breakdown | PhaseKind::Implement)
-                        ) || p.outputs.scope == OutputScope::Task)
-                    {
-                        continue;
+        for h in &phase.typed_inputs(plan, checker) {
+            match h {
+                Handoff::Defaults | Handoff::Item(_) => {}
+                Handoff::Phase(id) => {
+                    if let Some(p) = plan.phase_by_id(id) {
+                        put_phase(&mut m, id, self.phase_published(p));
                     }
-                    put_phase(&mut m, &p.id, self.phase_published(p));
                 }
-            }
-            Some(list) => {
-                for h in list {
-                    match h {
-                        Handoff::Item(_) => {}
-                        Handoff::Phase(id) => {
-                            if let Some(p) = plan.phase_by_id(id) {
-                                put_phase(&mut m, id, self.phase_published(p));
-                            }
-                        }
-                        Handoff::Field(id, f) => {
-                            if let Some(v) = plan
-                                .phase_by_id(id)
-                                .and_then(|p| self.published_field(p, f))
-                            {
-                                put_field(&mut m, id, f, v);
-                            }
-                        }
+                Handoff::Field(id, f) => {
+                    if let Some(v) = plan
+                        .phase_by_id(id)
+                        .and_then(|p| self.published_field(p, f))
+                    {
+                        put_field(&mut m, id, f, v);
                     }
                 }
             }
@@ -437,7 +450,7 @@ impl Board {
                 "Phase {s} was skipped for this objective: nothing it would publish is available."
             ));
         }
-        for (ask, value) in self.direct_answers(&phase.id) {
+        for (ask, value) in self.direct_answers(&phase.id, checker) {
             if let Some((from, name)) = ask.field_target() {
                 put_field(&mut m, from, name, value);
             }
@@ -448,11 +461,11 @@ impl Board {
 
     /// The interface requests of `phase` answered directly by the user,
     /// with the value given.
-    fn direct_answers(&self, phase_id: &str) -> Vec<(InterfaceAsk, Value)> {
+    fn direct_answers(&self, phase_id: &str, checker: bool) -> Vec<(InterfaceAsk, Value)> {
         self.interface_asks()
             .into_iter()
             .filter(|(q, a)| {
-                a.asker_phase == phase_id
+                a.for_role(phase_id, checker)
                     && q.state == QuestionState::Answered
                     && q.data
                         .answer

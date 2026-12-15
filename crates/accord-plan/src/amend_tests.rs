@@ -55,6 +55,7 @@ fn field_req(from: &str, to: &str, name: &str, field: FieldSpec) -> InterfaceReq
     InterfaceRequest::Field {
         from_phase: from.into(),
         to_phase: to.into(),
+        checker: false,
         name: name.into(),
         field,
     }
@@ -215,13 +216,14 @@ fn existing_fields_are_already_available_or_just_inputs() {
         a.changes,
         vec![InterfaceChange::Input {
             phase: "implement".into(),
+            checker: false,
             input: Handoff::Field("design".into(), "baseline".into())
         }]
     );
-    // A built-in field with default inputs: nothing to do.
+    // The independent verifier needs an explicit implementation grant.
     let a = propose_interface(
         &r,
-        None,
+        Some(PLAN),
         &field_req(
             "implement",
             "verify",
@@ -230,7 +232,48 @@ fn existing_fields_are_already_available_or_just_inputs() {
         ),
     )
     .unwrap();
-    assert_eq!(a.outcome, AmendOutcome::AlreadyAvailable);
+    assert_eq!(a.outcome, AmendOutcome::Added);
+    let saved = resolved(&a.file.unwrap().yaml, &[]);
+    for plan in [&saved, &a.resolved] {
+        let inputs = plan
+            .phase_by_id("verify")
+            .unwrap()
+            .typed_inputs(plan, false);
+        assert!(inputs.contains(&Handoff::from("implement.head")));
+        assert!(!inputs.contains(&Handoff::from("implement")));
+        assert!(inputs.contains(&Handoff::Phase("design".into())));
+    }
+}
+
+#[test]
+fn checker_grant_preserves_the_authors_inputs() {
+    let yaml = PLAN.replace(
+        "check: {agent: b}",
+        "check: {agent: b, inputs: [objective]}",
+    );
+    let plan = resolved(&yaml, &[]);
+    let req = InterfaceRequest::Field {
+        checker: true,
+        from_phase: "design".into(),
+        to_phase: "implement".into(),
+        name: "risk".into(),
+        field: FieldSpec::enumeration(&["high", "low"]),
+    };
+    let amended = propose_interface(&plan, Some(&yaml), &req).unwrap();
+    assert_eq!(amended.outcome, AmendOutcome::Added);
+    let saved = resolved(&amended.file.unwrap().yaml, &[]);
+    for p in [&saved, &amended.resolved] {
+        let phase = p.phase_by_id("implement").unwrap();
+        assert_eq!(
+            phase.role_inputs(false),
+            plan.phase_by_id("implement").unwrap().role_inputs(false)
+        );
+        assert_eq!(phase.typed_inputs(p, true), [Handoff::from("design.risk")]);
+        assert_eq!(
+            propose_interface(p, None, &req).unwrap().outcome,
+            AmendOutcome::AlreadyAvailable
+        );
+    }
 }
 
 #[test]
@@ -569,6 +612,7 @@ fn requests_and_changes_serialise() {
     );
     let c = InterfaceChange::Input {
         phase: "p".into(),
+        checker: false,
         input: Handoff::Field("a".into(), "b".into()),
     };
     assert_eq!(
