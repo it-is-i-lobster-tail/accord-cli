@@ -148,14 +148,18 @@ pub(crate) fn codex_args(cfg: &ProviderSpec, inv: &Invocation, last_msg: &str) -
     };
     c(format!("sandbox_mode={}", toml_string(sb)));
     c(format!("approval_policy={}", toml_string("never")));
-    if inv.allow_network {
-        if inv.access == Access::WorkspaceWrite {
-            c("sandbox_workspace_write.network_access=true".into());
-        }
-        c(format!("web_search={}", toml_string("live")));
-    } else if inv.access == Access::WorkspaceWrite {
-        c("sandbox_workspace_write.network_access=false".into());
+    if inv.access == Access::WorkspaceWrite {
+        c(format!(
+            "sandbox_workspace_write.network_access={}",
+            inv.allow_network
+        ));
     }
+    let web_search = if inv.allow_network {
+        "live"
+    } else {
+        "disabled"
+    };
+    c(format!("web_search={}", toml_string(web_search)));
     if let Some(e) = inv.effort.as_deref().filter(|s| !s.is_empty()) {
         c(format!("model_reasoning_effort={}", toml_string(e)));
     }

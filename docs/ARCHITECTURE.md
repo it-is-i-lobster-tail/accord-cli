@@ -882,7 +882,7 @@ requests for manager work.
 
 | job | directory | checkout | access |
 |---|---|---|---|
-| research, design, challenge, plan, plan_check | `read-<assignment>` | detached at base branch head | read-only; network for researcher only |
+| research, design, challenge, plan, plan_check | `read-<assignment>` | detached at base branch head | read-only; network per resolved agent |
 | implement | `task-<task>`, branch `accord/<obj>/<task>` | first run: base branch head + merged approved dependency commits (or `Task.base_commit` for corrective tasks); later runs keep the worktree; base recorded in `task-<task>.base.json` | write |
 | review | `review-<task>` | detached at the candidate commit, recreated each run, removed afterwards; diff stat vs task base | write (discarded) |
 | integrate | `integration`, branch `accord/<obj>/integration` | from base branch head; the executor merges approved task commits in dependency order and leaves conflicts to the integrator | write |
@@ -964,7 +964,7 @@ Always denied: `git push`, `git remote add/set-url`, `gh pr create/merge`,
 | provider | how restrictions are applied |
 |---|---|
 | Claude Code (`claude -p --output-format json`) | `--permission-mode dontAsk --permission-prompts none`; `--allowedTools` Read, Grep, Glob, TodoWrite, ToolSearch, `mcp__accord__*`, Edit/Write/NotebookEdit only with write access, `Bash(<prefix>:*)` per allowed prefix, WebFetch/WebSearch only with network; `--disallowedTools` the rest and the hard-deny list. `--mcp-config` (0600 temp file holding the token) + `--strict-mcp-config`; `--session-id` / `--resume`; system prompt via `--append-system-prompt`; `ENABLE_TOOL_SEARCH=false` |
-| Codex (`codex exec --json`) | `-s read-only|workspace-write`, `approval_policy="never"`, network access and `web_search` only for the researcher; MCP server via `-c mcp_servers.accord.url/bearer_token_env_var/default_tools_approval_mode="approve"`, token in `ACCORD_MCP_TOKEN`; no per-command allowlist — the shell policy is in the prompt; Codex picks its own thread ID, which is stored and resumed with `exec resume`; reports no cost |
+| Codex (`codex exec --json`) | `-s read-only|workspace-write`, `approval_policy="never"`, network access and `web_search` when granted by the resolved plan; MCP server via `-c mcp_servers.accord.url/bearer_token_env_var/default_tools_approval_mode="approve"`, token in `ACCORD_MCP_TOKEN`; no per-command allowlist — the shell policy is in the prompt; Codex picks its own thread ID, which is stored and resumed with `exec resume`; reports no cost |
 | script | any executable; invocation JSON (without env and token) on stdin; `ACCORD_PROVIDER`, `ACCORD_MCP_URL`, `ACCORD_MCP_TOKEN` in env; used by the test suites |
 
 All providers: scrubbed environment (PATH, HOME, USER, LANG, TMPDIR, TERM,

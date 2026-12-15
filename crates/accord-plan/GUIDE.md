@@ -69,6 +69,9 @@ Rules:
   waiting_input until the user accepts; the app answers the "Accept the
   result" question with accord_answer_question, option_key `accept`
   (`reject` with text reopens the last authoring phase).
+- Agent network access defaults to off, including for custom research agents.
+  The built-in full plan grants it to the researcher. Existing objectives
+  use the network setting stored in their resolved plan, including on resume.
 - Every phase and check names an agent defined under `agents`; every
   profile exists in `config.json`; every skill exists.
 - A missing check means the author's result is accepted as submitted. A

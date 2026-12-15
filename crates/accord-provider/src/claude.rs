@@ -206,8 +206,7 @@ pub(crate) fn tool_rules(inv: &Invocation) -> (Vec<String>, Vec<String>) {
     }
     denied.extend(deny_prefixes(inv).iter().map(|d| bash_rule(d)));
     // The plan's tools: added to the allowed list; its denials win.
-    for t in &inv.tools {
-        let t = t.trim();
+    for t in crate::granted_tools(inv) {
         if !t.is_empty() && !allowed.iter().any(|a| a == t) {
             allowed.push(t.to_owned());
         }

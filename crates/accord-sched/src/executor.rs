@@ -31,6 +31,7 @@ struct Launch {
     extra_args: Vec<String>,
     tools: Vec<String>,
     tools_deny: Vec<String>,
+    allow_network: bool,
     job_timeout: std::time::Duration,
     /// The assignment's current session (resume when it equals the
     /// attempt's).
@@ -169,10 +170,7 @@ fn prepare_attempt(
     };
     // 2. Workspace.
     match prepare(layout, insp, &jc) {
-        Ok(mut ws) => {
-            ws.allow_network |= jc.extras.network;
-            jc.ws = ws;
-        }
+        Ok(ws) => jc.ws = ws,
         Err(e) => {
             return done(
                 OutcomeKind::Retry,
@@ -205,6 +203,7 @@ fn prepare_attempt(
         tools_deny: jc.extras.tools_deny.clone(),
         job_timeout: jc.cfg.limits.job_timeout.to_std(),
         asg_session: jc.asg.session_id.clone(),
+        allow_network: jc.extras.network,
         ws: jc.ws,
     }))
 }
@@ -314,7 +313,7 @@ impl Scheduler {
             model: none_if_empty(l.model.clone()),
             effort: none_if_empty(l.effort.clone()),
             access: l.ws.access,
-            allow_network: l.ws.allow_network,
+            allow_network: l.allow_network,
             allow_shell: l.ws.allow_shell.clone(),
             deny_shell: Vec::new(),
             tools: l.tools.clone(),

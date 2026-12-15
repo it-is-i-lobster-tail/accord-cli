@@ -156,7 +156,7 @@ function agentCard(name, agent, ctx, env) {
       field('Skills', chipList(agent.skills, (v) => mut((a) => setKey(a, 'skills', v)), { label: 'Skills', suggestions: env.skills, placeholder: 'Add skill…' }), { path: `${base}.skills` })),
     h('div', { class: 'grid grid-2' },
       field('Denied tools', chipList(agent.tools_deny, (v) => mut((a) => setKey(a, 'tools_deny', v)), { label: 'Denied tools', mono: true, placeholder: 'Add tool, press Enter' }), { path: `${base}.tools_deny` }),
-      toggle('Network access', agent.network === true, (v) => mut((a) => setKey(a, 'network', v ? true : undefined)), { path: `${base}.network`, hint: 'Codex sandbox network setting.' })),
+      toggle('Network access', agent.network === true, (v) => mut((a) => setKey(a, 'network', v)), { path: `${base}.network`, hint: 'Codex sandbox network setting.' })),
     h('div', { class: 'card-foot' },
       button('Remove agent', () => ctx.update((m) => { delete m.agents[name]; pruneEmpty(m, 'agents'); }, { rerender: true }), { variant: 'ghost', icon: 'trash', small: true, class: 'btn-danger-text' })));
 

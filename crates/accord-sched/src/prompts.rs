@@ -941,11 +941,15 @@ fn open_findings<'b>(jc: &'b JobContext<'_>, route: Route) -> Vec<&'b accord_boa
 // ------------------------------------------------------------------ per kind
 
 fn research(jc: &JobContext<'_>) -> String {
+    let sources = if jc.extras.network {
+        "Consult external documentation where useful (you have network access)."
+    } else {
+        "Use local sources only."
+    };
     let mut b = P::new(jc);
     b.task(&format!(
         "Research what is needed to achieve the objective below in this repository. Inspect the code, its \
-         conventions, and how it is built and tested; consult external documentation where useful (you have network \
-         access). Produce a research brief the architect will design from, and submit it with `{}`. State assumptions \
+         conventions, and how it is built and tested. {sources} Produce a research brief the architect will design from, and submit it with `{}`. State assumptions \
          explicitly.",
         tools::SUBMIT_BRIEF.name
     ));

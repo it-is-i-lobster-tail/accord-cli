@@ -85,6 +85,48 @@ fn play_all(fx: &Fx) {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn offline_research_uses_local_sources() {
+    let fx = Fx::new();
+    let dir = tempfile::tempdir().unwrap();
+    install_as(
+        &fx,
+        dir.path(),
+        "offline",
+        "version: 1
+name: offline
+description: Local research
+acceptance: none
+agents:
+  researcher: {profile: claude, network: false}
+phases:
+  - {id: research, kind: research, agent: researcher}
+",
+    );
+    fx.set_all(behave(|c: Ctx| async move {
+        // Omit the brief on the first attempt so the scheduler resumes the session.
+        if c.inv.resume {
+            c.play().await.unwrap();
+        }
+        Ok(c.ok())
+    }));
+    let obj = fx.create_plan("offline");
+    fx.step_until("research complete", |fx| {
+        fx.obj_state(&obj) == ObjectiveState::Completed
+    })
+    .await;
+    let calls = fx.calls_of(JobKind::Research);
+    assert_eq!(calls.len(), 2);
+    assert!(!calls[0].inv.resume);
+    assert!(calls[1].inv.resume);
+    assert_eq!(calls[0].inv.session_id, calls[1].inv.session_id);
+    for call in &calls {
+        assert!(!call.inv.allow_network);
+        assert!(call.inv.prompt.contains("Use local sources only."));
+        assert!(!call.inv.prompt.contains("you have network access"));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn plan_reaches_invocation_and_prompts() {
     let fx = Fx::new();
     let cfg_dir = tempfile::tempdir().unwrap();
