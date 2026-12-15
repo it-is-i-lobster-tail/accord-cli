@@ -183,16 +183,17 @@ pub fn list(home: &Path) -> Result<Vec<String>> {
 
 /// Check the current private verifier on each request. Unknown, revoked or malformed credentials fail closed.
 pub fn accepts(home: &Path, bearer: &str) -> bool {
-    let Some((name, secret)) = bearer.strip_prefix(PREFIX).and_then(|b| b.split_once('.')) else {
-        return false;
-    };
+    verified_name(home, bearer).is_some()
+}
+
+/// Returns the public credential name only after verifying its secret.
+pub fn verified_name<'a>(home: &Path, bearer: &'a str) -> Option<&'a str> {
+    let (name, secret) = bearer.strip_prefix(PREFIX)?.split_once('.')?;
     if !valid_name(name) || !valid_hex(secret) {
-        return false;
+        return None;
     }
-    let Ok(Some(store)) = Store::open(home, false) else {
-        return false;
-    };
-    matches!(store.verifier(name), Ok(Some(hash)) if ids::token_matches(&store.bound(bearer), &hash))
+    let store = Store::open(home, false).ok()??;
+    matches!(store.verifier(name), Ok(Some(hash)) if ids::token_matches(&store.bound(bearer), &hash)).then_some(name)
 }
 
 #[cfg(test)]

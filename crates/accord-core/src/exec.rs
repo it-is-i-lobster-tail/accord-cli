@@ -103,6 +103,9 @@ impl Persona {
 pub struct Actor {
     /// The author's persona.
     pub persona: Persona,
+    /// Authenticated client name, when using a named user credential.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client: Option<String>,
     /// The author's assignment; empty for the user and the coordinator.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub assignment_id: String,
@@ -112,13 +115,22 @@ impl Actor {
     /// The user.
     pub fn user() -> Self {
         Actor {
+            client: None,
             persona: Persona::User,
             assignment_id: String::new(),
         }
     }
+    /// The verified credential label for user-authored configuration changes.
+    pub fn credential(&self) -> Option<String> {
+        (self.persona == Persona::User).then(|| match &self.client {
+            Some(name) => format!("client:{name}"),
+            None => "owner".into(),
+        })
+    }
     /// The coordinator (the service itself).
     pub fn coordinator() -> Self {
         Actor {
+            client: None,
             persona: Persona::Coordinator,
             assignment_id: String::new(),
         }
@@ -126,6 +138,7 @@ impl Actor {
     /// An agent acting under an assignment.
     pub fn agent(persona: Persona, assignment_id: impl Into<String>) -> Self {
         Actor {
+            client: None,
             persona,
             assignment_id: assignment_id.into(),
         }
@@ -134,7 +147,9 @@ impl Actor {
 
 impl fmt::Display for Actor {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if self.assignment_id.is_empty() {
+        if let Some(name) = &self.client {
+            write!(f, "user:client:{name}")
+        } else if self.assignment_id.is_empty() {
             f.write_str(self.persona.as_str())
         } else {
             write!(f, "{}:{}", self.persona, self.assignment_id)
@@ -145,8 +160,15 @@ impl fmt::Display for Actor {
 impl FromStr for Actor {
     type Err = Error;
     fn from_str(s: &str) -> Result<Self, Error> {
+        if let Some(name) = s.strip_prefix("user:client:") {
+            return Ok(Actor {
+                client: Some(name.into()),
+                ..Actor::user()
+            });
+        }
         let (p, a) = s.split_once(':').unwrap_or((s, ""));
         Ok(Actor {
+            client: None,
             persona: p.parse()?,
             assignment_id: a.to_owned(),
         })
@@ -163,6 +185,11 @@ impl FromStr for Actor {
 pub enum Identity {
     /// The owner (user token).
     User,
+    /// A verified, owner-issued client credential.
+    Client {
+        /// Public credential name.
+        name: String,
+    },
     /// A worker attempt (attempt token, valid while the attempt is running).
     Attempt {
         /// The attempt's assignment.
@@ -182,7 +209,7 @@ impl Identity {
     /// The caller's persona.
     pub fn persona(&self) -> Persona {
         match self {
-            Identity::User => Persona::User,
+            Identity::User | Identity::Client { .. } => Persona::User,
             Identity::Attempt { persona, .. } => *persona,
         }
     }
@@ -190,6 +217,10 @@ impl Identity {
     /// The history actor for changes the caller makes.
     pub fn actor(&self) -> Actor {
         match self {
+            Identity::Client { name } => Actor {
+                client: Some(name.clone()),
+                ..Actor::user()
+            },
             Identity::User => Actor::user(),
             Identity::Attempt {
                 persona,
@@ -199,15 +230,24 @@ impl Identity {
         }
     }
 
+    /// Stable actor key used for receipt hashes and replay across credential rotation.
+    pub fn receipt_actor(&self) -> String {
+        if self.is_user() {
+            "user".into()
+        } else {
+            self.actor().to_string()
+        }
+    }
+
     /// Whether the caller is the user.
     pub fn is_user(&self) -> bool {
-        matches!(self, Identity::User)
+        matches!(self, Identity::User | Identity::Client { .. })
     }
 
     /// The objective an attempt is confined to; `None` for the user.
     pub fn objective_id(&self) -> Option<&str> {
         match self {
-            Identity::User => None,
+            Identity::User | Identity::Client { .. } => None,
             Identity::Attempt { objective_id, .. } => Some(objective_id),
         }
     }
@@ -215,7 +255,7 @@ impl Identity {
     /// The assignment of an attempt; `None` for the user.
     pub fn assignment_id(&self) -> Option<&str> {
         match self {
-            Identity::User => None,
+            Identity::User | Identity::Client { .. } => None,
             Identity::Attempt { assignment_id, .. } => Some(assignment_id),
         }
     }
@@ -223,7 +263,7 @@ impl Identity {
     /// The attempt; `None` for the user.
     pub fn attempt_id(&self) -> Option<&str> {
         match self {
-            Identity::User => None,
+            Identity::User | Identity::Client { .. } => None,
             Identity::Attempt { attempt_id, .. } => Some(attempt_id),
         }
     }
@@ -231,7 +271,7 @@ impl Identity {
     /// The job of an attempt; `None` for the user.
     pub fn job_id(&self) -> Option<&str> {
         match self {
-            Identity::User => None,
+            Identity::User | Identity::Client { .. } => None,
             Identity::Attempt { job_id, .. } => Some(job_id),
         }
     }

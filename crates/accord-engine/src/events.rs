@@ -122,7 +122,7 @@ pub(crate) async fn wait_events(
     let mut rx = eng.subscribe();
     let scope = match &who {
         Identity::Attempt { objective_id, .. } => objective_id.clone(),
-        Identity::User => req.objective_id.clone(),
+        Identity::User | Identity::Client { .. } => req.objective_id.clone(),
     };
     loop {
         let page = {

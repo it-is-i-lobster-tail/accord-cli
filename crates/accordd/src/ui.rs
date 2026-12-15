@@ -208,7 +208,8 @@ fn backend_err(e: Error, yaml: Option<&str>) -> BackendError {
 }
 
 fn by(note: &ChangeNote) -> ChangeBy {
-    let by = ChangeBy::new(Actor::WebEditor);
+    let mut by = ChangeBy::new(Actor::WebEditor);
+    by.credential = Some("owner".into());
     match note
         .message
         .as_deref()
@@ -551,7 +552,10 @@ impl ConfigBackend for RepoBackend {
                     .format(&time::format_description::well_known::Rfc3339)
                     .unwrap_or_default(),
                 author: match c.actor {
-                    Some(a) => a.label().to_owned(),
+                    Some(a) => match c.credential {
+                        Some(credential) => format!("{credential} ({})", a.label()),
+                        None => a.label().to_owned(),
+                    },
                     None if c.outside_edit => "outside Accord".to_owned(),
                     None => "accord".to_owned(),
                 },
