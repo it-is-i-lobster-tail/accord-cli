@@ -468,7 +468,7 @@ impl Engine {
 
     /// Runs `f` in one write transaction (the scheduler's single write
     /// path), then dispatches a [`Committed`] notice if events were
-    /// appended. Never call engine methods from inside `f`.
+    /// appended. Inside `f`, use methods that accept the open transaction.
     pub fn exec<T>(&self, f: impl FnOnce(&mut WriteTx<'_>) -> Result<T>) -> Result<T> {
         runtime::exec(&self.inner, f)
     }
@@ -500,6 +500,17 @@ impl Engine {
     /// Fails an objective whose attempt or cost budget is spent. Idempotent.
     pub fn budget_exhausted(&self, objective_id: &str, reason: &str) -> Result<()> {
         runtime::budget_exhausted(&self.inner, objective_id, reason)
+    }
+
+    /// Applies an exhausted budget inside the scheduler transaction that
+    /// checked remaining demand, in-flight attempts and usage.
+    pub fn budget_exhausted_in(
+        &self,
+        tx: &mut WriteTx<'_>,
+        objective_id: &str,
+        reason: &str,
+    ) -> Result<()> {
+        runtime::budget_exhausted_in(&self.inner, tx, objective_id, reason)
     }
 
     /// Issues a fresh bearer token for a running attempt in its own write
