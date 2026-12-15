@@ -1770,6 +1770,9 @@ pub struct AcceptanceView {
     pub gaps: Vec<Gap>,
     /// Active criteria.
     pub criteria: Vec<AcceptanceItem>,
+    /// Latest integrated candidate's verification receipt for the applicable inputs.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub verification: Option<crate::acceptance::VerificationResult>,
     /// The current candidate.
     #[serde(
         rename = "current_candidate_id",
@@ -1821,6 +1824,9 @@ impl Board {
             .collect();
         AcceptanceView {
             view: ViewName::Acceptance,
+            verification: self
+                .latest_integrated_candidate()
+                .and_then(|c| self.verification_result(c)),
             objective_id: self.objective.id.clone(),
             readiness: ready,
             gaps,
