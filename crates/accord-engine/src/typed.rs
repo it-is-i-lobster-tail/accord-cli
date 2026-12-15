@@ -704,6 +704,44 @@ impl Wtx<'_, '_> {
         self.revisit_asker(&d)
     }
 
+    /// Carry outstanding field obligations into a freshly resolved plan.
+    /// A request that no longer fits returns to the user for resolution.
+    pub(crate) fn preserve_pending_fields(
+        &mut self,
+        board: &Board,
+        plan: &mut ResolvedPlan,
+        actor: &str,
+    ) -> Result<()> {
+        for (q, mut ask) in board.interface_asks() {
+            if q.state != QuestionState::Answered || !field_still_needed(board, &ask) {
+                continue;
+            }
+            match propose_interface(plan, None, &ask.request) {
+                Ok(amendment) => *plan = amendment.resolved,
+                Err(problems) => {
+                    let mut question = q.data.clone();
+                    let reasons: Vec<_> = problems.iter().map(|p| p.message.as_str()).collect();
+                    question.context = format!(
+                        "The new plan cannot fulfill {}: {}. {}",
+                        describe(&ask.request),
+                        reasons.join("; "),
+                        ask.why
+                    );
+                    question
+                        .options
+                        .retain(|o| matches!(o.key.as_str(), OPT_ANSWER | OPT_DECLINE));
+                    question.recommendation = OPT_ANSWER.into();
+                    question.answer = None;
+                    ask.outcome.clear();
+                    ask.base_decision.clear();
+                    question.interface = Some(to_value(&ask)?);
+                    self.update(&q.rec.id, QuestionState::Open.as_str(), &question, actor)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// `field.supply`: the value of the one field the `supply` job was
     /// created for, validated against the field's declaration; it is added
     /// to the phase's published data without reopening the phase.
@@ -891,12 +929,22 @@ pub(crate) fn supply_pending_for(b: &Board, phase_id: &str) -> bool {
         .any(|(_, a)| a.asker_phase == phase_id && a.supply_pending())
 }
 
-/// The supply jobs owed: `(question id, ask)` of every field added for a
-/// supplier that had finished, not yet supplied.
-pub(crate) fn owed_supplies(b: &Board) -> Vec<(String, InterfaceAsk)> {
+/// Keep the agreed interface while its consumer still needs to run, including
+/// fields that a reopened supplier publishes through its normal result.
+fn field_still_needed(b: &Board, ask: &InterfaceAsk) -> bool {
+    ask.supply_pending()
+        || (ask.field_target().is_some()
+            && matches!(ask.outcome.as_str(), OUT_ADDED | OUT_SAVED)
+            && b.plan()
+                .and_then(|p| p.phase_by_id(&ask.asker_phase))
+                .is_some_and(|phase| !b.phase_result_done(phase)))
+}
+
+/// Accepted field requests still needed by the board.
+pub(crate) fn pending_fields(b: &Board) -> Vec<(String, InterfaceAsk)> {
     b.interface_asks()
         .into_iter()
-        .filter(|(q, a)| q.state == QuestionState::Answered && a.supply_pending())
+        .filter(|(q, a)| q.state == QuestionState::Answered && field_still_needed(b, a))
         .map(|(q, a)| (q.rec.id.clone(), a))
         .collect()
 }
