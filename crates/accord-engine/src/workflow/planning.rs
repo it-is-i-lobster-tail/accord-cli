@@ -567,9 +567,10 @@ impl Wtx<'_, '_> {
             }
         }
         let snap = self.plan_snapshot()?;
-        let PlanDecision::Resolved { plan } = self.decide(&snap, &explicit, None)? else {
+        let PlanDecision::Resolved { mut plan } = self.decide(&snap, &explicit, None)? else {
             return Err(Error::internal("an explicit selection must resolve"));
         };
+        self.preserve_pending_fields(&b, &mut plan, actor)?;
         let mut why = match &current {
             Some(c) => format!(
                 "re-planned by the user (was {} at {})",
