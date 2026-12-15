@@ -269,7 +269,7 @@ pub(super) fn objects<'a>(
                 reader.read_exact(&mut bytes).map_err(io)?;
                 let mut delimiter = [0];
                 reader.read_exact(&mut delimiter).map_err(io)?;
-                if delimiter != [b'\n'] {
+                if delimiter != *b"\n" {
                     return Err(invalid("invalid Git object delimiter"));
                 }
                 consume(id, kind, &bytes)?;
