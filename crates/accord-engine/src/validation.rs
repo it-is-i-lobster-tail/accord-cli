@@ -564,21 +564,6 @@ fn tester_candidate<'b>(b: &'b Board, who: Caller<'_>) -> Result<&'b accord_boar
     Ok(c)
 }
 
-/// Whether evidence is for the current revision of an active criterion and
-/// for `cand` (ID and commit).
-fn evidence_current_on(
-    b: &Board,
-    e: &accord_board::Evidence,
-    cand: &accord_board::Candidate,
-) -> bool {
-    b.criterion_by_id(&e.data.criterion.id).is_some_and(|c| {
-        c.state == CriterionState::Active
-            && c.rec.rev == e.data.criterion.rev
-            && e.data.candidate_id == cand.rec.id
-            && e.data.candidate_commit == cand.data.commit
-    })
-}
-
 /// `approval.submit`: target at its current rev, the right judge for the
 /// target kind, and the target in a judgeable state. `review_grants` is the
 /// number of `continue` answers to `review_cycles` escalations for the task.
@@ -1059,16 +1044,19 @@ pub fn evidence_record(b: &Board, who: Caller<'_>, p: &EvidenceRecord) -> Result
         )));
     }
     permission::check_tester(who.assignment, &cand.rec.id)?;
-    let environment = if p.environment.is_empty() {
-        cand.data.environment.clone()
-    } else {
-        p.environment.clone()
-    };
+    let environment =
+        accord_core::config::verification_env_name(b.objective_data().overrides.as_ref());
+    if !p.environment.is_empty() && p.environment != environment {
+        return Err(Error::gate(format!(
+            "evidence must use the assigned environment {environment}"
+        )));
+    }
     Ok(Evidence {
         criterion: c.rec.to_ref(),
         candidate_id: cand.rec.id.clone(),
         candidate_commit: cand.data.commit.clone(),
-        environment,
+        environment: environment.to_owned(),
+        environment_key: b.verification_env_key().to_owned(),
         procedure: p.procedure.clone(),
         result: p.result,
         details: p.details.clone(),
@@ -1091,7 +1079,7 @@ pub fn verify_complete(b: &Board, who: Caller<'_>, created: &[String]) -> Result
     for e in b
         .evidence()
         .iter()
-        .filter(|e| mine(&e.rec.id) && evidence_current_on(b, e, cand))
+        .filter(|e| mine(&e.rec.id) && b.evidence_current_for(e, cand))
     {
         evidenced.insert(&e.data.criterion.id);
     }
@@ -1110,7 +1098,7 @@ pub fn verify_complete(b: &Board, who: Caller<'_>, created: &[String]) -> Result
         let earlier = b
             .evidence_for(&c.rec.id)
             .iter()
-            .any(|e| !mine(&e.rec.id) && evidence_current_on(b, e, cand));
+            .any(|e| !mine(&e.rec.id) && b.evidence_current_for(e, cand));
         if earlier || wide || explained.contains(c.rec.id.as_str()) {
             continue;
         }
