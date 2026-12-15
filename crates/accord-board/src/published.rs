@@ -255,12 +255,56 @@ impl Board {
             }
             merge(&mut out, Some(&declared));
         }
-        if let Some(p) = p {
+        if let Some(p) = p
+            && done
+            && !p.data.supplied_revision.is_empty()
+            && p.data.supplied_revision == self.supply_revision(phase)
+        {
             for (k, v) in &p.data.supplied {
-                out.insert(k.clone(), v.clone());
+                let nested = [TASKS_KEY, CRITERIA_KEY].iter().any(|key| {
+                    out.get(*key)
+                        .and_then(Value::as_object)
+                        .is_some_and(|items| items.values().any(|item| item.get(k).is_some()))
+                });
+                if !nested
+                    && matches!(
+                        phase.published_field(k),
+                        Some((_, accord_plan::FieldSource::Agent))
+                    )
+                {
+                    out.entry(k.clone()).or_insert_with(|| v.clone());
+                }
             }
         }
         Value::Object(out)
+    }
+
+    /// Identity of the accepted result against which a field can be supplied.
+    pub fn supply_revision(&self, phase: &ResolvedPhase) -> Vec<String> {
+        if phase.outputs.scope == OutputScope::Task {
+            return self
+                .scoped_tasks(phase)
+                .into_iter()
+                .filter(|task| self.task_approved(task))
+                .map(|task| {
+                    format!(
+                        "{}:{}@{}:{}",
+                        phase.id, task.rec.id, task.rec.rev, task.data.candidate_commit
+                    )
+                })
+                .collect();
+        }
+        self.approval_subjects(phase)
+    }
+
+    /// Whether a missing author-owned field may supplement this accepted result.
+    pub fn can_supply(&self, phase: &ResolvedPhase, name: &str) -> bool {
+        self.phase_result_done(phase)
+            && matches!(
+                phase.published_field(name),
+                Some((_, accord_plan::FieldSource::Agent))
+            )
+            && self.published_field(phase, name).is_none()
     }
 
     /// One field `phase` published: the top-level value, or `{<id>: value}`

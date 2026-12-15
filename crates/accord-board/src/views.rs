@@ -312,7 +312,7 @@ impl Board {
             "supplier_finished": a.supplier_finished,
             "outcome": a.outcome,
             "commit": a.commit,
-            "supply_pending": a.supply_pending(),
+            "supply_pending": a.supply_pending(self),
         }))
     }
 
