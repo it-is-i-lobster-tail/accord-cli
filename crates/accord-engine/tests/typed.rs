@@ -1188,12 +1188,13 @@ fn answer_directly_delivers_the_value_without_a_plan_change() {
     assert!(kinds_of(&h).iter().all(|k| *k != JobKind::Supply));
 }
 
-#[test]
-fn superseded_addition_requires_approval_of_the_latest_proposal() {
-    let (mut h, job) = ask_setup("refresh_two_additions", Some(2));
+fn two_interface_requests(
+    h: &mut Harness,
+    job: &Job,
+) -> (accord_board::Question, accord_board::Question) {
     let (claim, report) = report_in(
-        &mut h,
-        &job,
+        h,
+        job,
         vec![
             request("field", "threats", "api_url", url_field()),
             request("field", "threats", "owner", json!({"type": "str"})),
@@ -1201,13 +1202,20 @@ fn superseded_addition_requires_approval_of_the_latest_proposal() {
     );
     report.unwrap();
     h.finish(&claim, accord_engine::OutcomeKind::Succeeded, "", "");
-    let qs = interface_questions(&h);
+    let qs = interface_questions(h);
     assert_eq!(qs.len(), 2);
     let first = qs
         .iter()
         .find(|q| q.data.title.contains("api_url"))
         .unwrap();
     let second = qs.iter().find(|q| q.data.title.contains("owner")).unwrap();
+    (first.clone(), second.clone())
+}
+
+#[test]
+fn superseded_addition_requires_approval_of_the_latest_proposal() {
+    let (mut h, job) = ask_setup("refresh_two_additions", Some(2));
+    let (first, second) = two_interface_requests(&mut h, &job);
     h.answer(&first.rec.id, answer_key("add"));
     h.answer(&second.rec.id, answer_key("add_and_save"));
     assert!(h.plan_source().saved().is_empty());
@@ -1736,4 +1744,51 @@ fn reviewer_task_resubmission_with_same_commit_retires_supplement() {
     let phase = b.plan().unwrap().phase_by_id("implement").unwrap();
     assert!(b.phase_result_done(phase));
     assert_eq!(b.published_field(phase, "tracker"), None);
+}
+
+#[test]
+fn refresh_within_batch_when_first_request_saves() {
+    use accord_engine::{PlanSnapshot, PlanSource, SavePlan, StaticPlanSource};
+    use std::sync::Arc;
+    struct Strict(Arc<StaticPlanSource>);
+    impl PlanSource for Strict {
+        fn loaded(&self) -> accord_core::Result<PlanSnapshot> {
+            self.0.loaded()
+        }
+        fn plan_text(&self, name: &str, rev: &str) -> accord_core::Result<Option<String>> {
+            if rev == "pending" {
+                return Err(accord_core::Error::internal(
+                    "invalid config commit pending",
+                ));
+            }
+            self.0.plan_text(name, rev)
+        }
+        fn save_plan(&self, req: &SavePlan) -> accord_core::Result<String> {
+            self.0.save_plan(req)
+        }
+    }
+    let (mut h, job) = ask_setup("review_17_saved_batch", Some(2));
+    let (first, second) = two_interface_requests(&mut h, &job);
+    let src = Arc::new(Strict(h.plan_source()));
+    h.eng.set_plan_source(src.clone());
+    let answer = h.user(vec![
+        ch_id(
+            Op::QuestionAnswer,
+            &first.rec.id,
+            &answer_key("add_and_save"),
+        ),
+        ch_id(Op::QuestionAnswer, &second.rec.id, &answer_key("add")),
+    ]);
+    answer.unwrap();
+    assert_eq!(src.0.saved().len(), 1);
+    let next = h
+        .open_questions()
+        .into_iter()
+        .find(|q| q.data.title.contains("owner"))
+        .unwrap();
+    assert_ne!(next.rec.id, second.rec.id);
+    h.answer(&next.rec.id, answer_key("add_and_save"));
+    let saved = src.0.saved();
+    assert_eq!(saved.len(), 2);
+    assert!(saved[1].1.yaml.contains("api_url") && saved[1].1.yaml.contains("owner"));
 }
