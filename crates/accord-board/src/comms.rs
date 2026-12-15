@@ -327,6 +327,23 @@ impl Board {
             .rfind(|n| n.data.kind == "context" && n.data.target == qid)
     }
 
+    /// Manager-identified duplicates can share an answer only when both are
+    /// ordinary questions and their choices have the same meaning.
+    pub fn can_merge_questions(&self, target: &str, duplicate: &str) -> bool {
+        let Some((a, b)) = self
+            .question_by_id(target)
+            .zip(self.question_by_id(duplicate))
+        else {
+            return false;
+        };
+        target != duplicate
+            && a.data.escalation.is_none()
+            && b.data.escalation.is_none()
+            && a.data.title == b.data.title
+            && a.data.context == b.data.context
+            && a.data.options == b.data.options
+    }
+
     /// The question `qid` was merged into by the manager, if any.
     pub fn merged_into(&self, qid: &str) -> Option<String> {
         self.manager_notes()
@@ -334,6 +351,7 @@ impl Board {
             .filter(|n| n.data.kind == "context" && n.data.merges.iter().any(|m| m == qid))
             .map(|n| n.data.target.clone())
             .next_back()
+            .filter(|parent| self.can_merge_questions(parent, qid))
     }
 
     /// Whether open question `q` was merged by the manager into another
@@ -395,7 +413,16 @@ impl Board {
                     question_id: q.rec.id.clone(),
                     blocks: self.question_blocks(q),
                     manager_summary: note.map(|n| n.data.text.clone()),
-                    merged: note.map(|n| n.data.merges.clone()).unwrap_or_default(),
+                    merged: note
+                        .map(|n| {
+                            n.data
+                                .merges
+                                .iter()
+                                .filter(|id| self.can_merge_questions(&q.rec.id, id))
+                                .cloned()
+                                .collect()
+                        })
+                        .unwrap_or_default(),
                     order: note.map_or(0, |n| n.data.order),
                 };
                 (q, item)

@@ -628,10 +628,11 @@ consultations and the manager were built):
   `merged`; `order`). It is ordered by `blocking.what` (result first)
   across objectives too, then by objective and inbox order. The record's
   own `blocks` (record ids) is the older field, kept for compatibility.
-- A question merged into another (`add_context` with `merges`) is not an
-  inbox item of its own while that item is open: answering the item
-  answers each merged question the same answer fits (interface requests
-  keep their own answer), and their agents resume with it.
+- With `add_context`, the manager can merge duplicate ordinary questions
+  with identical titles, context and options. While the main question is open, the inbox
+  lists the duplicates under it. One answer reaches all their agents.
+  Each escalation stays in the inbox for its own decision, including
+  phase approvals, acceptance and interface requests.
 
 ### Acceptance
 
