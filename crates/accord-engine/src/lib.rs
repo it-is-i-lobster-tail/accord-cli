@@ -374,6 +374,27 @@ impl Engine {
             .read(|tx| Ok(report::attempt_log(tx, attempt_id)?.terminal))
     }
 
+    /// Whether a failed provider resume may launch again on this attempt.
+    pub fn attempt_can_relaunch(&self, attempt_id: &str) -> Result<bool> {
+        self.query(|tx| {
+            let attempt = tx.get_attempt(attempt_id)?;
+            let job = tx.get_job(&attempt.job_id)?;
+            let log = report::attempt_log(tx, attempt_id)?;
+            if attempt.state != accord_core::AttemptState::Running
+                || job.state != accord_core::JobState::Running
+                || log.terminal.is_some()
+                || log.parked.is_some()
+            {
+                return Ok(false);
+            }
+            let board = wtx::load_board(tx, &self.inner, &job.objective_id, false)?;
+            Ok(
+                board.objective_state() != accord_core::record::ObjectiveState::Cancelled
+                    && board.open_result_tickets(&job.id).is_empty(),
+            )
+        })
+    }
+
     // ------------------------------------------------------------ reads
 
     /// An objective's records, assignments and jobs with the matching cursor.
