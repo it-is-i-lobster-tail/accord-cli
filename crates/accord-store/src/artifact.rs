@@ -385,23 +385,37 @@ impl ReadTx<'_> {
     /// Only typed references grant access. A digest quoted in a prompt,
     /// arbitrary record data or prose must never confer permission.
     pub fn artifact_in_objective(&self, objective_id: &str, sha256: &str) -> Result<bool> {
+        self.artifact_in_scope("= ?1", objective_id, sha256)
+    }
+
+    /// Check the same immutable references across objectives pinned to a repository.
+    pub fn artifact_in_repository(&self, repository: &str, sha256: &str) -> Result<bool> {
+        self.artifact_in_scope(
+            "IN (SELECT substr(key, length('engine.repository.') + 1) FROM meta
+                 WHERE key GLOB 'engine.repository.*' AND value = ?1)",
+            repository,
+            sha256,
+        )
+    }
+
+    fn artifact_in_scope(&self, predicate: &str, scope: &str, sha256: &str) -> Result<bool> {
         if !valid_sha(sha256) {
             return Ok(false);
         }
         // Every record revision, including the current one, is immutable.
         for q in [
-            "SELECT EXISTS(SELECT 1 FROM revisions v JOIN records r ON r.id = v.record_id
-              WHERE r.objective_id = ?1 AND r.kind = 'candidate' AND json_extract(v.data, '$.build_log.sha256') = ?2)",
-            "SELECT EXISTS(SELECT 1 FROM revisions v JOIN records r ON r.id = v.record_id,
-              json_each(v.data, '$.artifacts') AS item WHERE r.objective_id = ?1 AND r.kind = 'evidence'
-              AND json_extract(item.value, '$.sha256') = ?2)",
-            "SELECT EXISTS(SELECT 1 FROM attempts a JOIN jobs j ON j.id = a.job_id
-              WHERE j.objective_id = ?1 AND json_extract(a.log, '$.sha256') = ?2)",
+            format!("SELECT EXISTS(SELECT 1 FROM revisions v JOIN records r ON r.id = v.record_id
+              WHERE r.objective_id {predicate} AND r.kind = 'candidate' AND json_extract(v.data, '$.build_log.sha256') = ?2)"),
+            format!("SELECT EXISTS(SELECT 1 FROM revisions v JOIN records r ON r.id = v.record_id,
+              json_each(v.data, '$.artifacts') AS item WHERE r.objective_id {predicate} AND r.kind = 'evidence'
+              AND json_extract(item.value, '$.sha256') = ?2)"),
+            format!("SELECT EXISTS(SELECT 1 FROM attempts a JOIN jobs j ON j.id = a.job_id
+              WHERE j.objective_id {predicate} AND json_extract(a.log, '$.sha256') = ?2)"),
         ] {
             let found: bool = self
                 .conn
-                .prepare_cached(q)?
-                .query_row(rusqlite::params![objective_id, sha256], |r| r.get(0))?;
+                .prepare_cached(&q)?
+                .query_row(rusqlite::params![scope, sha256], |r| r.get(0))?;
             if found {
                 return Ok(true);
             }

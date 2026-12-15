@@ -15,6 +15,10 @@ fn pin_key(objective: &str) -> String {
     format!("engine.repository.{objective}")
 }
 
+pub(crate) fn matches_pin(tx: &ReadTx<'_>, objective: &str, repository: &str) -> Result<bool> {
+    Ok(tx.get_meta(&pin_key(objective))?.as_deref() == Some(repository))
+}
+
 pub(crate) fn pin(tx: &mut WriteTx<'_>, objective: &str, auth: &Authorization) -> Result<()> {
     let key = pin_key(objective);
     match tx.get_meta(&key)? {
