@@ -131,9 +131,9 @@ fn apply_agent(
     out.network = agent.network;
     for name in &agent.skills {
         if let Some(plan) = &b.objective_data().plan
-            && !plan.config_commit.is_empty()
+            && !plan.skill_revision().is_empty()
             && let Some(content) = engine
-                .skill_at(name, &plan.config_commit)
+                .skill_at(name, plan.skill_revision())
                 .map_err(|e| e.to_string())?
         {
             out.skills.push((name.clone(), content));

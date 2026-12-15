@@ -43,7 +43,9 @@ pub use board::{
     Exception, Finding, ManagerNote, ManagerRequest, Output, Plan, Published, Question, Section,
     State, Task,
 };
-pub use comms::{InboxItem, TicketView, consultation_answer, inbox_rank, question_answer};
+pub use comms::{
+    InboxBlock, InboxItem, TicketView, consultation_answer, inbox_rank, question_answer,
+};
 pub use currency::VerificationCriteria;
 pub use interface::{
     InterfaceAsk, OPT_ADD, OPT_ADD_AND_SAVE, OPT_ANSWER, OPT_DECLINE, PlanFileChange,

@@ -283,7 +283,10 @@ phases:
 - **Built-in fields.** Each built-in kind already publishes typed fields that
   the service fills in itself and agents cannot forge: `implement` gives per
   task `branch` (branch-name), `worktree` (worktree-name), `base` and `head`
-  (commit) and `files` (list of file-path); `integrate` gives `branch`,
+  (commit) and `files` (list of file-path). An empty list means no changes
+  between base and head. A null value means Git could not provide a UTF-8
+  list for that exact pair, including older records without these pins.
+  `integrate` gives `branch`,
   `head` and `merged` (list of commit); `verify` gives per criterion `result`
   (enum pass/fail), the observed `command` (str) and its `exit_code` (int).
   Each optional observation is published as `null` when unknown. Manual
@@ -293,7 +296,9 @@ phases:
   {id, title, criteria, deps}). A custom `document` kind gives `title`,
   `summary` and `body` (its declared outputs are the document's `data`); a
   `changes` kind gives the implement fields. `outputs` adds fields to these;
-  it cannot redefine them. Declared outputs are submitted once per author
+  it cannot redefine them. The grouping names `tasks` for implementation
+  and custom changes, and `criteria` for verification, are reserved.
+  Declared outputs are submitted once per author
   submission: per task for implement and `changes` kinds, else per phase.
 - **`inputs`** lists what a phase receives: a built-in item (`objective`,
   `criteria`, `decisions`, `findings`, `answers`, `evidence`), a phase id
@@ -423,6 +428,11 @@ agree.
   the phase that should supply it, a field name, its type (one of the types
   above), why it is needed, and what it would do without it. It may instead
   ask for a `talk_to` entry (leave to consult a phase it cannot reach).
+- When the plan already grants access, the tool returns `already_available`
+  without opening a question. For `availability: published`, `paths` lists
+  every location in check-in and `path` gives the first. For `not_published`
+  the field has no value yet. For `consultation`, `next` explains how to
+  use the existing permission.
 - The service turns the request into a concrete, validated change to the
   plan — an `outputs` field on the supplying phase and an `inputs` entry on
   the asking phase, or a `talk_to` entry — and raises a question showing
@@ -436,7 +446,8 @@ agree.
   - `add_and_save` — *Add and save to the plan*: as above, and the plan
     file is changed and committed in the configuration repository, so later
     objectives have the interface too. Offered only when the file can be
-    amended.
+    amended. Later saves compare the amended file against its saved commit.
+    This objective keeps using the skill contents it originally approved.
   - `answer` — *Answer directly*: the user supplies the value once
     (`value`, JSON of the requested type, or the answer text); no plan
     change.
@@ -643,7 +654,9 @@ consultations and the manager were built):
 - `answer_from_record` may cite a decision record, a question the user (not
   the manager) answered, a criterion, or a plan rule written
   `plan:<phase id>`. The user may answer a question the manager answered or
-  approved; the user's answer replaces it and the manager's mark is cleared.
+  approved. The user's answer replaces it. Workers see the current question
+  revision, answer origin, selected option and any citations. The
+  `overrode_manager` flag identifies a user replacement.
 - `approve_phases` approves only the exact result asked about: the
   question's subject must still be one of the phase's current approval
   subjects.

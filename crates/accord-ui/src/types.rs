@@ -204,6 +204,9 @@ pub struct ResolvedPhase {
     /// `None` = the default set for the kind.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inputs: Option<Vec<String>>,
+    /// Typed input paths granted to the author at this difficulty.
+    #[serde(default)]
+    pub input_fields: Vec<String>,
     /// The typed fields the phase publishes.
     #[serde(default)]
     pub outputs: PhaseOutputs,
@@ -376,6 +379,9 @@ pub struct ResolvedAgent {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ResolvedCheck {
     pub agent: ResolvedAgent,
+    /// Typed input paths granted to the checker, independent of the author.
+    #[serde(default)]
+    pub input_fields: Vec<String>,
     pub independent_provider: bool,
     pub max_rounds: u32,
     /// The effective chain, for display (`consult design, ask_human`).

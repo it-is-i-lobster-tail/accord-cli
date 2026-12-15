@@ -1,6 +1,6 @@
 //! Render production resolver results for the plan editor.
 
-use accord_plan::{Approve, NoAccordChain, PhaseKind, ResolvedProfile, TalkTarget};
+use accord_plan::{Approve, Handoff, NoAccordChain, PhaseKind, ResolvedProfile, TalkTarget};
 use serde_json::Value;
 
 use crate::{
@@ -8,6 +8,33 @@ use crate::{
     ResolvedAgent, ResolvedCheck, ResolvedManager, ResolvedPhase, ResolvedPlan, TalkTo,
     validate::problems,
 };
+
+/// Use the worker's input resolver. Unlike check-in, a preview has no
+/// published values yet, so list all fields that could be supplied.
+fn input_fields(
+    plan: &accord_plan::ResolvedPlan,
+    phase: &accord_plan::ResolvedPhase,
+    checker: bool,
+) -> Vec<String> {
+    let mut fields = std::collections::BTreeSet::new();
+    for input in phase.typed_inputs(plan, checker) {
+        match input {
+            Handoff::Field(id, name) => {
+                fields.insert(format!("{id}.{name}"));
+            }
+            Handoff::Phase(id) => {
+                if let Some(source) = plan.phase_by_id(&id) {
+                    let builtin = source.builtin_outputs();
+                    for name in source.outputs.declared.keys().chain(builtin.fields.keys()) {
+                        fields.insert(format!("{id}.{name}"));
+                    }
+                }
+            }
+            Handoff::Defaults | Handoff::Item(_) => {}
+        }
+    }
+    fields.into_iter().collect()
+}
 
 fn difficulty(d: accord_plan::Difficulty) -> Difficulty {
     match d {
@@ -146,6 +173,7 @@ impl PreviewLimits {
                 let na = no_accord(Some(&c.on_no_accord), r.effective_no_accord(&p.id, false));
                 ResolvedCheck {
                     agent: agent(&c.agent),
+                    input_fields: input_fields(r, p, true),
                     independent_provider: c.independent_provider,
                     max_rounds: self.max_rounds(p, c.max_rounds),
                     on_no_accord: na
@@ -167,6 +195,7 @@ impl PreviewLimits {
                 .clone()
                 .unwrap_or_else(|| vec!["(default for the kind)".to_owned()]),
             inputs,
+            input_fields: input_fields(r, p, false),
             outputs: PhaseOutputs {
                 scope: p.outputs.scope.to_string(),
                 declared: object!(&p.outputs.declared),

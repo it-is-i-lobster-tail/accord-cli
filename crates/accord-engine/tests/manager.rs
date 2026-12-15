@@ -560,10 +560,25 @@ fn answer_from_record_answers_an_agent_and_cites_the_record() {
     );
     // The waiting implementer resumes.
     assert_eq!(h.job(&imp.id).state, JobState::Queued);
+    let attributed = accord_board::question_answer(q).unwrap();
+    assert_eq!(attributed["answered_by"], "manager");
+    assert_eq!(attributed["question_rev"], q.rec.rev);
+    assert_eq!(attributed["based_on"], json!(cite.based_on));
+    assert_eq!(attributed["overrode_manager"], false);
+    assert_eq!(
+        job_input(&h.job(&imp.id))["answers"][0]["answer"],
+        attributed
+    );
     h.report_as(&c.who, vec![reply()]).expect("reply");
     h.finish(&c, OutcomeKind::Succeeded, "", "");
     // The agent insists on the human: the manager may not answer that.
     let c2 = h.claim(&imp.id);
+    let checkin = h.eng.worker_checkin(&c2.who, |_| &[]).unwrap();
+    assert_eq!(job_input(&checkin.job)["answers"][0]["answer"], attributed);
+    assert_eq!(
+        checkin.board.job_tickets(&imp.id)[0].answer.as_ref(),
+        Some(&attributed)
+    );
     let r = h
         .report_as(
             &c2.who,
@@ -613,6 +628,19 @@ fn answer_from_record_answers_an_agent_and_cites_the_record() {
     let b = h.board();
     let q = b.question_by_id(&qid).expect("q");
     assert!(q.data.manager.is_none());
+    let replacement = accord_board::question_answer(q).unwrap();
+    assert_eq!(replacement["answered_by"], "user");
+    assert_eq!(replacement["overrode_manager"], true);
+    assert_eq!(replacement["question_rev"], q.rec.rev);
+    assert!(replacement.get("based_on").is_none());
+    let checkin = h.eng.worker_checkin(&c2.who, |_| &[]).unwrap();
+    let current = job_input(&checkin.job);
+    assert_eq!(current["answers"][0]["answer"], replacement);
+    assert!(!current["answers"].to_string().contains("equals"));
+    assert_eq!(
+        checkin.board.job_tickets(&imp.id)[0].answer.as_ref(),
+        Some(&replacement)
+    );
     assert_eq!(
         q.data.answer.as_ref().map(|a| a.text.as_str()),
         Some("use a colon after all")

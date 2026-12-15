@@ -20,6 +20,7 @@ use std::{
 
 #[derive(Default)]
 struct Inspector {
+    diff_unavailable: bool,
     pause: Option<(mpsc::Sender<()>, Mutex<mpsc::Receiver<()>>)>,
     batches: AtomicUsize,
     files: AtomicUsize,
@@ -60,6 +61,9 @@ impl WorkspaceInspector for Inspector {
     fn changed_files(&self, _: &str, base: &str, head: &str) -> Result<Option<Vec<String>>> {
         assert_eq!((base, head), ("observed-base", "observed-head"));
         self.diffs.fetch_add(1, Ordering::SeqCst);
+        if self.diff_unavailable {
+            return Ok(None);
+        }
         if let Some((entered, resume)) = &self.pause {
             entered.send(()).unwrap();
             resume
@@ -69,6 +73,60 @@ impl WorkspaceInspector for Inspector {
                 .expect("writer blocked while inspecting the checkout");
         }
         Ok(Some(vec!["src/main.rs".into()]))
+    }
+}
+
+#[test]
+fn each_submission_replaces_the_file_snapshot_even_when_unavailable() {
+    let mut h = Harness::new("inspection_files");
+    h.add_plan(
+        "gated",
+        "version: 1
+name: gated
+acceptance: user
+agents:
+  author: {profile: claude}
+phases:
+  - {id: implement, kind: implement, agent: author, human: {approve: true}}
+",
+    );
+    h.create_with(vec![], Some("gated"), None, None).unwrap();
+    h.inspector.set_changed_files("c0001", &[" old\nfile\t"]);
+    let task = h.run_until(JobKind::Implement).subject_id;
+    for (head, files) in [
+        ("c0001", json!([" old\nfile\t"])),
+        ("observed-head", json!(null)),
+        ("c0003", json!([])),
+    ] {
+        if head == "observed-head" {
+            h.eng.set_inspector(Some(Arc::new(Inspector {
+                diff_unavailable: true,
+                ..Default::default()
+            })));
+        } else {
+            h.eng.set_inspector(Some(h.inspector.clone()));
+        }
+        h.run_all();
+        let b = h.board();
+        let source = b.plan().unwrap().phase_by_id("implement").unwrap();
+        let published = b.phase_published(source);
+        let fields = &published["tasks"][&task];
+        assert_eq!(fields["head"], head);
+        assert_eq!(fields.get("files"), Some(&files));
+        let snapshot = &b.published_for("implement").unwrap().data.service[&task];
+        assert_eq!(snapshot["head"], fields["head"]);
+        assert_eq!(snapshot["base"], fields["base"]);
+        if head != "c0003" {
+            let q = h.open_questions().remove(0);
+            h.answer(
+                &q.rec.id,
+                accord_core::record::Answer {
+                    option_key: "reject".into(),
+                    text: "Revise".into(),
+                    ..Default::default()
+                },
+            );
+        }
     }
 }
 

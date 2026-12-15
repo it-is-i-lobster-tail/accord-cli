@@ -2,15 +2,16 @@
 //!
 //! ```text
 //! claude -p --output-format json (--session-id U | --resume U)
-//!   [--model M] [--effort E] --append-system-prompt S
+//!   [--model M] [--effort E] --append-system-prompt-file <private 0600 file>
+//!   --system-prompt-snapshot off
 //!   --permission-mode dontAsk --permission-prompts none
 //!   --setting-sources "" --settings '{"disableAllHooks":true}'
 //!   --mcp-config <private 0600 file> --strict-mcp-config
 //!   --allowedTools T... --disallowedTools T... [cfg.args] [inv.extra_args]
 //! ```
 //!
-//! with the prompt on stdin. Verified against `claude --help` of Claude Code
-//! 2.1.346: every flag above, including that `--mcp-config <configs...>`,
+//! with the user prompt on stdin. In Claude Code 2.1.346 the options
+//! `--mcp-config <configs...>`,
 //! `--allowedTools <tools...>` and `--disallowedTools <tools...>` are
 //! variadic (so each is followed by another option and never swallows a
 //! later argument).
@@ -42,7 +43,7 @@
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-use std::path::PathBuf;
+use std::path::Path;
 
 use serde::Deserialize;
 use serde_json::json;
@@ -113,7 +114,12 @@ pub(crate) fn mcp_config_json(inv: &Invocation) -> serde_json::Value {
 }
 
 /// Builds argv (without the binary). `mcp_config` is the config file path.
-pub(crate) fn claude_args(cfg: &ProviderSpec, inv: &Invocation, mcp_config: &str) -> Vec<String> {
+fn claude_args(
+    cfg: &ProviderSpec,
+    inv: &Invocation,
+    mcp_config: &str,
+    system_file: &str,
+) -> Vec<String> {
     let mut a: Vec<String> = ["-p", "--output-format", "json"].map(String::from).to_vec();
     if let Some(sid) = inv.session_id.as_deref().filter(|s| !s.is_empty()) {
         a.push(
@@ -132,9 +138,13 @@ pub(crate) fn claude_args(cfg: &ProviderSpec, inv: &Invocation, mcp_config: &str
     if let Some(e) = inv.effort.as_deref().filter(|s| !s.is_empty()) {
         a.extend(["--effort".into(), e.into()]);
     }
-    a.extend(["--append-system-prompt".into(), system_prompt(inv)]);
+    // Rebuild on resume so an older session cannot pin obsolete instructions.
     a.extend(
         [
+            "--append-system-prompt-file",
+            system_file,
+            "--system-prompt-snapshot",
+            "off",
             "--setting-sources",
             "",
             "--settings",
@@ -268,24 +278,19 @@ pub(crate) fn parse_claude_json(out: &[u8]) -> Option<ClaudeJson> {
     })
 }
 
-/// A private 0700 temp dir holding the 0600 MCP config; removed on drop.
-fn write_mcp_config(inv: &Invocation) -> Result<(tempfile::TempDir, PathBuf), ProviderError> {
-    let dir = tempfile::Builder::new()
-        .prefix("accord-claude-")
-        .tempdir()
-        .map_err(ProviderError::io("temp dir"))?;
-    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))
-        .map_err(ProviderError::io("chmod temp dir"))?;
-    let path = dir.path().join("mcp.json");
+fn private_input(dir: &Path, name: &str, text: &str) -> Result<String, ProviderError> {
+    let path = dir.join(name);
     let mut f = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
         .open(&path)
-        .map_err(ProviderError::io("create mcp config"))?;
-    f.write_all(mcp_config_json(inv).to_string().as_bytes())
-        .map_err(ProviderError::io("write mcp config"))?;
-    Ok((dir, path))
+        .map_err(ProviderError::io("create private Claude input"))?;
+    f.write_all(text.as_bytes())
+        .map_err(ProviderError::io("write private Claude input"))?;
+    path.into_os_string()
+        .into_string()
+        .map_err(|_| ProviderError::Config("temp path is not UTF-8".into()))
 }
 
 #[async_trait::async_trait]
@@ -300,11 +305,16 @@ impl Provider for ClaudeProvider {
         cancel: CancellationToken,
     ) -> Result<RunResult, ProviderError> {
         validate_mcp(&inv.mcp)?;
-        let (_tmp, cfg_path) = write_mcp_config(&inv)?;
-        let cfg_path = cfg_path
-            .to_str()
-            .ok_or_else(|| ProviderError::Config("temp path is not UTF-8".into()))?
-            .to_string();
+        // Neither input belongs in argv or the environment. Keep both private
+        // until process teardown, including timeout, cancellation and errors.
+        let dir = tempfile::Builder::new()
+            .prefix("accord-claude-")
+            .tempdir()
+            .map_err(ProviderError::io("temp dir"))?;
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))
+            .map_err(ProviderError::io("chmod temp dir"))?;
+        let cfg_path = private_input(dir.path(), "mcp.json", &mcp_config_json(&inv).to_string())?;
+        let system_file = private_input(dir.path(), "system.txt", &system_prompt(&inv))?;
         let defaults = BTreeMap::from([("ENABLE_TOOL_SEARCH".to_string(), "false".to_string())]);
         let env = build_env(
             &self.cfg.kind,
@@ -314,7 +324,7 @@ impl Provider for ClaudeProvider {
         let token = inv.mcp.bearer_token.clone();
         let mut spec = ProcSpec::new(
             &self.cfg.binary,
-            claude_args(&self.cfg, &inv, &cfg_path),
+            claude_args(&self.cfg, &inv, &cfg_path, &system_file),
             &inv.work_dir,
             env,
         );
@@ -360,7 +370,13 @@ impl Provider for ClaudeProvider {
                 message: crate::isolation_flag_hint(
                     &stderr_tail,
                     "Claude Code",
-                    &["--setting-sources", "--settings", "--strict-mcp-config"],
+                    &[
+                        "--setting-sources",
+                        "--settings",
+                        "--strict-mcp-config",
+                        "--append-system-prompt-file",
+                        "--system-prompt-snapshot",
+                    ],
                 )
                 .unwrap_or_default(),
                 stderr_tail,

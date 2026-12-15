@@ -96,6 +96,8 @@ pub struct QuestionItem {
     pub context: String,
     /// Options.
     pub options: Vec<QuestionOption>,
+    /// A nonblank reply can be submitted without choosing an option.
+    pub accepts_text_only: bool,
     /// Asker's recommendation.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub recommendation: String,
@@ -279,6 +281,7 @@ impl Board {
             title: d.title.clone(),
             context: d.context.clone(),
             options: d.options.clone(),
+            accepts_text_only: d.accepts_text_only(),
             recommendation: d.recommendation.clone(),
             blocked_work: match &d.ticket {
                 // An agent's request holds only its own job: nothing, the

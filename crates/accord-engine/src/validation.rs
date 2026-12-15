@@ -1207,6 +1207,7 @@ pub fn question_ask(b: &Board, p: &QuestionAsk, source: &str) -> Result<Question
         subject_id: String::new(),
         answer: None,
         correction: None,
+        overridden_manager: None,
         interface: None,
         ticket: None,
         manager: None,
@@ -1234,9 +1235,7 @@ pub fn insist_on(b: &Board, ticket: &str, job_id: &str) -> Result<()> {
     Ok(())
 }
 
-/// `question.answer`: an open question; an option key that exists, or text
-/// (escalations with options need a key, except blocked-task and product
-/// questions, which take guidance text).
+/// Validate an option, a supported text-only reply or a plan selection.
 pub fn question_answer(q: &accord_board::Question, ans: &Answer) -> Result<()> {
     if q.state != QuestionState::Open {
         return Err(Error::gate(format!("question {} is {}", q.rec.id, q.state)));
@@ -1261,21 +1260,7 @@ pub fn question_answer(q: &accord_board::Question, ans: &Answer) -> Result<()> {
                 ans.option_key
             )));
         }
-    } else if let Some(esc) = q.data.escalation
-        && !q.data.options.is_empty()
-        && !plan_choice
-        && !matches!(
-            esc,
-            Escalation::TaskBlocked
-                | Escalation::ProductFinding
-                | Escalation::DesignRounds
-                | Escalation::PlanRounds
-                | Escalation::ReviewCycles
-                | Escalation::CorrectionRounds
-                | Escalation::PhaseApproval
-                | Escalation::Acceptance
-        )
-    {
+    } else if !plan_choice && !q.data.accepts_text_only() {
         return Err(Error::invalid(
             "this escalation needs one of its option keys",
         ));

@@ -624,6 +624,7 @@ fn question_payload() {
         escalation: Some(Escalation::ReviewCycles),
         subject_id: "task_1".into(),
         correction: None,
+        overridden_manager: None,
         interface: None,
         ticket: None,
         manager: None,

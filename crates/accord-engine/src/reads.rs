@@ -5,7 +5,7 @@
 
 use std::path::PathBuf;
 
-use accord_core::record::{ArtifactRef, Kind, QuestionState};
+use accord_core::record::ArtifactRef;
 use accord_core::service::{
     Activity, BackupResult, GetRecordRequest, PutArtifactRequest, RecordWithHistory, Snapshot,
     SnapshotRequest, Status, ViewRequest,
@@ -86,6 +86,38 @@ pub(crate) fn get_record(
     })
 }
 
+pub(crate) fn inbox_board(
+    inner: &Inner,
+    who: &Identity,
+    objective_id: &str,
+    include_closed: bool,
+) -> Result<Option<accord_board::Board>> {
+    crate::permission::check_current(inner, who)?;
+    inner.store.read(|tx| {
+        let agent = resolve(tx, who, &inner.instance)?;
+        crate::permission::viewer_objective(tx, who, objective_id)?;
+        own_objective(agent.as_ref(), objective_id)?;
+        let objective = require_objective(tx, objective_id)?;
+        let records = tx.inbox_records(objective_id, include_closed)?;
+        if records.is_empty() {
+            return Ok(None);
+        }
+        let plan = crate::plan::objective_plan(&objective.decode()?, &inner.legacy_plan)?;
+        accord_board::Board::load(accord_board::State {
+            objective,
+            records,
+            jobs: tx.inbox_jobs(objective_id, include_closed)?,
+            assignments: Vec::new(),
+            attempts: Vec::new(),
+            cursor: tx.max_seq()?,
+            verification_env: Default::default(),
+            limits: Default::default(),
+            plan,
+        })
+        .map(Some)
+    })
+}
+
 pub(crate) fn activity(inner: &Inner, who: &Identity, objective_id: &str) -> Result<Activity> {
     crate::permission::check_current(inner, who)?;
     inner.store.read(|tx| {
@@ -93,15 +125,10 @@ pub(crate) fn activity(inner: &Inner, who: &Identity, objective_id: &str) -> Res
         crate::permission::viewer_objective(tx, who, objective_id)?;
         own_objective(agent.as_ref(), objective_id)?;
         require_objective(tx, objective_id)?;
-        let jobs = tx.list_jobs(objective_id)?;
-        let mut attempts = Vec::new();
-        for j in &jobs {
-            attempts.extend(tx.list_attempts_by_job(&j.id)?);
-        }
         Ok(Activity {
             assignments: tx.list_assignments(objective_id)?,
-            jobs,
-            attempts,
+            jobs: tx.list_jobs(objective_id)?,
+            attempts: tx.list_objective_attempts(objective_id)?,
         })
     })
 }
@@ -126,7 +153,14 @@ pub(crate) fn put_artifact(
         resolve(tx, who, &inner.instance)?;
         tx.put_artifact_meta(&artifact)?;
         if let Some(obj) = who.objective_id() {
-            tx.set_meta(&upload_key(obj, &artifact.sha256), "1")?;
+            let key = upload_key(obj, &artifact.sha256);
+            let mut local = artifact.clone();
+            if let Some(prior) = tx.get_meta(&key)?.and_then(|s| upload_ref(&s)) {
+                local.retain_common_metadata(&prior);
+            }
+            let encoded = serde_json::to_string(&local)
+                .map_err(|e| Error::internal(format!("encode artifact upload: {e}")))?;
+            tx.set_meta(&key, &encoded)?;
         }
         Ok(())
     })?;
@@ -135,6 +169,12 @@ pub(crate) fn put_artifact(
 
 fn upload_key(objective: &str, sha: &str) -> String {
     format!("engine.upload.{objective}.{sha}")
+}
+
+// Legacy uploads stored just "1". They still authorize the bytes, but
+// provide no evidence for displaying the first uploader's filename.
+fn upload_ref(value: &str) -> Option<ArtifactRef> {
+    serde_json::from_str(value).ok()
 }
 
 /// Workers must have uploaded the bytes within the objective or be using
@@ -157,19 +197,42 @@ pub(crate) fn require_artifact(
     Ok(())
 }
 
-pub(crate) fn get_artifact(inner: &Inner, who: &Identity, sha256: &str) -> Result<Vec<u8>> {
+pub(crate) fn get_artifact(
+    inner: &Inner,
+    who: &Identity,
+    sha256: &str,
+) -> Result<(Vec<u8>, ArtifactRef)> {
     crate::permission::check_current(inner, who)?;
-    inner.store.read(|tx| -> Result<()> {
+    let mut meta = inner.store.read(|tx| -> Result<ArtifactRef> {
         resolve(tx, who, &inner.instance)?;
         if let Some(repo) = who.viewer().and_then(|v| v.repository()) {
-            if tx.artifact_in_repository(repo, sha256)? {
-                return Ok(());
-            }
-            return Err(Error::not_found("artifact unavailable"));
+            return tx
+                .repository_artifact(repo, sha256)?
+                .ok_or_else(|| Error::not_found("artifact unavailable"));
         }
-        require_artifact(tx, who.objective_id(), sha256)
+        if let Some(obj) = who.objective_id() {
+            let upload = tx.get_meta(&upload_key(obj, sha256))?;
+            let reference = tx.objective_artifact(obj, sha256)?;
+            if reference.is_none() && upload.is_none() {
+                return Err(Error::not_found(
+                    "artifact is not available to this objective",
+                ));
+            }
+            tx.get_artifact_meta(sha256)?; // Require an indexed blob, never its global labels.
+            return Ok(match (reference, upload.as_deref().and_then(upload_ref)) {
+                (Some(mut meta), Some(upload)) => {
+                    meta.retain_common_metadata(&upload);
+                    meta
+                }
+                (reference, upload) => reference.or(upload).unwrap_or_default(),
+            });
+        }
+        Ok(tx.get_artifact_meta(sha256)?)
     })?;
-    Ok(inner.store.artifacts().get(sha256)?)
+    let bytes = inner.store.artifacts().get(sha256)?;
+    meta.sha256 = sha256.to_owned();
+    meta.size = i64::try_from(bytes.len()).unwrap_or(i64::MAX);
+    Ok((bytes, meta))
 }
 
 pub(crate) fn status(inner: &Inner, who: &Identity) -> Result<Status> {
@@ -204,13 +267,7 @@ pub(crate) fn status(inner: &Inner, who: &Identity) -> Result<Status> {
         if info.is_none() {
             st.running_jobs = tx.count_jobs(Some(JobState::Running))?;
         }
-        st.open_questions = tx
-            .list_records("", &[Kind::Question])?
-            .iter()
-            .filter(|q| q.state == QuestionState::Open.as_str())
-            .count()
-            .try_into()
-            .unwrap_or(i64::MAX);
+        st.open_questions = tx.count_open_questions()?;
         st.last_event_seq = tx.max_seq()?;
         Ok(())
     })?;

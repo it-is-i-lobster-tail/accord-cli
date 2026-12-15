@@ -543,7 +543,11 @@ impl App {
     pub(crate) async fn ui(&mut self, open: bool, command: Option<super::UiCmd>) -> Result<()> {
         #[cfg(target_os = "macos")]
         super::autostart::ensure(&self.cli, &self.data_dir()).await?;
-        let (url, token, key) = self.endpoint()?;
+        let accord_mcp::Upstream {
+            url,
+            token,
+            instance_key: key,
+        } = self.endpoint()?;
         let token = token.ok_or_else(|| CliError::Other("no user token".into()))?;
         if let Some(super::UiCmd::Set(super::UiSetting::Port { port })) = command {
             let actual =

@@ -56,6 +56,28 @@ struct Fixture {
 }
 
 #[test]
+fn changed_files_preserve_git_path_bytes() {
+    let f = new_repo();
+    let repo = f.repo.path();
+    let paths = [" leading", "line\nbreak", "tab\there", "trailing ", "任務"];
+    for path in paths {
+        write(&repo.join(path), "added");
+    }
+    run(repo, &["add", "-A"]);
+    run(repo, &["commit", "-qm", "paths"]);
+    let head = head_of(repo).unwrap();
+    assert_eq!(
+        accord_worktree::changed_files(repo, &f.base, &head).unwrap(),
+        paths
+    );
+    assert!(
+        accord_worktree::changed_files(repo, &head, &head)
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
 fn batch_commit_lookup_preserves_order_and_requires_commits() {
     let f = new_repo();
     let tree = run(f.repo.path(), &["rev-parse", "HEAD^{tree}"]);

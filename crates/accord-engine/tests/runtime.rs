@@ -574,6 +574,14 @@ fn an_objective_can_read_its_upload_but_quoting_the_digest_does_not_grant_access
         h.eng.get_artifact(&first.who, &artifact.sha256).unwrap(),
         b"inside"
     );
+    let legacy = format!("engine.upload.{}.{}", h.obj, artifact.sha256);
+    h.eng.exec(|tx| Ok(tx.set_meta(&legacy, "1")?)).unwrap();
+    let (content, metadata) = h
+        .eng
+        .get_artifact_with_metadata(&first.who, &artifact.sha256)
+        .unwrap();
+    assert_eq!(content, b"inside");
+    assert!(metadata.name.is_empty() && metadata.media_type.is_empty());
     h.create(vec![crit(
         &format!("Check digest {}", artifact.sha256),
         true,
@@ -584,6 +592,60 @@ fn an_objective_can_read_its_upload_but_quoting_the_digest_does_not_grant_access
         .get_artifact(&second.who, &artifact.sha256)
         .unwrap_err();
     assert_eq!(err.code, Code::NotFound);
+}
+
+#[test]
+fn status_counts_current_questions_independently_of_closed_history() {
+    let mut h = Harness::new("status_history");
+    let obj = h.create(vec![]);
+    let mut q = h.rec(&obj);
+    q.kind = accord_core::Kind::Question;
+    q.key.clear();
+    q.data = serde_json::json!({"title":"Check?", "context":"x".repeat(2048)});
+    q.state = "answered".into();
+    let step: usize = if std::env::var_os("ACCORD_TEST_LARGE_HISTORY").is_some() {
+        10_000
+    } else {
+        100
+    };
+    let status = || h.eng.status(&Identity::User).unwrap().open_questions;
+    for n in [0, step, 2 * step] {
+        h.eng
+            .exec(|tx| {
+                for i in n.saturating_sub(step)..n {
+                    q.id = format!("old_{i}");
+                    tx.create_record(q.clone(), "test", "history")?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(status(), 0);
+        let mut timings = [std::time::Duration::ZERO; 7];
+        for t in &mut timings {
+            let start = std::time::Instant::now();
+            assert_eq!(status(), 0);
+            *t = start.elapsed();
+        }
+        timings.sort_unstable();
+        eprintln!("{n} closed questions, median warm status {:?}", timings[3]);
+    }
+    h.eng
+        .exec(|tx| {
+            q.state = "open".into();
+            for id in ["q_1", "q_2"] {
+                q.id = id.into();
+                tx.create_record(q.clone(), "test", "ask")?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(status(), 2);
+    for (id, state, left) in [("q_1", "answered", 1), ("q_2", "withdrawn", 0)] {
+        h.eng
+            .exec(|tx| Ok(tx.update_record(id, None, state, None, "test", "close")?))
+            .unwrap();
+        assert_eq!(status(), left);
+    }
 }
 
 #[test]

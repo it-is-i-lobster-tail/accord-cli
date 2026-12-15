@@ -70,6 +70,14 @@ pub(crate) fn received(jc: &JobContext<'_>) -> String {
                     "  answer: {}",
                     serde_json::to_string(a).unwrap_or_default()
                 );
+                if a["answered_by"] == "manager" && !jc.extras.questions_forbidden {
+                    let _ = writeln!(
+                        s,
+                        "  For human review, call `{}` with `insist` set to {}.",
+                        tools::ASK_QUESTION.name,
+                        t.id
+                    );
+                }
             }
         }
     }

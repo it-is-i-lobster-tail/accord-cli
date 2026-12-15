@@ -4,7 +4,7 @@
 // declarations.
 
 import { h, icon, button, toast } from './dom.js';
-import { field, textInput, select, chipList, setKey } from './docedit.js';
+import { field, textInput, select, chipList, setKey, segmented } from './docedit.js';
 
 export const FIELD_TYPES = ['str', 'text', 'bool', 'int', 'float', 'enum', 'url', 'file-path', 'repo-name', 'branch-name', 'worktree-name', 'commit', 'pr', 'list', 'object'];
 const TYPE_GROUPS = [
@@ -219,8 +219,10 @@ function renameOutput(m, i, from, to) {
   const id = p.id;
   m.phases.forEach((q, j) => {
     if (j <= i || !q) return;
-    for (const key of ['inputs', 'handoff']) {
-      if (Array.isArray(q[key])) q[key] = q[key].map((x) => (x === `${id}.${from}` ? `${id}.${to}` : x));
+    for (const role of [q, q.check].filter(isObj)) {
+      for (const key of ['inputs', 'handoff']) {
+        if (Array.isArray(role[key])) role[key] = role[key].map((x) => (x === `${id}.${from}` ? `${id}.${to}` : x));
+      }
     }
   });
   const when = p.human && Array.isArray(p.human.when) ? p.human.when : [];
@@ -297,20 +299,25 @@ export function outputsBlock(phase, i, ctx, env) {
 let handoffWarned = false;
 
 /** The Inputs picker: built-in items, earlier phases and their fields. */
-export function inputsBlock(phase, i, ctx, env) {
-  const base = `phases[${i}]`;
+export function inputsBlock(phase, i, ctx, env, checker = false) {
+  const base = `phases[${i}]${checker ? '.check' : ''}`;
+  const role = checker ? 'Checker' : 'Author';
+  const receiver = checker ? phase.check : phase;
   const model = ctx.model;
-  const usesHandoff = phase.inputs === undefined && Array.isArray(phase.handoff);
+  const usesHandoff = receiver.inputs === undefined && Array.isArray(receiver.handoff);
   const key = usesHandoff ? 'handoff' : 'inputs';
-  const list = Array.isArray(phase[key]) ? phase[key] : [];
+  const list = Array.isArray(receiver[key]) ? receiver[key] : [];
+  const mode = receiver[key] === undefined ? 'default' : (list.length ? 'custom' : 'none');
   const earlier = model.phases.slice(0, i).filter((p) => p && typeof p.id === 'string' && p.id);
   const set = (next) => ctx.update((m) => {
-    const p = m.phases[i];
+    const p = checker ? m.phases[i].check : m.phases[i];
     if (p.inputs === undefined && Array.isArray(p.handoff)) {
       if (!handoffWarned) { handoffWarned = true; toast('Inputs are now written as `inputs` (the newer name of `handoff`).', 'info'); }
       delete p.handoff;
     }
-    setKey(p, 'inputs', next);
+    // The resolver distinguishes an empty list from an absent key.
+    if (next === undefined) delete p.inputs;
+    else p.inputs = next;
   }, { rerender: true });
   const toggle = (v) => set(list.includes(v) ? list.filter((x) => x !== v) : list.concat(v));
 
@@ -329,24 +336,30 @@ export function inputsBlock(phase, i, ctx, env) {
     }
   }
   const chosenFields = list.filter((x) => typeof x === 'string' && x.includes('.'));
-  const other = list.filter((x) => typeof x === 'string' && !x.includes('.') && !ITEMS.includes(x) && !earlier.some((p) => p.id === x));
+  const other = list.filter((x) => typeof x === 'string' && x !== '$defaults' && !x.includes('.') && !ITEMS.includes(x) && !earlier.some((p) => p.id === x));
   const fieldChips = chosenFields.map((v) => h('li', { class: 'chip mono' }, h('span', { text: v.replace('.', ' → ') }),
     h('button', { type: 'button', class: 'chip-x', 'aria-label': `Remove ${v}`, title: `Remove ${v}`, on: { click: () => toggle(v) } }, icon('x', 12))));
-  const addField = fieldOpts.length ? select(undefined, fieldOpts, (v) => { if (v) toggle(v); }, { placeholder: 'Add a field…', label: 'Add a field of an earlier phase' }) : null;
+  const addField = fieldOpts.length ? select(undefined, fieldOpts, (v) => { if (v) toggle(v); }, { placeholder: 'Add a field…', label: checker ? 'Add a checker field' : 'Add a field of an earlier phase' }) : null;
   if (addField) addField.classList.add('select-sm');
 
   return h('div', { class: 'data-block', dataset: { path: `${base}.${key}` } },
     h('div', { class: 'block-head' },
-      h('span', { class: 'block-title', text: 'Inputs' }),
-      list.length
-        ? h('span', { class: 'block-note', text: `${list.length} chosen.` })
-        : h('span', { class: 'pill', text: 'Default' })),
-    list.length ? null : h('p', { class: 'hint', text: 'Default: the usual items for this kind, everything earlier custom phases published, and every typed field earlier phases published. Choose items below to send only those.' }),
+      h('span', { class: 'block-title', text: `${role} inputs` }),
+      segmented('inputs', mode, [
+        { value: 'default', label: 'Default' }, { value: 'none', label: 'None' },
+        { value: 'custom', label: 'Custom', title: 'Start with the defaults and add or remove inputs' },
+      ], (v) => set(v === 'default' ? undefined : (v === 'none' ? [] : ['$defaults'])), { label: `${role} inputs` })),
+    h('p', { class: 'hint', text: mode === 'none'
+      ? 'No optional inputs. Choose an item or field below to add it.'
+      : (phase.kind === 'verify'
+        ? 'Default verification inputs exclude breakdown, implementation and other per-task outputs. Add specific fields explicitly.'
+        : 'Defaults include the usual items for this role and typed outputs from earlier phases. Preview shows the fields for each difficulty.') }),
     usesHandoff ? yamlNote('Written as `handoff`, the older name. Editing here writes `inputs` instead.') : null,
     h('div', { class: 'pick-row' }, h('span', { class: 'pick-label', id: `${base}-items` }, 'Items'),
-      h('div', { class: 'chip-toggles', role: 'group', 'aria-label': 'Built-in items' }, ITEMS.map((it) => chip(it, it)))),
+      h('div', { class: 'chip-toggles', role: 'group', 'aria-label': checker ? 'Checker items' : 'Built-in items' },
+        chip('$defaults', 'Include defaults', 'Include role defaults alongside selected fields'), ITEMS.map((it) => chip(it, it)))),
     earlier.length ? h('div', { class: 'pick-row' }, h('span', { class: 'pick-label' }, 'Earlier phases'),
-      phaseChips.length ? h('div', { class: 'chip-toggles', role: 'group', 'aria-label': 'Earlier phases' }, phaseChips) : h('span', { class: 'hint', text: 'Their ids are item names; choose the item.' })) : null,
+      phaseChips.length ? h('div', { class: 'chip-toggles', role: 'group', 'aria-label': checker ? 'Checker sources' : 'Earlier phases' }, phaseChips) : h('span', { class: 'hint', text: 'Their ids are item names; choose the item.' })) : null,
     earlier.length ? h('div', { class: 'pick-row' }, h('span', { class: 'pick-label' }, 'Fields'),
       h('div', { class: 'chips' }, h('ul', { class: 'chip-list', 'aria-label': 'Chosen fields' }, fieldChips), addField ? h('div', { class: 'chip-adder' }, addField) : null))
       : h('p', { class: 'hint', text: 'This is the first phase: there is nothing earlier to receive.' }),

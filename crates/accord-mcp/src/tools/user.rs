@@ -14,7 +14,8 @@ use accord_core::service::{
     AckRequest, BackupRequest, EventsRequest, PutArtifactRequest, SnapshotRequest, ViewName,
     ViewRequest, base64,
 };
-use accord_core::{Change, Error, Op, ReportRequest};
+use accord_core::{Change, Error, Identity, Op, ReportRequest};
+use accord_engine::Engine;
 use serde_json::{Map, Value, json};
 
 use super::schema::{
@@ -374,7 +375,9 @@ pub(crate) fn specs() -> Vec<Spec> {
                         ("option_key", string("Key of the chosen option.")),
                         (
                             "text",
-                            string("Free-text answer or extra guidance for the agents.")
+                            string(
+                                "Answer or guidance. You can omit option_key when the inbox item has accepts_text_only set to true."
+                            )
                         ),
                         (
                             "value",
@@ -904,18 +907,13 @@ pub(crate) fn questions(ctx: &Ctx<'_>, a: &Args) -> Result<Value, ToolError> {
     }
     let mut out: Vec<(usize, usize, Value)> = Vec::new();
     for id in objs {
-        // Read access as for a snapshot; the questions come from the same
-        // board as the inbox, so every open question carries its entry.
-        ctx.engine
-            .snapshot(
-                ctx.who,
-                SnapshotRequest {
-                    objective_id: id.clone(),
-                    kinds: vec![Kind::Objective],
-                },
-            )
-            .map_err(engine_err)?;
-        let board = ctx.engine.board(&id).map_err(engine_err)?;
+        let Some(board) = ctx
+            .engine
+            .inbox_board(ctx.who, &id, include_closed)
+            .map_err(engine_err)?
+        else {
+            continue;
+        };
         let title = board.objective_data().title.clone();
         let inbox: std::collections::HashMap<String, (usize, accord_board::InboxItem)> = board
             .inbox()
@@ -932,6 +930,7 @@ pub(crate) fn questions(ctx: &Ctx<'_>, a: &Args) -> Result<Value, ToolError> {
                 continue;
             }
             let mut info = question_info(r, &title);
+            info["accepts_text_only"] = json!(q.data.accepts_text_only());
             let from = asker(&board, q);
             if !from.is_null() {
                 info["from"] = from.clone();
@@ -939,13 +938,16 @@ pub(crate) fn questions(ctx: &Ctx<'_>, a: &Args) -> Result<Value, ToolError> {
             let (rank, order) = match inbox.get(&r.id) {
                 Some((i, item)) => {
                     let mut blocking = json!({"what": item.blocks});
-                    if let Some(t) = &q.data.ticket {
+                    if let Some(t) = item.affected.first() {
                         if !t.part.is_empty() {
                             blocking["part"] = json!(t.part);
                         }
-                        if !t.job_id.is_empty() {
-                            blocking["job"] = json!(t.job_id);
+                        if !t.job.is_empty() {
+                            blocking["job"] = json!(t.job);
                         }
+                    }
+                    if !item.merged.is_empty() {
+                        blocking["affected"] = json!(item.affected);
                     }
                     info["blocking"] = blocking;
                     let mut entry = json!({
@@ -1023,11 +1025,11 @@ fn question_info(r: &accord_core::Record, objective_title: &str) -> Value {
     Value::Object(m)
 }
 
-fn events_request(ctx: &Ctx<'_>, a: &Args) -> EventsRequest {
+fn events_request(who: &Identity, a: &Args) -> EventsRequest {
     let mut consumer = a.trimmed("consumer");
     let mut objective_id = a.trimmed("objective_id");
     // Workers: their consumer is their assignment, their scope their objective.
-    if let (Some(asg), Some(obj)) = (ctx.who.assignment_id(), ctx.who.objective_id()) {
+    if let (Some(asg), Some(obj)) = (who.assignment_id(), who.objective_id()) {
         if consumer.is_empty() {
             consumer = asg.to_owned();
         }
@@ -1045,27 +1047,33 @@ fn events_request(ctx: &Ctx<'_>, a: &Args) -> EventsRequest {
 }
 
 pub(crate) fn events(ctx: &Ctx<'_>, a: &Args) -> Result<Value, ToolError> {
-    let req = events_request(ctx, a);
-    let wait = a
+    let req = events_request(ctx.who, a);
+    let page = ctx.engine.events(ctx.who, req).map_err(engine_err)?;
+    to_json(&page)
+}
+
+fn wait_duration(a: &Args, default: i64) -> Duration {
+    let seconds = a
         .int("wait_seconds")
-        .unwrap_or(0)
+        .unwrap_or(default)
         .clamp(0, MAX_WAIT_SECONDS);
-    let page = if wait > 0 {
-        let secs = u64::try_from(wait).unwrap_or(0);
-        ctx.rt
-            .block_on(
-                ctx.engine
-                    .wait_events(ctx.who, req, Duration::from_secs(secs)),
-            )
-            .map_err(engine_err)?
-    } else {
-        ctx.engine.events(ctx.who, req).map_err(engine_err)?
-    };
+    Duration::from_secs(u64::try_from(seconds).unwrap_or(0))
+}
+
+pub(super) async fn wait_events(
+    engine: &Engine,
+    who: &Identity,
+    a: &Args,
+) -> Result<Value, ToolError> {
+    let page = engine
+        .wait_events(who, events_request(who, a), wait_duration(a, 0))
+        .await
+        .map_err(engine_err)?;
     to_json(&page)
 }
 
 pub(crate) fn ack(ctx: &Ctx<'_>, a: &Args) -> Result<Value, ToolError> {
-    let req = events_request(ctx, a);
+    let req = events_request(ctx.who, a);
     let r = ctx
         .engine
         .ack(
@@ -1099,14 +1107,16 @@ const PREVIEW: usize = 2048;
 
 pub(crate) fn evidence(ctx: &Ctx<'_>, a: &Args) -> Result<Value, ToolError> {
     let sha = a.trimmed("sha256").to_ascii_lowercase();
-    let bytes = ctx.engine.get_artifact(ctx.who, &sha).map_err(engine_err)?;
-    let meta = ctx.engine.query(|tx| Ok(tx.get_artifact_meta(&sha)?)).ok();
+    let (bytes, meta) = ctx
+        .engine
+        .get_artifact_with_metadata(ctx.who, &sha)
+        .map_err(engine_err)?;
     let mut out = json!({ "sha256": sha, "size": bytes.len() });
-    if let Some(m) = &meta {
-        out["name"] = json!(m.name);
-        if !m.media_type.is_empty() {
-            out["media_type"] = json!(m.media_type);
-        }
+    if !meta.name.is_empty() {
+        out["name"] = json!(meta.name);
+    }
+    if !meta.media_type.is_empty() {
+        out["media_type"] = json!(meta.media_type);
     }
     if a.bool("raw").unwrap_or(false) {
         out["content_base64"] = json!(base64::encode(&bytes));
@@ -1349,13 +1359,8 @@ fn answer(ctx: &Ctx<'_>, a: &Args) -> Result<Value, ToolError> {
     user_report(ctx, a, req)
 }
 
-/// `accord_ask_manager`: asks (or fetches a ticket) and waits for the
-/// manager's reply up to `wait_seconds`.
+/// Ask once or read a ticket. This part runs on the blocking pool.
 fn ask_manager(ctx: &Ctx<'_>, a: &Args) -> Result<Value, ToolError> {
-    let wait = a
-        .int("wait_seconds")
-        .unwrap_or(30)
-        .clamp(0, MAX_WAIT_SECONDS);
     let ticket = a.trimmed("ticket");
     let (id, request_id) = if ticket.is_empty() {
         let question = a.s("question");
@@ -1381,15 +1386,52 @@ fn ask_manager(ctx: &Ctx<'_>, a: &Args) -> Result<Value, ToolError> {
     } else {
         (ticket, Value::Null)
     };
-    let deadline =
-        std::time::Instant::now() + Duration::from_secs(u64::try_from(wait).unwrap_or(0));
+    let rec = current(ctx, &id)?;
+    expect_kind(&rec, Kind::ManagerRequest)?;
+    manager_reply_json(ctx, &rec, request_id)
+}
+
+/// Subscribe before the first read. Follow-up calls only carry the ticket,
+/// so a wakeup can never resubmit a question. Each read rechecks the grant.
+pub(super) async fn wait_manager<F>(
+    engine: &Engine,
+    args: Args,
+    run: impl Fn(Args) -> F,
+) -> Result<Value, ToolError>
+where
+    F: Future<Output = Result<Value, ToolError>>,
+{
+    use tokio::sync::broadcast::error::RecvError;
+    use tokio::time::{Instant, timeout_at};
+    let deadline = Instant::now() + wait_duration(&args, 30);
+    let mut changes = engine.subscribe();
+    let first = run(args).await?;
+    if first["status"] != "pending" || Instant::now() >= deadline {
+        return Ok(first);
+    }
+    let ticket = Args(Map::from_iter([("ticket".into(), first["ticket"].clone())]));
     loop {
-        let rec = current(ctx, &id)?;
-        expect_kind(&rec, Kind::ManagerRequest)?;
-        if rec.state != "pending" || std::time::Instant::now() >= deadline {
-            return manager_reply_json(ctx, &rec, request_id);
+        let finished = match timeout_at(deadline, changes.recv()).await {
+            Err(_) | Ok(Err(RecvError::Closed)) => true,
+            Ok(Err(RecvError::Lagged(_))) => false,
+            Ok(Ok(change)) => {
+                if !change.objective_id.is_empty()
+                    && first["objective_id"] != change.objective_id
+                    && Instant::now() < deadline
+                {
+                    continue;
+                }
+                false
+            }
+        };
+        // A final read covers a missed notification or a revoked grant.
+        let mut reply = run(ticket.clone()).await?;
+        if finished || reply["status"] != "pending" || Instant::now() >= deadline {
+            if let Some(id) = first.get("request_id") {
+                reply["request_id"] = id.clone();
+            }
+            return Ok(reply);
         }
-        std::thread::sleep(Duration::from_millis(150));
     }
 }
 

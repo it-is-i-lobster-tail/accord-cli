@@ -150,7 +150,10 @@ pub(crate) struct ProcSpec {
     pub env: BTreeMap<String, String>,
     pub stdin: Vec<u8>,
     pub owner: Option<PathBuf>,
-    pub discard_output: bool,
+    /// Retain stdout for adapters that parse the buffered response.
+    /// This is independent of the log and streaming callback.
+    pub capture_stdout: bool,
+    pub capture_stderr: bool,
     /// Empty: no log.
     pub log_path: PathBuf,
     /// Zero: none.
@@ -172,7 +175,8 @@ impl ProcSpec {
             env,
             stdin: Vec::new(),
             owner: None,
-            discard_output: false,
+            capture_stdout: true,
+            capture_stderr: true,
             log_path: PathBuf::new(),
             timeout: Duration::ZERO,
             secrets: Vec::new(),
@@ -333,7 +337,8 @@ pub async fn run_setup(
         clean.extend(env.clone());
         let mut spec = ProcSpec::new("/bin/sh", vec!["-c".into(), line.clone()], dir, clean);
         spec.owner = Some(owner.to_owned());
-        spec.discard_output = true;
+        spec.capture_stdout = false;
+        spec.capture_stderr = false;
         spec.timeout = timeout.saturating_sub(start.elapsed());
         if spec.timeout.is_zero() {
             return Err("setup timed out".into());
@@ -448,7 +453,9 @@ pub(crate) async fn run_process(
     });
     let out_sink = Arc::new(Mutex::new(Sink {
         log: RedactingWriter::new(log.clone(), secrets.clone()),
-        head: (!spec.discard_output).then(|| BoundedBuffer::new(MAX_STDOUT_CAPTURE)),
+        head: spec
+            .capture_stdout
+            .then(|| BoundedBuffer::new(MAX_STDOUT_CAPTURE)),
         tail: None,
         lines: spec
             .on_line
@@ -458,7 +465,9 @@ pub(crate) async fn run_process(
     let err_sink = Arc::new(Mutex::new(Sink {
         log: RedactingWriter::new(log, secrets),
         head: None,
-        tail: (!spec.discard_output).then(|| TailBuffer::new(MAX_STDERR_TAIL)),
+        tail: spec
+            .capture_stderr
+            .then(|| TailBuffer::new(MAX_STDERR_TAIL)),
         lines: None,
     }));
     let out_task = child

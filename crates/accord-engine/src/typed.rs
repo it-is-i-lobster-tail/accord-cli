@@ -195,6 +195,17 @@ impl Wtx<'_, '_> {
         data: Option<&Value>,
     ) -> Result<Option<Value>> {
         let data = data.filter(|v| !v.is_null());
+        let builtin = phase.builtin_outputs();
+        if let Some(key) = builtin.scope.group_key()
+            && (phase.outputs.declared.contains_key(key)
+                || data.is_some_and(|v| v.get(key).is_some()))
+            && let Some(message) = builtin.scope.group_conflict(key)
+        {
+            return Err(validation_error(
+                &format!("phase {} has a reserved output", phase.id),
+                &[Problem::new(format!("data.{key}"), message)],
+            ));
+        }
         if self.agent.is_none() {
             return Ok(data.cloned());
         }
@@ -208,7 +219,6 @@ impl Wtx<'_, '_> {
         }
         let declared = &phase.outputs.declared;
         let mut problems = Vec::new();
-        let builtin = phase.builtin_outputs();
         if let Some(Value::Object(m)) = data {
             for k in m.keys() {
                 if builtin.fields.contains_key(k) {
@@ -467,7 +477,7 @@ impl Wtx<'_, '_> {
         let amendment = propose_interface(plan, current.as_deref(), &ask.request)
             .map_err(|probs| validation_error("the interface request cannot be made", &probs))?;
         if amendment.outcome == AmendOutcome::AlreadyAvailable {
-            let (message, paths) = match &ask.request {
+            let (availability, message, paths) = match &ask.request {
                 InterfaceRequest::Field {
                     from_phase,
                     name,
@@ -479,24 +489,46 @@ impl Wtx<'_, '_> {
                         .phase_by_id(from_phase)
                         .map(|source| inputs.field_paths(source, name))
                         .unwrap_or_default();
-                    let message = if paths.is_empty() {
-                        format!(
-                            "the plan already grants {from_phase}.{name}; no value is currently published in accord_checkin"
+                    if paths.is_empty() {
+                        (
+                            "not_published",
+                            format!(
+                                "The plan grants {from_phase}.{name}, but the source has published no value. Continue without it if optional or check accord_checkin again after the source updates."
+                            ),
+                            paths,
                         )
                     } else {
-                        format!("read {} in accord_checkin", paths.join(", "))
-                    };
-                    (message, paths)
+                        (
+                            "published",
+                            format!("Read {} in accord_checkin.", paths.join(", ")),
+                            paths,
+                        )
+                    }
                 }
-                InterfaceRequest::TalkTo { .. } => (
-                    "the plan already grants this consultation".to_owned(),
+                InterfaceRequest::TalkTo { target, when, .. } => (
+                    "consultation",
+                    if *when == TalkWhen::NoAccord {
+                        format!(
+                            "The plan grants consultation with {target} when a review stalls. The coordinator initiates it."
+                        )
+                    } else {
+                        match target {
+                            TalkTarget::Phase(id) => format!(
+                                "Call accord_consult with phase set to {id} and your question."
+                            ),
+                            TalkTarget::Human => {
+                                "Call accord_ask_question to request a user decision.".into()
+                            }
+                        }
+                    },
                     vec!["talk_to".to_owned()],
                 ),
             };
             return Err(
-                Error::invalid(format!("already available: {message}")).with_details(
-                    json!({"kind": ALREADY_AVAILABLE, "path": paths.first(), "paths": paths}),
-                ),
+                Error::invalid(format!("already available: {message}")).with_details(json!({
+                    "kind": ALREADY_AVAILABLE, "availability": availability,
+                    "path": paths.first(), "paths": paths, "next": message
+                })),
             );
         }
         ask.file = None;
@@ -761,7 +793,8 @@ impl Wtx<'_, '_> {
                         format!("; saved to plan {} at commit {}", plan.plan, ask.commit)
                     }
                 );
-                self.apply_plan(&plan, &commit, &rationale, &actor)?;
+                let skills = od.plan.as_ref().map_or("", |p| p.skill_revision());
+                self.apply_plan_pinned(&plan, &commit, skills, &rationale, &actor)?;
             }
             OPT_ANSWER => {
                 if let InterfaceRequest::Field { name, field, .. } = &ask.request {

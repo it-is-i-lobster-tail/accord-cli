@@ -149,6 +149,9 @@ impl PlanSpec {
         let builtin = self.builtin_outputs_of(phase);
         for (name, field) in &phase.outputs {
             let path = format!("{base}.outputs.{name}");
+            if let Some(message) = builtin.scope.group_conflict(name) {
+                out.push(Problem::new(path.clone(), message));
+            }
             if !files::is_valid_name(name) {
                 out.push(Problem::new(
                     path.clone(),

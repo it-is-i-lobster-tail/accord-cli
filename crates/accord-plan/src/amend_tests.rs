@@ -620,3 +620,31 @@ fn requests_and_changes_serialise() {
         serde_json::json!({"change": "input", "phase": "p", "input": "a.b"})
     );
 }
+
+#[test]
+fn grouped_outputs_cannot_be_declared_or_added_by_amendment() {
+    let yaml = PLAN.replace(
+        "phases:\n",
+        "kinds:\n  document: {produces: document, instructions: Summarize results.}\nphases:\n",
+    ) + "  - {id: report, kind: document, agent: a}\n";
+    let r = resolved(&yaml, &[]);
+    for (phase, name) in [("implement", "tasks"), ("verify", "criteria")] {
+        let invalid = yaml.replace(
+            &format!("    kind: {phase}\n"),
+            &format!("    kind: {phase}\n    outputs:\n      {name}: {{type: text}}\n"),
+        );
+        let entry = PlanEntry::from_yaml("amend", PlanOrigin::Builtin, invalid, &ctx());
+        assert!(
+            entry
+                .problems
+                .iter()
+                .any(|p| p.path.ends_with(&format!("outputs.{name}"))
+                    && p.message.contains("Rename"))
+        );
+        let req = field_req(phase, "report", name, FieldSpec::new(FieldType::Text));
+        refused(
+            propose_interface(&r, None, &req),
+            &format!("{name:?} is reserved"),
+        );
+    }
+}
