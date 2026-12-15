@@ -327,7 +327,7 @@ impl Wtx<'_, '_> {
                 &[Problem::new("why", "say why you need it")],
             ));
         }
-        let req = build_request(p, &phase.id)?;
+        let req = build_request(p, &phase.id, crate::plan::is_checker(a.job.kind))?;
         let ticket = crate::tickets::ticket(&a.job, p.ticket_blocks, &p.part, "")?;
         let probe = InterfaceAsk {
             base_decision: String::new(),
@@ -434,16 +434,37 @@ impl Wtx<'_, '_> {
         let amendment = propose_interface(plan, current.as_deref(), &ask.request)
             .map_err(|probs| validation_error("the interface request cannot be made", &probs))?;
         if amendment.outcome == AmendOutcome::AlreadyAvailable {
-            let path = match &ask.request {
+            let (message, paths) = match &ask.request {
                 InterfaceRequest::Field {
-                    from_phase, name, ..
-                } => format!("inputs.{from_phase}.{name}"),
-                InterfaceRequest::TalkTo { .. } => "talk_to".to_owned(),
+                    from_phase,
+                    name,
+                    checker,
+                    ..
+                } => {
+                    let inputs = b.job_inputs(plan.phase_by_id(&ask.asker_phase), *checker);
+                    let paths = plan
+                        .phase_by_id(from_phase)
+                        .map(|source| inputs.field_paths(source, name))
+                        .unwrap_or_default();
+                    let message = if paths.is_empty() {
+                        format!(
+                            "the plan already grants {from_phase}.{name}; no value is currently published in accord_checkin"
+                        )
+                    } else {
+                        format!("read {} in accord_checkin", paths.join(", "))
+                    };
+                    (message, paths)
+                }
+                InterfaceRequest::TalkTo { .. } => (
+                    "the plan already grants this consultation".to_owned(),
+                    vec!["talk_to".to_owned()],
+                ),
             };
-            return Err(Error::invalid(format!(
-                "already available: the plan already gives you this ({path}); read it from `inputs` in accord_checkin"
-            ))
-            .with_details(json!({"kind": ALREADY_AVAILABLE, "path": path})));
+            return Err(
+                Error::invalid(format!("already available: {message}")).with_details(
+                    json!({"kind": ALREADY_AVAILABLE, "path": paths.first(), "paths": paths}),
+                ),
+            );
         }
         ask.file = None;
         ask.file_note.clear();
@@ -897,7 +918,7 @@ fn direct_value(field: &FieldSpec, ans: &accord_core::record::Answer) -> Result<
 }
 
 /// The plan-library request for an `interface.request` payload.
-fn build_request(p: &RequestOp, asker: &str) -> Result<InterfaceRequest> {
+fn build_request(p: &RequestOp, asker: &str, checker: bool) -> Result<InterfaceRequest> {
     match p.kind.trim() {
         "field" => {
             let Some(f) = &p.field else {
@@ -918,6 +939,7 @@ fn build_request(p: &RequestOp, asker: &str) -> Result<InterfaceRequest> {
             Ok(InterfaceRequest::Field {
                 from_phase: p.from_phase.trim().to_owned(),
                 to_phase: asker.to_owned(),
+                checker,
                 name: p.name.trim().to_owned(),
                 field,
             })
@@ -972,12 +994,18 @@ fn build_request(p: &RequestOp, asker: &str) -> Result<InterfaceRequest> {
     }
 }
 
-/// Whether a supply job owed to the asker of `phase_id` is still pending
-/// (its jobs wait for it).
-pub(crate) fn supply_pending_for(b: &Board, phase_id: &str) -> bool {
-    b.interface_asks()
-        .iter()
-        .any(|(_, a)| a.asker_phase == phase_id && a.supply_pending(b))
+/// Whether this job is waiting for a result-blocking field to be supplied.
+pub(crate) fn supply_pending_for(b: &Board, job_id: &str) -> bool {
+    b.interface_asks().iter().any(|(q, ask)| {
+        let blocks_job = match &q.data.ticket {
+            Some(ticket) => {
+                ticket.job_id == job_id
+                    && ticket.blocks == accord_core::record::TicketBlocks::Result
+            }
+            None => ask.asker_job == job_id,
+        };
+        blocks_job && ask.supply_pending(b)
+    })
 }
 
 /// Keep the agreed interface while its consumer still needs to run, including

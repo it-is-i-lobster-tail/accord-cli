@@ -436,7 +436,6 @@ impl Wtx<'_, '_> {
         let Some(sel) = od.selection.clone() else {
             return Err(Error::gate("the objective's plan is already chosen"));
         };
-        let snap = self.plan_snapshot()?;
         let changes = !a.plan.is_empty() || !a.difficulty.is_empty() || a.skip_phases.is_some();
         let plan_opt = a
             .option_key
@@ -457,7 +456,7 @@ impl Wtx<'_, '_> {
             if !a.text.is_empty() {
                 why.push_str(&format!(": {}", a.text));
             }
-            return self.apply_plan(&p, &snap.commit, &why, actor);
+            return self.apply_plan(&p, &sel.config_commit, &why, actor);
         }
         let mut explicit: ExplicitSelection =
             serde_json::from_value(sel.explicit.clone()).unwrap_or_default();
@@ -477,6 +476,7 @@ impl Wtx<'_, '_> {
                 "answer with an option (accept or plan:<name>), or give plan, difficulty or skip_phases",
             ));
         }
+        let snap = self.plan_snapshot()?;
         let d = self.decide(&snap, &explicit, None)?;
         let PlanDecision::Resolved { plan } = d else {
             return Err(Error::internal("an explicit selection must resolve"));

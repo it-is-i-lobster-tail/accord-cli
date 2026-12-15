@@ -90,6 +90,11 @@ pub struct InterfaceAsk {
 }
 
 impl InterfaceAsk {
+    /// Whether a worker receives this request's outcome.
+    pub fn for_role(&self, phase: &str, checker: bool) -> bool {
+        self.asker_phase == phase && self.request.field_checker().is_none_or(|c| c == checker)
+    }
+
     /// `(supplying phase, field name)` of a field request.
     pub fn field_target(&self) -> Option<(&str, &str)> {
         match &self.request {
@@ -107,9 +112,13 @@ impl InterfaceAsk {
             InterfaceRequest::Field {
                 from_phase,
                 to_phase,
+                checker,
                 name,
                 ..
-            } => format!("field:{from_phase}:{to_phase}:{name}"),
+            } => format!(
+                "field:{from_phase}:{to_phase}:{name}{}",
+                if *checker { ":checker" } else { "" }
+            ),
             InterfaceRequest::TalkTo {
                 from_phase, target, ..
             } => format!(
