@@ -664,6 +664,12 @@ async fn main_commands_end_to_end() {
     assert_eq!(got.code, EXIT_OK, "{}", got.stderr);
     assert_eq!(got.bytes, blob);
     let dest = h.join("copy.bin");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(&dest, b"old").unwrap();
+        std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o644)).unwrap();
+    }
     let o = accord(
         h,
         &["artifact", "get", &sha, "-o", &dest.display().to_string()],
@@ -671,6 +677,23 @@ async fn main_commands_end_to_end() {
     .await;
     assert_eq!(o.code, EXIT_OK, "{}", o.stderr);
     assert_eq!(std::fs::read(&dest).expect("read"), blob);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        assert_eq!(
+            std::fs::metadata(&dest).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let target = h.join("target");
+        let link = h.join("link");
+        std::fs::write(&target, b"original").unwrap();
+        symlink(&target, &link).unwrap();
+        let o = accord(h, &["artifact", "get", &sha, "-o", link.to_str().unwrap()]).await;
+        assert_eq!(o.code, EXIT_OK, "{}", o.stderr);
+        assert!(std::fs::symlink_metadata(&link).unwrap().is_file());
+        assert_eq!(std::fs::read(link).unwrap(), blob);
+        assert_eq!(std::fs::read(target).unwrap(), b"original");
+    }
     let txt = h.join("notes.md");
     std::fs::write(&txt, "# hi\n").expect("write");
     let put = accord(
