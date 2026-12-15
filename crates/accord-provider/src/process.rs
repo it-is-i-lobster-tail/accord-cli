@@ -1,8 +1,8 @@
 //! Shared process handling for every adapter.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::fs::File;
-use std::io::Write;
+use std::io::{self, Read, Seek, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
@@ -245,7 +245,7 @@ fn resolve_binary(bin: &str, env: &BTreeMap<String, String>) -> Result<PathBuf, 
     Err(missing("executable file not found in PATH".into()))
 }
 
-fn open_log(path: &Path) -> Result<File, ProviderError> {
+fn open_log(path: &Path, secrets: &[Vec<u8>]) -> Result<LogFile, ProviderError> {
     if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
         std::fs::DirBuilder::new()
             .recursive(true)
@@ -255,14 +255,16 @@ fn open_log(path: &Path) -> Result<File, ProviderError> {
     }
     let f = std::fs::OpenOptions::new()
         .create(true)
-        .append(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
         .mode(0o600)
         .open(path)
         .map_err(ProviderError::io("open log"))?;
     // An existing file keeps its mode on open: tighten it.
     f.set_permissions(std::fs::Permissions::from_mode(0o600))
         .map_err(ProviderError::io("chmod log"))?;
-    Ok(f)
+    LogFile::resume(f, secrets).map_err(ProviderError::io("resume log"))
 }
 
 /// Treat unknown ownership conservatively. Never signal a recycled process ID.
@@ -340,16 +342,16 @@ pub(crate) async fn run_process(
         return Err(ProviderError::Cancelled { partial: None });
     }
     let bin = resolve_binary(&spec.binary, &spec.env)?;
-    let log = match spec.log_path.as_os_str().is_empty() {
-        true => None,
-        false => Some(Arc::new(Mutex::new(open_log(&spec.log_path)?))),
-    };
     let secrets: Vec<Vec<u8>> = spec
         .secrets
         .iter()
         .filter(|s| !s.is_empty())
         .map(|s| s.as_bytes().to_vec())
         .collect();
+    let log = match spec.log_path.as_os_str().is_empty() {
+        true => None,
+        false => Some(Arc::new(Mutex::new(open_log(&spec.log_path, &secrets)?))),
+    };
 
     // Keep the child behind a one-byte handshake until its process group
     // has been recorded. If the daemon dies before release, read sees EOF.
@@ -583,84 +585,222 @@ async fn pump<R: AsyncRead + Unpin>(mut r: R, sink: Arc<Mutex<Sink>>) {
     }
 }
 
-/// Replaces every occurrence of `needle` in `hay` with `repl`.
-fn replace_bytes(hay: &[u8], needle: &[u8], repl: &[u8]) -> Vec<u8> {
-    if needle.is_empty() || hay.len() < needle.len() {
-        return hay.to_vec();
-    }
-    let mut out = Vec::with_capacity(hay.len());
-    let mut i = 0;
-    while i < hay.len() {
-        if hay[i..].starts_with(needle) {
-            out.extend_from_slice(repl);
-            i += needle.len();
-        } else {
-            out.push(hay[i]);
-            i += 1;
-        }
-    }
-    out
+/// Maximum serialized size, including the omission notice.
+pub const MAX_LOG_BYTES: usize = 8 << 20;
+
+#[derive(Default)]
+struct LogWindow {
+    head: Vec<u8>,
+    tail: VecDeque<u8>,
+    total: u64,
 }
 
-/// Writes a stream to the (shared) log file with secrets redacted, holding
-/// back just enough bytes that a secret split across reads is still caught.
-struct RedactingWriter {
-    log: Option<Arc<Mutex<File>>>,
+impl LogWindow {
+    fn push(&mut self, bytes: &[u8]) {
+        let half = MAX_LOG_BYTES / 2;
+        let n = bytes.len().min(half - self.head.len());
+        self.head.extend_from_slice(&bytes[..n]);
+        let rest = &bytes[n..];
+        let excess = (self.tail.len() + rest.len()).saturating_sub(half);
+        self.tail.drain(..excess.min(self.tail.len()));
+        self.tail.extend(&rest[rest.len().saturating_sub(half)..]);
+        self.total = self.total.saturating_add(bytes.len() as u64);
+    }
+
+    fn render(&mut self) -> Vec<u8> {
+        let mut head = self.head.as_slice();
+        let mut tail: &[u8] = self.tail.make_contiguous();
+        if self.total <= MAX_LOG_BYTES as u64 {
+            return [head, tail].concat();
+        }
+        // Leave room for the count and trim partial UTF-8 characters on both sides.
+        {
+            let mut cut = head.len() - 64;
+            while cut > 0 && head[cut] & 0xc0 == 0x80 && head.len() - 64 - cut < 3 {
+                cut -= 1;
+            }
+            head = &head[..cut];
+        }
+        while tail.first().is_some_and(|b| b & 0xc0 == 0x80) {
+            tail = &tail[1..];
+        }
+        let omitted = self.total - (head.len() + tail.len()) as u64;
+        let notice = format!("\n\n[... {omitted} bytes omitted by Accord ...]\n\n");
+        [head, notice.as_bytes(), tail].concat()
+    }
+}
+
+struct LogFile {
+    file: File,
+    window: LogWindow,
+    joined: Filter,
+}
+
+impl LogFile {
+    fn resume(mut file: File, secrets: &[Vec<u8>]) -> io::Result<Self> {
+        let (window, joined) = read_window(&mut file, secrets, false)?;
+        let mut log = Self {
+            file,
+            window,
+            joined,
+        };
+        log.flush_snapshot()?;
+        Ok(log)
+    }
+
+    fn flush_snapshot(&mut self) -> io::Result<()> {
+        self.file.rewind()?;
+        let bytes = self.window.render();
+        self.file.write_all(&bytes)?;
+        self.file.set_len(bytes.len() as u64)
+    }
+
+    fn push(&mut self, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        // Also scrub the serialized stream: a token may span a retry or two pipes.
+        self.joined.feed(bytes, false, |part| {
+            let live = part
+                .len()
+                .min((MAX_LOG_BYTES as u64).saturating_sub(self.window.total) as usize);
+            self.window.push(part);
+            let _ = self.file.write_all(&part[..live]);
+        });
+    }
+}
+
+impl Drop for LogFile {
+    fn drop(&mut self) {
+        self.joined.feed(&[], true, |part| self.window.push(part));
+        let _ = self.flush_snapshot();
+    }
+}
+
+fn read_window(
+    reader: &mut File,
+    secrets: &[Vec<u8>],
+    normalize_utf8: bool,
+) -> io::Result<(LogWindow, Filter)> {
+    let mut window = LogWindow::default();
+    let mut filter = Filter::new(secrets.to_vec());
+    let mut buf = [0; 65536];
+    let mut carry = 0;
+    loop {
+        let n = reader.read(&mut buf[carry..])?;
+        let chunk = &buf[..carry + n];
+        if normalize_utf8 {
+            // A scalar can start in the last three bytes and finish in the next read.
+            let split = if n == 0 {
+                chunk.len()
+            } else {
+                (chunk.len().saturating_sub(3)..chunk.len())
+                    .find(|&i| {
+                        chunk[i] >= 0xc2
+                            && std::str::from_utf8(&chunk[i..])
+                                .is_err_and(|e| e.valid_up_to() == 0 && e.error_len().is_none())
+                    })
+                    .unwrap_or(chunk.len())
+            };
+            filter.feed(
+                String::from_utf8_lossy(&chunk[..split]).as_bytes(),
+                false,
+                |part| window.push(part),
+            );
+            carry = chunk.len() - split;
+            buf.copy_within(split..split + carry, 0);
+        } else {
+            filter.feed(chunk, false, |part| window.push(part));
+        }
+        if n == 0 {
+            return Ok((window, filter));
+        }
+    }
+}
+
+/// Scrub even logs supplied by third-party providers, replacing the local file atomically.
+pub fn archive_worker_log(path: &Path, token: &str) -> io::Result<Vec<u8>> {
+    let mut file = File::open(path)?;
+    let (mut window, mut filter) = read_window(&mut file, &[token.as_bytes().to_vec()], true)?;
+    filter.feed(&[], true, |part| window.push(part));
+    let bytes = window.render();
+    let mut temp = tempfile::NamedTempFile::new_in(path.parent().unwrap_or(Path::new(".")))?;
+    temp.write_all(&bytes)?;
+    temp.persist(path)?;
+    Ok(bytes)
+}
+
+struct Filter {
     secrets: Vec<Vec<u8>>,
-    keep: usize,
     pending: Vec<u8>,
+    keep: usize,
+}
+impl Filter {
+    fn new(mut secrets: Vec<Vec<u8>>) -> Self {
+        secrets.retain(|s| !s.is_empty());
+        secrets.sort_by_key(|s| std::cmp::Reverse(s.len()));
+        let keep = secrets.first().map_or(0, |s| s.len() - 1);
+        Self {
+            secrets,
+            pending: Vec::new(),
+            keep,
+        }
+    }
+
+    fn feed(&mut self, bytes: &[u8], end: bool, mut emit: impl FnMut(&[u8])) {
+        if self.secrets.is_empty() {
+            emit(bytes);
+            return;
+        }
+        self.pending.extend_from_slice(bytes);
+        let limit = self
+            .pending
+            .len()
+            .saturating_sub(if end { 0 } else { self.keep });
+        let mut pos = 0;
+        let mut plain = 0;
+        while pos < limit {
+            if let Some(s) = self
+                .secrets
+                .iter()
+                .find(|s| self.pending[pos..].starts_with(s))
+            {
+                emit(&self.pending[plain..pos]);
+                emit(b"[REDACTED]");
+                pos += s.len();
+                plain = pos;
+            } else {
+                pos += 1;
+            }
+        }
+        emit(&self.pending[plain..pos]);
+        self.pending.drain(..pos);
+    }
+}
+
+struct RedactingWriter {
+    log: Option<Arc<Mutex<LogFile>>>,
+    filter: Filter,
 }
 
 impl RedactingWriter {
-    fn new(log: Option<Arc<Mutex<File>>>, secrets: Vec<Vec<u8>>) -> Self {
-        let keep = secrets
-            .iter()
-            .map(|s| s.len().saturating_sub(1))
-            .max()
-            .unwrap_or(0);
-        RedactingWriter {
+    fn new(log: Option<Arc<Mutex<LogFile>>>, secrets: Vec<Vec<u8>>) -> Self {
+        Self {
             log,
-            secrets,
-            keep,
-            pending: Vec::new(),
+            filter: Filter::new(secrets),
         }
     }
-
-    fn redact_pending(&mut self) {
-        for s in &self.secrets {
-            self.pending = replace_bytes(&self.pending, s, b"[REDACTED]");
+    fn feed(&mut self, bytes: &[u8], end: bool) {
+        if let Some(log) = &self.log {
+            let mut log = log.lock().unwrap_or_else(|e| e.into_inner());
+            self.filter.feed(bytes, end, |part| log.push(part));
         }
     }
-
-    fn emit(&mut self, upto: usize) {
-        if upto == 0 {
-            return;
-        }
-        let rest = self.pending.split_off(upto);
-        if let Some(f) = &self.log {
-            // Log write failures must not kill the run.
-            let _ = f
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .write_all(&self.pending);
-        }
-        self.pending = rest;
+    fn write(&mut self, bytes: &[u8]) {
+        self.feed(bytes, false);
     }
-
-    fn write(&mut self, p: &[u8]) {
-        if self.log.is_none() {
-            return;
-        }
-        self.pending.extend_from_slice(p);
-        self.redact_pending();
-        let upto = self.pending.len().saturating_sub(self.keep);
-        self.emit(upto);
-    }
-
     fn finish(&mut self) {
-        self.redact_pending();
-        let n = self.pending.len();
-        self.emit(n);
+        self.feed(&[], true);
     }
 }
 
@@ -898,10 +1038,82 @@ mod tests {
     }
 
     #[test]
+    fn archive_normalizes_invalid_bytes_before_capping() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("log");
+        let mut input = vec![0xff; MAX_LOG_BYTES / 2];
+        input[..65535].fill(b'a');
+        input[65535..65539].copy_from_slice("🌊".as_bytes());
+        std::fs::write(&path, input).unwrap();
+        let bytes = archive_worker_log(&path, "").unwrap();
+        assert!(bytes.len() <= MAX_LOG_BYTES);
+        assert!(std::str::from_utf8(&bytes).unwrap().contains("🌊�"));
+    }
+
+    #[test]
+    fn resume_treats_omission_text_as_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("log");
+        let mut bytes = vec![b'a'; MAX_LOG_BYTES / 2 - 64];
+        bytes.extend_from_slice(b"\n\n[... 987654321 bytes omitted by Accord ...]\n\n");
+        bytes.extend_from_slice(&[b'x'; 100]);
+        std::fs::write(&path, &bytes).unwrap();
+        drop(open_log(&path, &[]).unwrap());
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    }
+
+    #[test]
+    fn retry_redacts_token_across_invocations() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("log");
+        std::fs::write(&path, b"begin SECR").unwrap();
+        let mut log = open_log(&path, &[b"SECRET".to_vec()]).unwrap();
+        log.push(b"ET end");
+        drop(log);
+        assert_eq!(std::fs::read(path).unwrap(), b"begin [REDACTED] end");
+    }
+
+    #[test]
+    fn concurrent_logs_survive_interruption_and_resume() {
+        std::thread::scope(|scope| {
+            for suffix in ["one", "two"] {
+                scope.spawn(move || {
+                    let dir = tempfile::tempdir().unwrap();
+                    let path = dir.path().join("log");
+                    let chunk = "🌊".repeat(16384);
+                    let mut log = open_log(&path, &[]).unwrap();
+                    log.push(b"x");
+                    for _ in 0..132 {
+                        log.push(chunk.as_bytes());
+                    }
+                    drop(log);
+                    let prior = std::fs::read_to_string(&path).unwrap();
+                    assert!(prior.len() <= MAX_LOG_BYTES);
+                    let mut log = open_log(&path, &[]).unwrap();
+                    log.push(suffix.as_bytes());
+                    drop(log);
+                    let archived = archive_worker_log(&path, "secret").unwrap();
+                    assert_eq!(archived, std::fs::read(path).unwrap());
+                    let text = std::str::from_utf8(&archived).unwrap();
+                    let (head, rest) = text.split_once("\n\n[... ").unwrap();
+                    let (count, tail) = rest
+                        .split_once(" bytes omitted by Accord ...]\n\n")
+                        .unwrap();
+                    assert_eq!(
+                        count.parse::<usize>().unwrap() + head.len() + tail.len(),
+                        1 + 132 * chunk.len() + suffix.len()
+                    );
+                    assert!(text.ends_with(suffix) && text.len() <= MAX_LOG_BYTES);
+                });
+            }
+        });
+    }
+
+    #[test]
     fn redacting_writer_catches_split_secrets() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("log");
-        let f = Arc::new(Mutex::new(File::create(&path).unwrap()));
+        let f = Arc::new(Mutex::new(open_log(&path, &[]).unwrap()));
         let mut w = RedactingWriter::new(Some(f), vec![b"SECRET-TOKEN".to_vec(), b"xy".to_vec()]);
         for chunk in [
             &b"aa SEC"[..],
@@ -919,12 +1131,6 @@ mod tests {
             std::fs::read_to_string(&path).unwrap(),
             "aa [REDACTED] bb [REDACTED] [REDACTED] end SECRET-TO"
         );
-    }
-
-    #[test]
-    fn replace_bytes_works() {
-        assert_eq!(replace_bytes(b"aXbXX", b"X", b"__"), b"a__b____");
-        assert_eq!(replace_bytes(b"ab", b"abc", b"_"), b"ab");
     }
 
     #[test]
