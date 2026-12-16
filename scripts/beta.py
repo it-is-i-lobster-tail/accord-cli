@@ -5,7 +5,10 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+from string import Template
 
+ASSET = Path("dist/accord-macos-arm64.tar.gz")
+TEMPLATE = Path("packaging/accord.rb.in")
 FORMULA = Path("Formula/accord.rb")
 REPO = "https://github.com/it-is-i-lobster-tail/accord-cli"
 VERSION = r"(\d+\.\d+\.\d+)"
@@ -26,19 +29,13 @@ def next_version(current, base):
     return f"{base}-beta.{index}"
 
 
-def replace(text, field, value):
-    result, count = re.subn(rf'^  {field} "[^"]+"$', f'  {field} "{value}"', text, flags=re.M)
-    if count != 1:
-        raise ValueError(f"expected exactly one {field} in formula")
-    return result
-
-
-def render(template, sha, version, digest):
-    if not re.fullmatch("[0-9a-f]{40}", sha) or not re.fullmatch("[0-9a-f]{64}", digest):
-        raise ValueError("invalid source revision or checksum")
-    text = replace(template, "url", f"{REPO}/archive/{sha}.tar.gz")
-    text = replace(text, "version", version)
-    return replace(text, "sha256", digest)
+def render(version, digest, local=False):
+    if not re.fullmatch(VERSION + r"-beta\.[1-9]\d*", version):
+        raise ValueError("invalid beta version")
+    if not re.fullmatch("[0-9a-f]{64}", digest):
+        raise ValueError("invalid archive checksum")
+    url = ASSET.resolve().as_uri() if local else f"{REPO}/releases/download/v{version}/{ASSET.name}"
+    return Template(TEMPLATE.read_text()).substitute(url=url, version=version, digest=digest)
 
 
 def main():
@@ -48,21 +45,22 @@ def main():
     live = git("show", f"origin/main:{FORMULA}")
     current, = re.findall(r'^  version "([^"]+)"$', live, re.M)
     base, = re.findall(r'^version = "([^"]+)"$', Path("Cargo.toml").read_text(), re.M)
-    # A retry after the atomic push should only finish the GitHub release.
     version = next_version(current, base)
-    if f'/archive/{sha}.tar.gz"' in live:
-        version = current
-    archive = subprocess.check_output([
-        "curl", "--fail", "--silent", "--show-error", "--location", "--retry", "3",
-        f"{REPO}/archive/{sha}.tar.gz",
-    ])
-    digest = hashlib.sha256(archive).hexdigest()
-    formula = render(FORMULA.read_text(), sha, version, digest)
+    tags = git("tag", "--points-at", sha, "--list", "v*-beta.*").splitlines()
+    if tags:
+        tag, = tags
+        if tag not in (f"v{current}", f"v{version}"):
+            sys.exit("existing tag conflicts with the live beta")
+        version = tag[1:]
+    digest = hashlib.sha256(ASSET.read_bytes()).hexdigest()
+    formula = render(version, digest)
     if version == current and formula.strip() != live:
         sys.exit("published formula changed for this revision")
     FORMULA.write_text(formula)
+    ASSET.with_name("local.rb").write_text(render(version, digest, local=True))
     with open(os.environ["GITHUB_OUTPUT"], "a") as output:
         print(f"version={version}", file=output)
+        print(f"archive={digest}", file=output)
         print(f"formula={hashlib.sha256(FORMULA.read_bytes()).hexdigest()}", file=output)
 
 

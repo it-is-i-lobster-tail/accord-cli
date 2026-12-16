@@ -1,7 +1,7 @@
 name: Homebrew
 on:
   pull_request:
-    paths: ['Formula/accord.rb', '.github/workflows/homebrew.yml', '.github/workflows/beta.yml', 'scripts/beta.py']
+    paths: ['Formula/accord.rb', '.github/workflows/homebrew.yml', '.github/workflows/beta.yml', 'scripts/beta.py', 'packaging/accord.rb.in', 'packaging/homebrew.py']
   push:
     branches: [main]
     paths: ['Formula/accord.rb', '.github/workflows/homebrew.yml']
@@ -31,19 +31,59 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0
-      - name: Prepare the exact candidate for installation
+      - name: Build and package the Apple Silicon release
         if: github.event_name == 'push' && github.ref == 'refs/heads/staging'
         id: beta
         run: |
+          test "$(uname -m)" = arm64
+          cargo build --locked --release --bins -p accord -p accordd
+          for tool in target/release/accord target/release/accordd; do
+            codesign --verify "$tool"
+            otool -L "$tool" | awk 'NR > 1 && $1 !~ /^\/(usr\/lib|System\/Library)\// {print; exit 1}'
+          done
+          python3 -B packaging/homebrew.py --bin-dir target/release --out dist/bundle
+          mv dist/bundle/*.tar.gz dist/accord-macos-arm64.tar.gz
           python3 scripts/beta.py
-          git -c user.name=CI -c user.email=ci@example.invalid commit --allow-empty -m "Test beta" -- Formula/accord.rb
-      - name: Install and test the proposed tap on Apple Silicon
+          git restore Formula/accord.rb
+      - name: Exercise the tap on Apple Silicon
+        env:
+          VERSION: ${{ steps.beta.outputs.version }}
         run: |
           test "$(uname -m)" = arm64
           git switch -c tap-ci
           brew tap it-is-i-lobster-tail/accord "file://$GITHUB_WORKSPACE"
           package=it-is-i-lobster-tail/accord/accord
+          if [[ -n "$VERSION" ]]; then
+            formula="$(brew --repo it-is-i-lobster-tail/accord)/Formula/accord.rb"
+            git show origin/main:Formula/accord.rb > "$formula"
+            if ! grep -Fq "version \"$VERSION\"" "$formula"; then
+              brew install "$package"
+              cp dist/local.rb "$formula"
+              brew upgrade "$package"
+              brew test "$package"
+              brew list --versions "$package" | grep -F "$VERSION"
+              brew uninstall "$package"
+            fi
+            cp dist/local.rb "$formula"
+          fi
           brew install "$package"
           brew test "$package"
-          node scripts/check-recovery.mjs --bin-dir "$(brew --prefix "$package")/bin"
+          prefix="$(brew --prefix "$package")"
+          if [[ -n "$VERSION" ]]; then
+            deps="$(brew deps --include-build "$package")"
+            test -z "$deps"
+            for tool in accord accordd; do
+              cmp "target/release/$tool" "$prefix/bin/$tool"
+            done
+          fi
+          node scripts/check-recovery.mjs --bin-dir "$prefix/bin"
           brew uninstall "$package"
+      - uses: actions/upload-artifact@v4
+        if: steps.beta.outputs.version != ''
+        with:
+          name: beta-macos-arm64
+          path: dist/accord-macos-arm64.tar.gz
+          if-no-files-found: error
+          overwrite: true
+          compression-level: 0
+          retention-days: 7

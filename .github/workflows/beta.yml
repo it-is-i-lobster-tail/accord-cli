@@ -22,6 +22,10 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+      - uses: actions/download-artifact@v4
+        with:
+          name: beta-macos-arm64
+          path: dist
       - name: Recreate and verify the tested formula
         id: beta
         run: python3 scripts/beta.py
@@ -29,6 +33,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ steps.beta.outputs.version }}
+          ARCHIVE_SHA: ${{ steps.beta.outputs.archive }}
           CHECKSUM: ${{ needs.tap.outputs.formula }}
           TESTED_VERSION: ${{ needs.tap.outputs.version }}
         run: |
@@ -41,19 +46,28 @@ jobs:
             exit 0
           fi
           tag="v$VERSION"
+          asset=accord-macos-arm64.tar.gz
+          if git rev-parse --verify --quiet "refs/tags/$tag"; then
+            test "$(git rev-parse "$tag^{commit}")" = "$GITHUB_SHA"
+          else
+            git tag "$tag" "$GITHUB_SHA"
+            git push origin "refs/tags/$tag"
+          fi
+          if ! gh release view "$tag" >/dev/null 2>&1; then
+            gh release create "$tag" "dist/$asset" --verify-tag --prerelease \
+              --generate-notes --title "Accord $VERSION"
+          fi
+          # Verify what a public client receives before pointing Homebrew at it.
+          curl -fsSL --retry 5 --retry-all-errors \
+            "https://github.com/$GITHUB_REPOSITORY/releases/download/$tag/$asset" \
+            -o "$RUNNER_TEMP/$asset"
+          echo "$ARCHIVE_SHA  $RUNNER_TEMP/$asset" | sha256sum --check
           cp Formula/accord.rb "$RUNNER_TEMP/accord.rb"
           git switch --discard-changes --detach origin/main
           cp "$RUNNER_TEMP/accord.rb" Formula/accord.rb
-          if git rev-parse --verify --quiet "refs/tags/$tag"; then
-            test "$(git rev-parse "$tag^{commit}")" = "$GITHUB_SHA"
-            git diff --exit-code -- Formula/accord.rb
-          else
+          if ! git diff --quiet -- Formula/accord.rb; then
             git config user.name 'github-actions[bot]'
             git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
             git commit -m "Publish Accord $VERSION to Homebrew" -- Formula/accord.rb
-            git tag "$tag" "$GITHUB_SHA"
-            git push --atomic origin HEAD:refs/heads/main "refs/tags/$tag"
-          fi
-          if ! gh release view "$tag" >/dev/null 2>&1; then
-            gh release create "$tag" --verify-tag --prerelease --generate-notes --title "Accord $VERSION"
+            git push origin HEAD:refs/heads/main
           fi

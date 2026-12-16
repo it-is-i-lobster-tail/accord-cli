@@ -28,8 +28,9 @@ and use paid provider accounts. Review the [security guidance](SECURITY.md)
 before granting repository access.
 
 With Homebrew and Apple's Command Line Tools installed, run the following
-on an Apple Silicon Mac. The first install builds both commands from a pinned
-source revision using Homebrew's Rust package.
+on an Apple Silicon Mac. Starting with beta.2, Homebrew downloads both
+prebuilt commands and checks their SHA-256 archive digest. You don't need
+Rust or LLVM unless you build from source.
 
 ```sh
 brew tap it-is-i-lobster-tail/accord https://github.com/it-is-i-lobster-tail/accord-cli

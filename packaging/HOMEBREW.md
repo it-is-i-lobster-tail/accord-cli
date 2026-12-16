@@ -18,6 +18,10 @@ The two taps share a Cellar name and cannot be installed side by side.
 
 ### Upgrades and removal
 
+The upgrade from beta.1 replaces the locally built commands with prebuilt
+binaries. Previously installed build tools may still be used by other
+packages. To preview unused dependencies, run `brew autoremove --dry-run`.
+
 Check the beta number with `brew list --versions accord`. The executables
 report the base Cargo version, such as `0.1.0`. Finish active work first.
 
@@ -52,20 +56,24 @@ git push origin refs/remotes/origin/main:refs/heads/staging
 If Git refuses the fast-forward, reconcile the branches before promoting.
 Never force-push a release. Every push to `staging` runs the
 [beta workflow](../.github/workflows/beta.yml). It checks macOS and Linux
-and installs a source archive pinned to that commit on Apple Silicon.
+and builds both executables on Apple Silicon using the locked workspace.
+It checks for non-system libraries, verifies the ad hoc signatures, then
+tests an upgrade and a fresh install from the same binary archive.
+These betas do not carry Developer ID signatures or notarization.
 The first beta for each Cargo version is `beta.1`. Later releases increment
 the number in the live tap. The CLI and daemon keep the base version.
 
-After the checks pass, the workflow pushes a tag such as `v0.1.0-beta.1`
-and a formula-only commit on `main` together. It then creates a GitHub
-prerelease with generated notes. The tap update uses the built-in Actions
-token and does not start another release. Keep `Formula/accord.rb` on
-`main` under workflow control. The copy on `staging` is the input template.
+After the checks pass, the workflow tags the staging commit and attaches
+`accord-macos-arm64.tar.gz` to a GitHub prerelease. It downloads the public
+asset and verifies its SHA-256 before pushing a formula-only commit to
+`main`. The [template](accord.rb.in) supplies the install and test steps.
+The tap update uses the built-in Actions token and does not start another
+release. Keep `Formula/accord.rb` on `main` under workflow control.
 
-If publication fails, inspect the failed step in Actions. Re-run failed
-jobs to finish a missing prerelease after a successful tag push. If the
-formula or version changed during testing, re-run all jobs on the latest
-staging commit. Avoid moving tags or rewriting published archives.
+If publication fails, inspect the failed step in Actions. Re-run the failed
+publish job with the original tested artifact. Never overwrite an existing
+release asset or move its tag. If a published archive differs from the tested
+one, investigate before promoting another revision.
 
 ### Stable releases
 
