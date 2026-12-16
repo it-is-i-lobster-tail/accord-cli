@@ -17,12 +17,35 @@ the target platforms and the evidence still needed before distribution.
 Design and behaviour: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md). What is
 unproven: [docs/GAPS.md](docs/GAPS.md).
 
-## Build
+## Homebrew alpha on Apple Silicon
+
+Use a disposable Git repository for your first run. Workers can modify files
+and use paid provider accounts. Review the [security guidance](SECURITY.md)
+before granting repository access.
+
+With Homebrew and Apple's Command Line Tools installed, run the following
+on an Apple Silicon Mac. The first install builds both commands from a pinned
+source revision using Homebrew's Rust package.
+
+```sh
+brew tap it-is-i-lobster-tail/accord https://github.com/it-is-i-lobster-tail/accord-cli
+brew install it-is-i-lobster-tail/accord/accord
+brew test it-is-i-lobster-tail/accord/accord
+```
+
+Use the full name during alpha. The short name can select an unrelated
+[Discord client](https://formulae.brew.sh/cask/accord). If you already use
+a local Accord formula, read the [migration instructions](packaging/HOMEBREW.md)
+first. Run `accord --help` to explore or `accord status` to start the
+per-user service. See [Homebrew maintenance](packaging/HOMEBREW.md) for
+upgrades and removal.
+
+## Build from source
 
 Clone the repository, check out the version you reviewed and use its pinned
 Rust toolchain. For direct installers, Homebrew and APT, see the
 [packaging guide](packaging/README.md). The packaging recipes produce local
-test artifacts. Public downloads and channels are pending qualification.
+test artifacts. Signed installers and stable channels are pending qualification.
 On Apple Silicon, use the [private Homebrew formula](packaging/HOMEBREW.md)
 to install a local build and verify both commands with `brew test`.
 

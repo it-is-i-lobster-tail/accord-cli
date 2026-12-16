@@ -1,10 +1,64 @@
-# Private Homebrew formula for Apple Silicon
+# Homebrew on Apple Silicon
+
+## Public alpha
+
+The [alpha formula](../Formula/accord.rb) lives in this repository.
+The explicit URL lets Homebrew use `accord-cli` as a tap. Use the full
+package name to avoid the unrelated Accord cask. See the
+[install commands](../README.md#homebrew-alpha-on-apple-silicon).
+
+### Migration instructions
+
+If you installed `local/accord-tools/accord`, finish any active work and
+back up your Accord data before switching. Stop a foreground daemon or run
+`accord service uninstall` for a LaunchAgent. Then run
+`brew uninstall --formula local/accord-tools/accord` and follow the alpha
+install commands. Run `accord service install` to restore the LaunchAgent.
+The two taps share a Cellar name and cannot be installed side by side.
+
+### Upgrades and removal
+
+Check the alpha number with `brew list --versions accord`. The executables
+report the base Cargo version, such as `0.1.0`. Finish active work first.
+
+```sh
+brew update
+brew upgrade it-is-i-lobster-tail/accord/accord
+brew test it-is-i-lobster-tail/accord/accord
+```
+
+Restart a foreground daemon or run `accord service install` to restart
+an existing LaunchAgent. To remove Accord, stop the foreground daemon or
+run `accord service uninstall` first, then run the following commands.
+User data stays outside Homebrew.
+
+```sh
+brew uninstall it-is-i-lobster-tail/accord/accord
+brew untap it-is-i-lobster-tail/accord
+```
+
+### Publishing updates
+
+Choose a reviewed commit on the public default branch. Download its GitHub
+source archive, verify the contents against that commit and compute the
+SHA-256 with `shasum -a 256`. Update the URL, digest and alpha number
+in the formula together. Preserve the pinned commit when merging. Check the
+Homebrew workflow before merging and verify the README commands from a
+clean Mac after merging. Updates to Rust sources alone leave the alpha pinned.
+
+The stable goal is `brew install accord` on a fresh Homebrew installation.
+Prepare a stable tagged source release and submit a formula to
+[Homebrew Core](https://docs.brew.sh/Acceptable-Formulae) once Accord meets
+the [acceptance policy](https://docs.brew.sh/Package-Acceptance-Policy).
+Keep using the full name until Homebrew accepts and publishes the formula.
+
+## Private local builds
 
 This formula installs a matching local build of `accord` and `accordd` into the current user's writable Homebrew prefix. Both binaries live together under the keg's `libexec`, with links in `bin`. The archive stays on this Mac. Installation and upgrades use Homebrew's normal keg management and require no administrator privileges.
 
 Use an Apple Silicon Mac with working Git, Homebrew and Python 3.9 or newer. Before installing, check `brew list --formula --full-name`, `brew list --cask --full-name` and `type -a accord accordd` for an existing installation. Formulae from different taps can share a Cellar name, and the Accord installer or another package may already provide these commands. Use a separate writable prefix for a conflicting installation. Use the full tap name on each Homebrew command.
 
-## Build and install
+### Build and install
 
 From the checkout, build both binaries together. Choose a permanent, new bundle directory. The generated formula records the archive's absolute file URL and SHA-256.
 
@@ -33,7 +87,7 @@ Homebrew opt path for the daemon. To run in the foreground instead, use
 `accord service uninstall` to disable automatic registration, then run
 `accordd`. Restore background operation with `accord service install`.
 
-## Upgrade and uninstall
+### Upgrade and uninstall
 
 For another build of the same workspace version, rebuild the pair and increment the Homebrew revision. For a new workspace version, use the new version in the bundle directory name and start with revision zero. Keep previously generated archives in place while formulae reference them.
 
@@ -47,7 +101,7 @@ brew test local/accord-tools/accord
 
 Restart any running daemon with the newly installed binary after upgrading. For a LaunchAgent, run `accord service install` to restart it. Before removing the keg, stop the foreground daemon or run `accord service uninstall` if you installed the LaunchAgent. Then run `brew uninstall --formula local/accord-tools/accord`. Accord's data directory belongs to the user and lives outside the keg. The native installer and its cask are documented in the [packaging guide](README.md).
 
-## Qualify the formula in a disposable account
+### Qualify the formula in a disposable account
 
 Use a dedicated, idle macOS 26 or 27 Apple Silicon test account with its own writable Homebrew, working Command Line Tools, Git, Python 3.9+ and Node.js. Supply a trusted build of both binaries from this checkout. Start with Accord absent from the account and prefix. Run this separately on each macOS version you intend to qualify.
 

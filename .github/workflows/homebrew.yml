@@ -1,0 +1,34 @@
+name: Homebrew alpha
+on:
+  pull_request:
+    paths: ['Formula/accord.rb', '.github/workflows/homebrew.yml']
+  push:
+    branches: [main]
+    paths: ['Formula/accord.rb', '.github/workflows/homebrew.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  install:
+    runs-on: macos-26
+    timeout-minutes: 45
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+      HOMEBREW_NO_ANALYTICS: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Install and test the proposed tap on Apple Silicon
+        run: |
+          test "$(uname -m)" = arm64
+          git switch -c alpha-ci
+          brew tap it-is-i-lobster-tail/accord "file://$GITHUB_WORKSPACE"
+          package=it-is-i-lobster-tail/accord/accord
+          brew install "$package"
+          brew test "$package"
+          node scripts/check-recovery.mjs --bin-dir "$(brew --prefix "$package")/bin"
+          brew uninstall "$package"
