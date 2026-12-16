@@ -1,16 +1,15 @@
 # Security and private reports
 
-Accord is in private development. No release has completed production
+Accord is in alpha. No release has completed production
 qualification. Before using the preview, review the
 [operating guide](docs/OPERATIONS.md) and [known gaps](docs/GAPS.md).
 
 ## Report a concern
 
-Use the private channel through which the maintainer gave you repository
-access. If GitHub shows **Report a vulnerability** under Security, use
-that private form. If neither route is available, request a private contact
-without including sensitive details. Keep reports out of public issues,
-pull requests and shared agent conversations.
+If GitHub shows **Report a vulnerability** under [Security](https://github.com/it-is-i-lobster-tail/accord-cli/security),
+use that private form. Otherwise, use an existing private channel with the
+maintainer or open an issue asking only for a private contact. Keep all
+details out of public issues, pull requests and shared agent conversations.
 
 Include the revision or package version, OS, CPU, installation route,
 affected operation, expected result and actual result. Use a disposable
