@@ -142,6 +142,15 @@ pub trait WorkspaceInspector: Send + Sync {
         Ok(None)
     }
 
+    /// Check a report's commit references in order. Inspectors backed by Git
+    /// can resolve all of them in a single process.
+    fn commits_exist(&self, repo_path: &str, commits: &[String]) -> Result<Vec<Option<bool>>> {
+        commits
+            .iter()
+            .map(|c| self.commit_exists(repo_path, c))
+            .collect()
+    }
+
     /// The files `head` changes relative to `base` (repository-relative).
     /// `None`: this inspector cannot tell. The default cannot tell.
     fn changed_files(
@@ -416,6 +425,9 @@ impl<W: WorkspaceInspector + ?Sized> WorkspaceInspector for std::sync::Arc<W> {
     }
     fn commit_exists(&self, repo_path: &str, commit: &str) -> Result<Option<bool>> {
         (**self).commit_exists(repo_path, commit)
+    }
+    fn commits_exist(&self, repo_path: &str, commits: &[String]) -> Result<Vec<Option<bool>>> {
+        (**self).commits_exist(repo_path, commits)
     }
     fn changed_files(
         &self,

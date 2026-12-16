@@ -82,10 +82,10 @@ function detailMeta(ph, r) {
   if (need !== 'not for approval') parts.push(`you: ${need}`);
   return parts.join(' · ');
 }
-function receives(ph) {
-  if (!ph.inputs) return h('span', { class: 'muted', text: 'the default for its kind' });
-  if (!ph.inputs.length) return h('span', { class: 'muted', text: 'nothing' });
-  return h('span', { class: 'pv-chips' }, ph.inputs.map((x) => h('code', { class: 'pv-chip', text: x.replace('.', ' → ') })));
+function receives(inputs) {
+  if (!inputs) return h('span', { class: 'muted', text: 'Default' });
+  if (!inputs.length) return h('span', { class: 'muted', text: 'None' });
+  return h('span', { class: 'pv-chips' }, inputs.map((x) => h('code', { class: 'pv-chip', text: x === '$defaults' ? 'Defaults' : x.replace('.', ' → ') })));
 }
 function fieldList(map) {
   return Object.entries(map).map(([n, d]) => h('code', { class: 'pv-chip', title: (d && d.description) || undefined },
@@ -283,7 +283,9 @@ function previewTab() {
         h('span', { class: 'pv-detail-id mono', text: ph.id }),
         h('span', { class: 'pv-detail-meta', text: detailMeta(ph, r) })),
       h('dl', { class: 'pv-dl' },
-        row('Receives', receives(ph)),
+        row('Author inputs', receives(ph.inputs)),
+        row('Author fields', receives(ph.input_fields)),
+        ph.check ? row('Checker fields', receives(ph.check.input_fields)) : null,
         row('Publishes', publishes(ph)),
         row('Talks to', talks(ph)),
         ph.check ? row('No accord', chainNode(ph.check.no_accord)) : null,

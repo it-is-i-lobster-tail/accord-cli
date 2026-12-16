@@ -402,6 +402,17 @@ pub(crate) fn apply(w: &mut Wtx<'_, '_>, i: usize, ch: &Change) -> Result<()> {
                         "stale verdict: the assigned revision or commit changed",
                     ));
                 }
+                if j.kind == accord_core::JobKind::Review {
+                    let handoff = b.task_handoff(j).ok_or_else(|| {
+                        Error::gate("stale verdict: the assigned task or phase is unavailable")
+                    })?;
+                    if !handoff.changes.is_empty() {
+                        return Err(Error::gate(format!(
+                            "stale verdict: review inputs changed ({})",
+                            handoff.changes.join(", ")
+                        )));
+                    }
+                }
             }
             let id = w.change_id(Kind::Approval, i, 0);
             w.create(
@@ -501,7 +512,7 @@ pub(crate) fn apply(w: &mut Wtx<'_, '_>, i: usize, ch: &Change) -> Result<()> {
             let p: TaskSubmit = ch.decode()?;
             let phase = b.task_phase(t).cloned();
             let data = match &phase {
-                Some(ph) if w.agent.is_some() => w.check_outputs(ph, p.data.as_ref())?,
+                Some(ph) => w.check_outputs(ph, p.data.as_ref())?,
                 _ => p.data.clone(),
             };
             let obs = match w.eng.inspector() {
@@ -511,10 +522,11 @@ pub(crate) fn apply(w: &mut Wtx<'_, '_>, i: usize, ch: &Change) -> Result<()> {
             let d = validation::task_submit(t, &p, obs.as_ref())?;
             // Built-in `files`: what the candidate changes from its base.
             let files = match (w.eng.inspector(), d.base_commit.is_empty()) {
-                (Some(insp), false) => {
-                    let (_, od) = w.objective()?;
-                    w.authorize_repository()?;
-                    insp.changed_files(&od.repo_path, &d.base_commit, &d.candidate_commit)?
+                (Some(_), false) => {
+                    let repository = w.eng.repository(w.rtx(), &w.obj_id)?;
+                    crate::repository::pin(w.tx, &w.obj_id, &repository)?;
+                    w.git
+                        .changed_files(repository, &r, &d.base_commit, &d.candidate_commit)?
                 }
                 _ => None,
             };
@@ -530,9 +542,16 @@ pub(crate) fn apply(w: &mut Wtx<'_, '_>, i: usize, ch: &Change) -> Result<()> {
                             pb.submitted.remove(&tid);
                         }
                     }
-                    if let Some(f) = files {
-                        pb.service.insert(tid, serde_json::json!({ "files": f }));
-                    }
+                    // Always replace the previous snapshot, including when
+                    // inspection is unavailable for this submission.
+                    pb.service.insert(
+                        tid,
+                        serde_json::json!({
+                            "base": d.base_commit,
+                            "head": d.candidate_commit,
+                            "files": files,
+                        }),
+                    );
                 })?;
             }
             Ok(())
@@ -728,7 +747,7 @@ pub(crate) fn apply(w: &mut Wtx<'_, '_>, i: usize, ch: &Change) -> Result<()> {
             let mut d = q.data.clone();
             d.answer = Some(ans.clone());
             if overriding {
-                d.manager = None;
+                d.overridden_manager = d.manager.take();
             }
             w.update(&r.id, QuestionState::Answered.as_str(), &d, &actor)?;
             w.on_answer(&r.id, &d)?;

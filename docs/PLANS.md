@@ -283,7 +283,10 @@ phases:
 - **Built-in fields.** Each built-in kind already publishes typed fields that
   the service fills in itself and agents cannot forge: `implement` gives per
   task `branch` (branch-name), `worktree` (worktree-name), `base` and `head`
-  (commit) and `files` (list of file-path); `integrate` gives `branch`,
+  (commit) and `files` (list of file-path). An empty list means no changes
+  between base and head. A null value means Git could not provide a UTF-8
+  list for that exact pair, including older records without these pins.
+  `integrate` gives `branch`,
   `head` and `merged` (list of commit); `verify` gives per criterion `result`
   (enum pass/fail), the observed `command` (str) and its `exit_code` (int).
   Each optional observation is published as `null` when unknown. Manual
@@ -293,7 +296,9 @@ phases:
   {id, title, criteria, deps}). A custom `document` kind gives `title`,
   `summary` and `body` (its declared outputs are the document's `data`); a
   `changes` kind gives the implement fields. `outputs` adds fields to these;
-  it cannot redefine them. Declared outputs are submitted once per author
+  it cannot redefine them. The grouping names `tasks` for implementation
+  and custom changes, and `criteria` for verification, are reserved.
+  Declared outputs are submitted once per author
   submission: per task for implement and `changes` kinds, else per phase.
 - **`inputs`** lists what a phase receives: a built-in item (`objective`,
   `criteria`, `decisions`, `findings`, `answers`, `evidence`), a phase id
@@ -311,6 +316,29 @@ phases:
   as the `data` argument of their submit tool.
 - Conditions elsewhere in the plan (`human.when`, below) can test output
   fields.
+
+### Implementation and review handoff
+
+New implementation and review jobs store a version 1 manifest in
+`job.input.task_handoff`. It records the phase, role, plan decision, skill
+revision, task and criterion revisions, upstream field paths, dependencies
+and observed commits. The launch prompt describes these sources briefly.
+`accord_checkin` returns the same manifest and the selected values in
+`inputs`. For a changed source, read the captured revision with
+`accord_record` and `history: true`.
+
+`task_handoff_status` lists changed dependencies, new fields, missing values
+and updates since the captured cursor. Answers, tickets, rulings and manager
+guidance refresh at check-in. A user override replaces the earlier answer
+and retains its provenance in the question history. A pending field holds up
+only the requesting job when the request blocks its result.
+
+The engine rejects verdicts on changed review inputs. The next eligible
+attempt receives refreshed references. A sibling task publishing into the
+same record leaves this review valid when its own submission is unchanged.
+For jobs queued before this manifest existed, `legacy: true` indicates that
+the engine reconstructed the other references from the current board. The
+original task revision and review commit still apply.
 
 ### Verification handoff pilot
 
@@ -333,11 +361,11 @@ input. A running pre-pilot job continues with its original input. Skipped and
 custom phases still follow the plan's input rules. Objective text, answers
 and earlier phases' typed values remain live context outside this snapshot.
 
-In the two-criterion custom-phase regression fixture, compact job input grew
-from 460 to 1,067 bytes. The snapshot adds 607 bytes including its field name.
-Both criterion bodies resolve from current records at dispatch. The legacy
-job input alone held neither criterion's check level or required flag. These
-figures measure serialized job input only, excluding prompt and record bodies.
+The verifier prompt prints the snapshot once. New jobs take each criterion
+revision from its snapshot entry. The older `criterion_revisions` map is
+read only for jobs without a snapshot. Removing that map lowered the
+two-criterion regression fixture’s serialized job input from 1,067 bytes to
+991 bytes, including 607 bytes for the snapshot.
 
 ### Who a phase may talk to
 
@@ -423,6 +451,11 @@ agree.
   the phase that should supply it, a field name, its type (one of the types
   above), why it is needed, and what it would do without it. It may instead
   ask for a `talk_to` entry (leave to consult a phase it cannot reach).
+- When the plan already grants access, the tool returns `already_available`
+  without opening a question. For `availability: published`, `paths` lists
+  every location in check-in and `path` gives the first. For `not_published`
+  the field has no value yet. For `consultation`, `next` explains how to
+  use the existing permission.
 - The service turns the request into a concrete, validated change to the
   plan — an `outputs` field on the supplying phase and an `inputs` entry on
   the asking phase, or a `talk_to` entry — and raises a question showing
@@ -436,7 +469,8 @@ agree.
   - `add_and_save` — *Add and save to the plan*: as above, and the plan
     file is changed and committed in the configuration repository, so later
     objectives have the interface too. Offered only when the file can be
-    amended.
+    amended. Later saves compare the amended file against its saved commit.
+    This objective keeps using the skill contents it originally approved.
   - `answer` — *Answer directly*: the user supplies the value once
     (`value`, JSON of the requested type, or the answer text); no plan
     change.
@@ -584,8 +618,8 @@ the checker, or the service. A plan that asks for more is invalid.
   parks (`accord_park`, with what it has done): the attempt ends as
   *waiting*, costs no attempt budget, and the job resumes in the same
   session when the answer arrives. Other jobs of the objective run on.
-- If nothing blocks the result, the agent submits normally; a later answer
-  that contradicts what was submitted becomes a finding on that phase.
+- If nothing blocks the result, the agent submits normally. Check
+  [late answers](#late-answers) against the submitted work.
 
 **Operation**
 
@@ -643,7 +677,9 @@ consultations and the manager were built):
 - `answer_from_record` may cite a decision record, a question the user (not
   the manager) answered, a criterion, or a plan rule written
   `plan:<phase id>`. The user may answer a question the manager answered or
-  approved; the user's answer replaces it and the manager's mark is cleared.
+  approved. The user's answer replaces it. Workers see the current question
+  revision, answer origin, selected option and any citations. The
+  `overrode_manager` flag identifies a user replacement.
 - `approve_phases` approves only the exact result asked about: the
   question's subject must still be one of the phase's current approval
   subjects.
@@ -662,6 +698,28 @@ consultations and the manager were built):
   lists the duplicates under it. One answer reaches all their agents.
   Each escalation stays in the inbox for its own decision, including
   phase approvals, acceptance and interface requests.
+
+### Late answers
+
+Suppose a planner asks “Split export by format?” with `blocks: nothing`.
+The plan can reach its checker before the user answers. The answer is
+recorded, but Accord does not detect a contradiction, open a finding or
+rerun the planner automatically. Compare the decision with the submitted
+plan and report any conflict while the objective is active.
+
+- The owner or a full client can use `accord_report_finding`. For a design
+  conflict, run `accord finding open --objective ID --route interface --title "Export design conflicts with the answer"`.
+  Replace `ID` with the objective ID. The default severity is blocking.
+  A [repository viewer](ARCHITECTURE.md#bearer-permissions) can read the
+  answer within its checkout but cannot file the finding.
+- A manager with `guide` can call `accord_manager_guide` with
+  `{"phase":"design","text":"The baseline contradicts the brief.","finding":true}`.
+  Name a phase or a task. Without `finding: true` the call only sends guidance.
+
+The [planner fixture](../crates/accord-engine/tests/answers.rs) checks that
+the planner runs once. The [finding](../crates/accord-engine/tests/findings.rs)
+and [manager](../crates/accord-engine/tests/manager.rs) fixtures cover the
+two ways to flag a design conflict.
 
 ### Acceptance
 
@@ -687,6 +745,8 @@ Agents can never remove a criterion or accept an exception, in any plan.
 
 - An agent's Accord tools come from the phase kind and its role (author or
   checker) and cannot be widened by a plan.
+- The provider determines the [inherited environment](ARCHITECTURE.md#worker-environment).
+  For example, only Claude inherits `ANTHROPIC_API_KEY` from the service.
 - `tools` (agent level, plus phase level and `check.tools`) add provider
   tools: for Claude Code they are appended to the allowed-tools list; for
   Codex, which has no per-tool allowlist, they are stated in the prompt and

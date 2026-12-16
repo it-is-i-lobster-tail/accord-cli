@@ -30,6 +30,7 @@ mod acceptance;
 mod board;
 mod comms;
 mod currency;
+mod handoff;
 mod interface;
 mod plan;
 mod published;
@@ -43,7 +44,11 @@ pub use board::{
     Exception, Finding, ManagerNote, ManagerRequest, Output, Plan, Published, Question, Section,
     State, Task,
 };
-pub use comms::{InboxItem, TicketView, consultation_answer, inbox_rank, question_answer};
+pub use comms::{
+    InboxBlock, InboxItem, TicketView, consultation_answer, inbox_rank, question_answer,
+};
+pub use currency::VerificationCriteria;
+pub use handoff::TaskHandoff;
 pub use interface::{
     InterfaceAsk, OPT_ADD, OPT_ADD_AND_SAVE, OPT_ANSWER, OPT_DECLINE, PlanFileChange,
 };

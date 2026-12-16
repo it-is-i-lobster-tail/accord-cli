@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use accord_core::JobKind;
 use accord_core::ops::Op;
 use accord_core::record::ObjectiveState;
+use accord_mcp::{ToolBackend, tools::EngineBackend};
 use accord_provider::ProviderError;
 use accord_sched::tools;
 use common::*;
@@ -400,6 +401,69 @@ async fn custom_kinds_reach_prompts_tools_and_workspaces() {
     }
     fx.set_all(behave(|c: Ctx| async move {
         let job = c.job.as_ref().unwrap();
+        if matches!(job.kind, JobKind::Implement | JobKind::Review) {
+            let backend = EngineBackend::new(c.eng.clone(), "test");
+            let who = backend
+                .authenticate(Some(&c.inv.mcp.bearer_token))
+                .await
+                .unwrap();
+            let checkin = backend
+                .call(&who, "accord_checkin", serde_json::json!({}))
+                .await
+                .unwrap();
+            let snapshot = &checkin["job"]["input"]["task_handoff"];
+            assert_eq!(snapshot, &job.input.as_ref().unwrap()["task_handoff"]);
+            assert_eq!(snapshot["version"], 1);
+            assert_eq!(snapshot["task"]["source"]["id"], job.subject_id);
+            assert_eq!(snapshot["task"]["source"]["rev"], job.subject_rev);
+            assert_eq!(checkin["task_handoff_status"]["matches"], true);
+            assert_eq!(checkin["task_handoff_status"]["legacy"], false);
+            assert_eq!(c.inv.prompt.matches(&snapshot.to_string()).count(), 1);
+            assert!(c.inv.prompt.contains(tools::TASK_HANDOFF_GUIDANCE));
+            assert!(
+                checkin["instructions"]
+                    .as_str()
+                    .unwrap()
+                    .contains(tools::TASK_HANDOFF_GUIDANCE)
+            );
+            assert_eq!(checkin["inputs"]["threats"]["body"], threats_body());
+            assert_eq!(checkin.to_string().matches(&threats_body()).count(), 1);
+            assert!(!c.inv.prompt.contains("DOC-BODY-"));
+            let source = &snapshot["inputs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|field| field["path"] == "inputs.threats.body")
+                .unwrap()["source"];
+            let document = backend
+                .call(
+                    &who,
+                    "accord_record",
+                    serde_json::json!({
+                        "id":source["id"], "history":true
+                    }),
+                )
+                .await
+                .unwrap();
+            assert_eq!(document["record"]["rev"], source["rev"]);
+            assert_eq!(document["record"]["data"]["body"], threats_body());
+            if job.kind == JobKind::Review {
+                assert_eq!(snapshot["task"]["head"], checkin["job"]["input"]["commit"]);
+                if snapshot["task"].get("data_source").is_some() {
+                    assert!(checkin["task_submission"].is_object());
+                }
+            }
+            let prompt_bytes = serde_json::to_vec(&c.inv.prompt).unwrap().len();
+            let checkin_bytes = serde_json::to_vec(&checkin).unwrap().len();
+            let input_bytes = serde_json::to_vec(&job.input).unwrap().len();
+            eprintln!(
+                "{} {} prompt={prompt_bytes} checkin={checkin_bytes} input={input_bytes}",
+                job.kind, checkin["job"]["input"]["phase"]
+            );
+            assert!(prompt_bytes < 16 * 1024);
+            assert!(checkin_bytes < threats_body().len() + 16 * 1024);
+            assert!(input_bytes < 8 * 1024);
+        }
         let result = if job.kind == JobKind::Custom
             && job
                 .input
@@ -492,15 +556,14 @@ async fn custom_kinds_reach_prompts_tools_and_workspaces() {
         notes.inv.prompt
     );
 
-    // ---- implement receives every earlier document by default, data as JSON.
+    // ---- implement receives compact previews and retrieves full bodies on check-in.
     let imps = fx.calls_of(JobKind::Implement);
     let work = imps.iter().find(|c| call_phase(c).is_empty()).unwrap();
     for want in [
         "Document of phase threats",
-        "DOC-BODY-threats",
+        "DOC-SUMMARY-threats",
         "DOC-DATA-threats",
         "Document of phase notes",
-        "DOC-BODY-notes",
         "```json",
     ] {
         assert!(
@@ -509,7 +572,7 @@ async fn custom_kinds_reach_prompts_tools_and_workspaces() {
             work.inv.prompt
         );
     }
-    assert_eq!(work.inv.prompt.matches(&threats_body()).count(), 1);
+    assert!(!work.inv.prompt.contains("DOC-BODY-threats"));
     assert!(!work.inv.allow_network);
     assert!(!work.inv.system_prompt.contains("KIND-INSTR-DOCS"));
 
@@ -526,7 +589,7 @@ async fn custom_kinds_reach_prompts_tools_and_workspaces() {
     assert!(!inv.system_prompt.contains(tools::SUBMIT_OUTPUT.name));
     assert!(!inv.allow_network, "the docs kind grants no network");
     // Its handoff lists threats only.
-    assert_eq!(inv.prompt.matches(&threats_body()).count(), 1);
+    assert!(!inv.prompt.contains("DOC-BODY-threats"));
     for unrelated in [
         "DOC-TITLE-threats",
         "DOC-SUMMARY-threats",
@@ -692,4 +755,101 @@ phases:
         assert!(retry.inv.prompt.contains(expected));
         assert!(!retry.inv.prompt.contains(feedback[1 - idx]));
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn legacy_task_resumes_with_late_answer_in_prompt_and_checkin() {
+    use accord_core::{Identity, JobState, ReportRequest, record::Answer};
+    use serde_json::json;
+
+    let fx = Fx::new();
+    let obj = fx.create(None);
+    fx.step_until("implementation queued", |fx| {
+        !fx.jobs_of(&obj, JobKind::Implement).is_empty()
+    })
+    .await;
+    let mut legacy = fx.jobs_of(&obj, JobKind::Implement).remove(0);
+    legacy
+        .input
+        .as_mut()
+        .unwrap()
+        .as_object_mut()
+        .unwrap()
+        .remove("task_handoff");
+    fx.eng.exec(|tx| Ok(tx.update_job(&legacy)?)).unwrap();
+    fx.set_all(behave(|c: Ctx| async move {
+        if c.kind == Some(JobKind::Implement) {
+            let backend = EngineBackend::new(c.eng.clone(), "test");
+            let who = backend
+                .authenticate(Some(&c.inv.mcp.bearer_token))
+                .await
+                .unwrap();
+            let checkin = backend
+                .call(&who, "accord_checkin", json!({}))
+                .await
+                .unwrap();
+            assert_eq!(checkin["task_handoff_status"]["legacy"], true);
+            assert!(c.inv.prompt.contains("legacy job"));
+            let snapshot = &checkin["job"]["input"]["task_handoff"];
+            assert!(c.inv.prompt.contains(&snapshot.to_string()));
+            if checkin["tickets"].as_array().unwrap().is_empty() {
+                backend
+                    .call(
+                        &who,
+                        "accord_ask_question",
+                        json!({"title":"What language?", "context":"Greeting", "recommendation":"English", "blocks":"result"}),
+                    )
+                    .await
+                    .unwrap();
+                backend
+                    .call(&who, "accord_park", json!({"done_so_far":"Tests ready"}))
+                    .await
+                    .unwrap();
+                return Ok(c.ok());
+            }
+            let answer = &checkin["tickets"][0]["answer"];
+            assert_eq!(answer["text"], "Italian");
+            assert_eq!(answer["answered_by"], "user");
+            assert!(!snapshot.to_string().contains("Italian"));
+            assert_eq!(c.inv.prompt.matches("Italian").count(), 1);
+            assert!(c.inv.prompt.contains("Tests ready"));
+        }
+        c.play().await.unwrap();
+        Ok(c.ok())
+    }));
+    fx.step_until("task parked", |fx| {
+        fx.job(&legacy.id).state == JobState::Waiting
+    })
+    .await;
+    let question = fx.board(&obj).open_questions()[0].rec.id.clone();
+    fx.eng
+        .report(
+            &Identity::User,
+            ReportRequest {
+                request_id: "late-legacy-answer".into(),
+                objective_id: obj.clone(),
+                changes: vec![ch_id(
+                    Op::QuestionAnswer,
+                    &question,
+                    &Answer {
+                        text: "Italian".into(),
+                        ..Default::default()
+                    },
+                )],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    fx.step_until("legacy task completed", |fx| {
+        fx.obj_state(&obj) == ObjectiveState::Completed
+    })
+    .await;
+    assert_eq!(fx.calls_of(JobKind::Implement).len(), 2);
+    assert!(
+        fx.job(&legacy.id)
+            .input
+            .unwrap()
+            .get("task_handoff")
+            .is_none()
+    );
 }

@@ -2,6 +2,7 @@
 //! checked `document` phase between design and breakdown and a reviewed
 //! `changes` phase after implementation, run through the real service.
 
+use crate::adv::trace_inputs;
 use crate::chk;
 use crate::happy::first_start;
 use crate::harness::*;
@@ -53,7 +54,7 @@ const USAGE: &str = "# Usage\n\n`sh src/writer.sh k v | sh src/reader.sh k`\n";
 #[test]
 fn custom_document_and_changes_phases_run_end_to_end() {
     let mut sc = kv_scenario();
-    // Prompts that carry the approved threat model contain this marker.
+    // Detect a full document embedded in a prompt.
     sc.marker = "DOC-threats".into();
     sc.custom_verdicts
         .insert("threats".into(), vec!["challenge".into(), "approve".into()]);
@@ -196,13 +197,24 @@ fn custom_document_and_changes_phases_run_end_to_end() {
         authors.len(),
         checkers.len()
     );
-    // Later phases receive the approved document by default.
-    for job in ["plan", "implement"] {
+    // The planner sees the approved document directly. For implementers
+    // and reviewers the prompt pins its source and check-in supplies the body.
+    for t in e.trace_for("plan") {
+        chk!(s, t.marker, "planner did not receive the threat model");
+    }
+    let source = serde_json::json!(o.to_ref()).to_string();
+    for job in ["implement", "review"] {
         for t in e.trace_for(job) {
             chk!(
                 s,
-                t.marker,
-                "{job} run {} did not carry the threat model",
+                !t.marker && t.prompt.contains("inputs.threats.body") && t.prompt.contains(&source),
+                "{job} run {} should reference the approved threat model revision without inlining the body",
+                t.task_key
+            );
+            chk!(
+                s,
+                trace_inputs(&t)["threats"]["body"] == o.data["body"],
+                "{job} run {} did not receive the approved threat model in check-in",
                 t.task_key
             );
         }

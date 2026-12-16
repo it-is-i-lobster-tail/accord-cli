@@ -22,6 +22,7 @@ tracing = { workspace = true }
 
 [dev-dependencies]
 accord-config = { path = "../accord-config" }
+accord-mcp = { path = "../accord-mcp" }
 serde.workspace = true
 async-trait = "0.1"
 tempfile = { workspace = true }

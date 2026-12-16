@@ -36,10 +36,14 @@ permission model, distributed executor or automatic publishing.
 - **Instance check**: `endpoint.json` also carries `instance_key`, a fresh
   secret per service start. `GET <url>/instance?nonce=<hex>` (no auth)
   answers `{"proof": sha256("accord-instance-proof\n<key>\n<nonce>")}`. The
-  CLI and the `accord mcp` bridge re-read `endpoint.json` and check the
-  proof before sending the user token (the bridge before every request), so
-  a stale URL now served by another process — another Accord home's
-  service included — is `unavailable`, never sent the token.
+  CLI, editor launcher and `accord mcp` bridge require this proof before
+  sending the owner token from the home directory. The bridge checks on
+  each request. An explicit `--url` must match the published URL exactly
+  to use that token. For an older endpoint file without a key, upgrade
+  and restart `accordd`. To configure a loopback endpoint manually, supply
+  an explicit credential with `--token` or `ACCORD_TOKEN`. Blank values
+  are rejected. With both URL and credential set explicitly, the caller
+  is responsible for verifying the destination.
 - **Clients**, all speaking MCP to that endpoint:
   - apps (Claude Desktop / Claude Code via the stdio bridge `accord mcp`, or
     any host that takes a URL + bearer header);
@@ -47,26 +51,31 @@ permission model, distributed executor or automatic publishing.
     `service`, `connect`, `mcp`, `version` is one MCP tool call);
   - workers launched by the scheduler, configured with an MCP server entry
     named `accord` pointing back at the service.
-- **Identity = bearer token**, checked before MCP handling (HTTP 401 if
-  missing/invalid):
-  - *user token*: random 32 bytes (64 hex), `<data>/user.token`, mode 0600,
-    compared in constant time → `Identity::User`;
-  - *named client token* grants the same user operations over MCP. The
-    local CLI stores a home-bound verifier in `client-tokens/<name>`.
-    Checking the verifier on every request supports independent rotation
-    and revocation. The editor rejects named client credentials.
-  - *attempt token*: random per attempt, only its sha256 stored on the attempt
-    row; valid only while the attempt is `running`, its job `running` and its
-    assignment `active`; cleared when the attempt ends. Resolves to
-    `(assignment, persona, objective, job, attempt)`.
 - **Host/Origin**: `Host` must be loopback (`localhost`, `127.0.0.1`, `::1`) or
   listed with `--allow-host`; a request with an `Origin` must match a loopback
   `http://` origin or `--allow-origin` (else 403). Non-loopback bind is refused.
-- **Tool surface per identity**: `tools/list` and `tools/call` are the registry
-  (`crates/accord-mcp/src/tools`) filtered by audience (user vs worker) and by
-  the identity's allowed ops; the engine re-checks permissions on every report.
 - **A worker's final chat message is not parsed and carries no authority.**
   Only accepted tool calls count.
+
+### Bearer permissions
+
+The service rejects missing or invalid MCP credentials with HTTP 401.
+The [tool registry](../crates/accord-mcp/src/tools/mod.rs) filters both
+`tools/list` and `tools/call`. The [engine](../crates/accord-engine/src/permission.rs)
+checks identity, read scope and permitted operations.
+
+| Credential | Access |
+|---|---|
+| Owner | All user MCP tools. Only the owner can issue a temporary editor session. The 32-byte owner token lives in `<data>/user.token` (64 hex digits, mode 0600). |
+| Full named client | All user MCP tools, including plan edits and starting work in trusted repositories. Named credentials cannot access the editor. |
+| Read-only named client (viewer) | Objective lists, boards, snapshots, questions, events, records, activity and evidence. A global viewer also sees service status. A repository viewer sees only objectives pinned to the granted checkout and their referenced evidence. Its event reads require an objective ID. Viewers cannot acknowledge events or change records. |
+| Worker attempt | Only its objective and the tools allowed for its job and role. The daemon must own the running attempt, the job must be running and the assignment active. A restart invalidates the token even before recovery. The attempt row stores its SHA-256 hash. |
+
+The [local CLI](OPERATIONS.md#client-access) manages repository trust and named
+grants. Each named client request checks the verifier in `client-tokens/<name>`
+so one client can be rotated or revoked independently. See the
+[repository viewer tests](../crates/accord-mcp/tests/tools.rs) and
+[attempt ownership tests](../crates/accord-engine/tests/mcp.rs).
 
 ## Inside the service
 
@@ -397,7 +406,8 @@ as a successful result `{already_available: true, path}`.
 A custom `changes` phase reuses implement/review: its task (key
 `phase-<id>`, `phase` = the phase id) is run by the phase's agent as
 implementer and checked by its check agent as reviewer. Custom jobs carry
-`{"phase": <id>}` in their input; check-in also lists `output` records.
+`{"phase": <id>}` in their input. Document authors and checkers see `output`
+records at check-in. Task jobs receive selected document fields in `inputs`.
 `accord_report_finding` takes an optional `phase` (a custom phase id) to send
 a finding back to that phase.
 
@@ -442,7 +452,10 @@ docs/PLANS.md "Who a phase may talk to" and "Manager". Engine:
   ignores it) and is never revisited by `revisit_asker`. A `nothing`
   ticket adds no task to the question's `blocks`, shows no `blocked_work`,
   is not a readiness gap and does not keep the objective in
-  `waiting_input` or delay the acceptance question.
+  `waiting_input` or delay the acceptance question. Answering it after
+  submission records the decision without rerunning the job. The user or
+  an authorized manager must [report a contradiction](PLANS.md#late-answers)
+  explicitly.
 - **Consultations.** `consult.request {phase, question, context, blocks}`
   is allowed for the phase's `talk_to` targets with `when: anytime`
   present in the objective (per-target `max` per objective; an accepted
@@ -551,8 +564,10 @@ the `accord-config` repository; default: built-in plans, no selector, i.e.
   proposal, `plan:<name>`, or a plan/difficulty/skips answer). No phase job
   is created before the plan is resolved.
 - **Absent phases**: no research → no brief required; no design → plans pin
-  no baseline; no breakdown → the coordinator writes one task over every
-  active criterion and approves the work plan ("no breakdown in plan"); no
+  no baseline; no breakdown → the coordinator initially writes one task over every
+  active criterion and approves the work plan ("no breakdown in plan"). Adding
+  required criteria without a redesign keeps approved tasks and creates a
+  dependent task for the remaining criteria. No
   integrate → the service merges approved task commits
   (`WorkspaceInspector::integrate`) into a coordinator candidate, a conflict
   makes a `build_failed` candidate plus a blocking code finding ("Merge
@@ -565,7 +580,10 @@ the `accord-config` repository; default: built-in plans, no selector, i.e.
   (see "Communication"), `accept` (latest result
   approved by the coordinator; open objections become non-blocking findings;
   for correction rounds the findings are accepted and a still-failing
-  required criterion leaves the objective `blocked`).
+  required criterion leaves the objective `blocked`). A human correction
+  exception covers only the failed required criteria and findings listed in
+  the question. The question pins their revisions and the candidate, if any.
+  A changed revision or missing scope requires a fresh decision.
 - **User gates**: `human` (`approve: always|never|when` + `when`
   conditions; `human.approve: true|false` still reads as always/never) is
   evaluated with `accord_plan::human_required` when the phase's result is
@@ -575,8 +593,12 @@ the `accord-config` repository; default: built-in plans, no selector, i.e.
   the phase's agents consulted another phase, or a dispute in the phase was
   put to a consulted agent or the manager). Required → a `phase_approval` question once the
   phase's result is approved (reject + text reopens the phase with the text
-  as guidance); `acceptance: user` → an `acceptance` question when every
-  phase is done; `acceptance: none` completes when the last phase is done.
+  as guidance). For implementation and custom changes, the subject includes
+  the approved task revision and commit. Resubmitting at the same commit
+  needs a new approval. With `acceptance: user`, the final question binds
+  the result to every active required criterion and its revision. Older
+  decisions missing these revisions require confirmation when the objective
+  next settles. With `acceptance: none`, completion follows the last phase.
 - **Findings** go to the earliest present phase at or after the one they
   affect (code → implement, interface → design, assumption → research);
   beyond implement → the user. A finding naming a custom `phase` goes to
@@ -622,8 +644,9 @@ the `accord-config` repository; default: built-in plans, no selector, i.e.
     plan, task or candidate id), `service` (per-task `files`, observed at
     `task.submit` with `WorkspaceInspector::changed_files`) and `supplied`
     (fields added later by supply jobs). Documents keep their declared
-    values on the output's `data`. Nothing binds to published revisions, so
-    adding a supplied value never reopens a phase or invalidates approvals.
+    values on the output's `data`. Supplying a new value leaves existing
+    phase approvals intact. A task review checks its own submitted values
+    even when a sibling has advanced the shared publication revision.
   - *Published JSON* (`Board::phase_published`, the one function used by
     prompts, checkin, conditions and views): research `brief {summary,
     body}`; design `baseline {round, sections: [keys]}`; breakdown
@@ -644,8 +667,21 @@ the `accord-config` repository; default: built-in plans, no selector, i.e.
     Missing optional values are omitted; each phase skipped for the
     objective adds a one-line note; values the user answered directly to
     this phase's interface requests are added under `<from>.<name>`. The
-    scheduler renders an `## Inputs` section with the JSON object
-    `{"inputs": …}`; checkin returns the same object.
+    scheduler resolves the inputs once for both the prompt and links to
+    interface answers. `accord_checkin` returns the full selected values.
+  - *Implementation and review.* The scheduler and `accord_checkin` use
+    `Board::task_handoff`. At dispatch, `job.input.task_handoff` captures
+    the assigned role, task and criterion revisions, commits, upstream
+    fields, omissions and board cursor. The prompt includes this snapshot
+    once and previews short scalar inputs. It leaves document bodies for
+    check-in. Use `accord_record` with `history=true` to read a specific
+    source by ID and revision. Reviewers also receive `task_submission`
+    when the captured submission still matches.
+    `task_handoff_status` identifies changed dependencies, newly supplied
+    or missing inputs, decisions and updates since dispatch. Its `legacy`
+    flag identifies references reconstructed for an older job. The latest
+    `job.input.answers`, tickets, rulings and guidance follow the live
+    check-in cursor. The service rejects a verdict on a stale review.
   - *Interface requests*: `interface.request` raises an `interface_request`
     question (subject `<asking phase>:<n>`, source = the asking agent, a
     ticket of the asking job; `blocks` names the task for implement/review
@@ -820,8 +856,9 @@ prompt.
 it is `recorded`, its target exists with the same kind, `1 ≤ target.rev ≤
 current rev`, and the target's content is unchanged — baseline: not
 superseded and every pinned section/criterion still current at the pinned rev
-with the same sets; plan: not superseded, its baseline current, its task set =
-the live non-corrective tasks; task: `candidate_commit` equals the task's and
+with the same sets; plan: not superseded, its baseline current when present,
+its task set = the live non-corrective implementation tasks, and without a
+baseline its tasks cover every active required criterion; task: `candidate_commit` equals the task's and
 the task is not planned/pending/cancelled; candidate: not superseded and the
 commit matches. Gate judgments: approved baseline = state approved, current,
 with current approves from architect-or-user and challenger-or-user (one user
@@ -978,16 +1015,28 @@ Always denied: `git push`, `git remote add/set-url`, `gh pr create/merge`,
 
 | provider | how restrictions are applied |
 |---|---|
-| Claude Code (`claude -p --output-format json`) | `--permission-mode dontAsk --permission-prompts none`; `--allowedTools` Read, Grep, Glob, TodoWrite, ToolSearch, `mcp__accord__*`, Edit/Write/NotebookEdit only with write access, `Bash(<prefix>:*)` per allowed prefix, WebFetch/WebSearch only with network; `--disallowedTools` the rest and the hard-deny list. `--mcp-config` (0600 temp file holding the token) + `--strict-mcp-config`; `--session-id` / `--resume`; system prompt via `--append-system-prompt`; `ENABLE_TOOL_SEARCH=false` |
-| Codex (`codex exec --json`) | `-s read-only|workspace-write`, `approval_policy="never"`, network access and `web_search` when granted by the resolved plan; MCP server via `-c mcp_servers.accord.url/bearer_token_env_var/default_tools_approval_mode="approve"`, token in `ACCORD_MCP_TOKEN`; no per-command allowlist — the shell policy is in the prompt; Codex picks its own thread ID, which is stored and resumed with `exec resume`; reports no cost |
+| Claude Code (`claude -p --output-format json`) | `--permission-mode dontAsk --permission-prompts none`; `--allowedTools` Read, Grep, Glob, TodoWrite, ToolSearch, `mcp__accord__*`, Edit/Write/NotebookEdit only with write access, `Bash(<prefix>:*)` per allowed prefix, WebFetch/WebSearch only with network; `--disallowedTools` the rest and the hard-deny list. `--mcp-config` (0600 temp file holding the token) + `--strict-mcp-config`; `--session-id` / `--resume`; system instructions and skills via a private 0600 [prompt file](https://code.claude.com/docs/en/cli-reference#system-prompt-flags) with `--append-system-prompt-file` and `--system-prompt-snapshot off` for fresh instructions on resume; `ENABLE_TOOL_SEARCH=false` |
+| Codex (`codex exec --json`) | `-s read-only` or `-s workspace-write` with `approval_policy="never"`. The resolved plan controls `web_search` and the network flag for writable sandboxes. Accord sets `url`, `bearer_token_env_var` and `default_tools_approval_mode="approve"` under `mcp_servers.accord` and passes the token in `ACCORD_MCP_TOKEN`. The adapter puts the shell policy in the prompt and supplies no per-command allowlist or cost report. Accord stores the thread ID for `exec resume`. |
 | script | any executable; invocation JSON (without env and token) on stdin; `ACCORD_PROVIDER`, `ACCORD_MCP_URL`, `ACCORD_MCP_TOKEN` in env; used by the test suites |
 
-All providers: scrubbed environment (PATH, HOME, USER, LANG, TMPDIR, TERM,
-SHELL, TZ, XDG_*, proxy and CA variables, `LC_*`, `ANTHROPIC_*`, `CLAUDE_*`,
-`OPENAI_*`, `CODEX_*`, minus `CLAUDECODE`/`CLAUDE_CODE_ENTRYPOINT`, plus
-provider/invocation env); own process group, SIGTERM then SIGKILL on
-timeout/cancel; the token is never in argv and is redacted from logs. No
-persona may push, publish or deploy; credentials never appear in prompts.
+Each provider runs in its own process group. Timeout or cancellation sends
+SIGTERM then SIGKILL. Accord keeps the attempt token out of argv and prompts
+and redacts it from logs. No persona may push, publish or deploy.
+
+### Worker environment
+
+The [environment filter and its `build_env_scrubs` test](../crates/accord-provider/src/process.rs)
+define what a worker inherits from the daemon. All adapters inherit the
+specific system, XDG, proxy and certificate variables in `PASS_ENV` plus
+`LC_*`. Only Claude inherits `ANTHROPIC_API_KEY` and the other names in
+`CLAUDE_ENV`. Only Codex inherits `OPENAI_API_KEY` and the other names in
+`CODEX_ENV`. Scripts inherit neither set. A matching prefix alone does
+not pass a key such as `CODEX_REMOTE_ENDPOINT`.
+
+Explicit provider `env` and then invocation `env` can add or override names
+outside these lists. Codex and script adapters set their Accord connection
+variables last. When a proxy is configured, Accord adds loopback addresses to
+the proxy exclusions.
 
 ## Configuration
 

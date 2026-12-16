@@ -27,6 +27,10 @@ pwd -P > "$rec/dir"
 prev=""
 lastmsg=""
 for a in "$@"; do
+  if [ "$prev" = "--append-system-prompt-file" ]; then
+    cp "$a" "$rec/system.txt"
+    (stat -c %a "$a" 2>/dev/null || stat -f %Lp "$a") > "$rec/system.mode"
+  fi
   if [ "$prev" = "--mcp-config" ]; then
     cp "$a" "$rec/mcp.json"
     printf '%s' "$a" > "$rec/mcp.path"
@@ -241,7 +245,7 @@ async fn claude_new_session_read_only() {
     assert_eq!(r.flag_value("--permission-mode"), "dontAsk");
     assert_eq!(r.flag_value("--permission-prompts"), "none");
     assert!(!r.has("--json-schema"));
-    let sp = r.flag_value("--append-system-prompt");
+    let sp = r.file("system.txt");
     assert!(
         sp.contains("You are the architect.") && sp.contains("git push"),
         "{sp}"
@@ -320,6 +324,54 @@ async fn claude_new_session_read_only() {
     assert!(!log.contains(TOKEN), "token in log: {log}");
     let mode = std::fs::metadata(&log_path).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode, 0o600);
+}
+
+#[tokio::test]
+async fn claude_large_skill_is_private_on_launch_and_resume() {
+    let skill = format!("private-skill-{}", "s".repeat(256 * 1024 - 20));
+    for (resume, code) in [(false, 0), (true, 1)] {
+        let f = Fake::new();
+        let p = f.provider("claude", CLAUDE_OK, code, &[]);
+        let work = tempfile::tempdir().unwrap();
+        let log = work.path().join("run.log");
+        let outcome = p
+            .run(
+                Invocation {
+                    session_id: Some("session".into()),
+                    resume,
+                    system_prompt: skill.clone(),
+                    log_path: log.clone(),
+                    ..inv(work.path())
+                },
+                CancellationToken::new(),
+            )
+            .await;
+        assert_eq!(outcome.is_ok(), code == 0);
+        let r = f.get();
+        assert_eq!(r.has("--resume"), resume);
+        assert_eq!(r.after("--system-prompt-snapshot"), "off");
+        assert!(!r.has("--append-system-prompt"));
+        assert!(r.file("system.txt").starts_with(&skill));
+        assert_eq!(r.file("system.mode").trim(), "600");
+        let path = r.after("--append-system-prompt-file");
+        assert_eq!(
+            Path::new(&path).parent(),
+            Path::new(&r.after("--mcp-config")).parent()
+        );
+        assert!(!Path::new(&path).exists());
+        assert!(
+            !r.args
+                .iter()
+                .chain(r.env.values())
+                .any(|s| s.contains("private-skill-"))
+        );
+        assert!(
+            !std::fs::read_to_string(log)
+                .unwrap()
+                .contains("private-skill-")
+        );
+        assert!(!format!("{outcome:?}").contains("private-skill-"));
+    }
 }
 
 #[tokio::test]

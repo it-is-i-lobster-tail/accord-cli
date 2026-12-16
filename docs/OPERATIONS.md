@@ -65,6 +65,17 @@ outcome in a private report to the maintainer.
 
 ## Sign-in and model discovery
 
+For Claude workers, use Claude Code 2.1.257 or later. Accord supplies
+instructions and skills through a private file with `--append-system-prompt-file`
+and uses `--system-prompt-snapshot off` to refresh them on resume. If the
+CLI rejects either [system prompt flag](https://code.claude.com/docs/en/cli-reference#system-prompt-flags),
+update the `claude` binary used by the service.
+
+If a worker cannot sign in, check the service account and the selected
+[adapter's environment](ARCHITECTURE.md#worker-environment). Only Claude
+inherits `ANTHROPIC_API_KEY`. Codex and scripts do not inherit it. Explicit
+provider and invocation settings can still pass that key to a worker.
+
 Opening **Local tools** or selecting **Check again** runs
 `claude auth status --json` and `codex login status` for detected tools
 under the service account. A timeout or unfamiliar response shows an
@@ -97,9 +108,13 @@ listener. Explicit `accordd --bind` still fixes the MCP listen address.
 
 Use the local stdio bridge for trusted harnesses. A harness that reads
 the owner's home can act with that account's permissions. For an HTTP
-integration, give each trusted app its own named bearer.
+integration, give each trusted app its own named bearer. Choose the
+[access level](ARCHITECTURE.md#bearer-permissions) when issuing it.
 
-1. Run `accord client issue my-app` in the intended home. Choose a name
+1. For a viewer of one trusted checkout, run
+   `accord client issue my-app --read-only --repo PATH` in the intended
+   home. Omit `--repo PATH` for a global viewer. Use
+   `accord client issue my-app` for full user MCP access. Choose a name
    of up to 64 lowercase ASCII letters, digits, hyphens or underscores,
    starting with a letter or digit. Keep the returned token private.
    It appears once on standard output. Put it in the client's private
@@ -109,12 +124,12 @@ integration, give each trusted app its own named bearer.
    credential fail. Check for in-flight work separately. Removing a key
    leaves accepted jobs, other apps and the local owner's access intact.
    Restoring a checkpoint requires issuing new credentials.
-3. Existing credentials and new credentials issued without flags retain full access.
-   Rotate a viewer with `accord client issue my-app --read-only` for all repositories,
-   or add `--repo PATH` for one locally trusted checkout. Install the replacement
-   bearer in the app. Repository viewers see objectives pinned to that checkout and
+3. Repeat the scope flags when rotating a viewer. Omitting `--read-only`
+   grants full access. Install the replacement bearer in the app.
+   Repository viewers see objectives pinned to their checkout and
    artifacts referenced by their history. Specify an objective for repository-scoped
-   event reads and use `after` to page. Viewers cannot acknowledge events, edit plans,
+   event reads and use `after` to page. Repository viewers cannot query
+   service status. Viewers cannot acknowledge events, edit plans,
    or start work. Full-access named clients have all user MCP capabilities, including plan edits
    and starting work in trusted repositories. They cannot open editor
    sessions or issue grants through MCP. Repository trust and client
@@ -159,6 +174,11 @@ position in the event log. It does not isolate one owner from another.
    `accord activity ID` and `accord ask ID "What needs my attention?"`.
    An unavailable manager returns its reason and the board. Confirm any
    approval explicitly against the current revision.
+
+If a `nothing` ticket receives a [late answer](PLANS.md#late-answers),
+compare it with the submitted work. The job does not rerun automatically.
+An owner or full client can report a conflict with `accord finding open`.
+A manager with `guide` can request a finding with `finding: true`.
 
 ## Work limits and recovery
 

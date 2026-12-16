@@ -157,6 +157,7 @@ fn prepare_attempt(
         asg,
         cfg,
         persona,
+        task_handoff: board.task_handoff(&c.job),
         board,
         task: subjects.task,
         baseline: subjects.baseline,
@@ -168,6 +169,9 @@ fn prepare_attempt(
         ws: Workspace::default(),
         extras,
     };
+    if jc.task_handoff.is_none() {
+        accord_engine::workflow::refresh_job_answers(&jc.board, &mut jc.job);
+    }
     // 2. Workspace.
     match prepare(layout, insp, &jc) {
         Ok(ws) => jc.ws = ws,

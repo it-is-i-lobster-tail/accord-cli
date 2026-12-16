@@ -356,9 +356,20 @@ pub struct ObjectivePlan {
     /// the built-in configuration).
     #[serde(default)]
     pub config_commit: String,
+    /// The execution revision retained when an interface amendment saves
+    /// a newer plan file. Absent on fresh plans and pre-amendment records.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skill_commit: Option<String>,
     /// The decision record that chose it.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub decision_id: String,
+}
+
+impl ObjectivePlan {
+    /// Configuration revision whose skill contents the objective approved.
+    pub fn skill_revision(&self) -> &str {
+        self.skill_commit.as_deref().unwrap_or(&self.config_commit)
+    }
 }
 
 string_enum! {
@@ -900,6 +911,18 @@ pub struct ArtifactRef {
     pub size: i64,
 }
 
+impl ArtifactRef {
+    /// Retain only display fields shared by all references to the same blob.
+    pub fn retain_common_metadata(&mut self, other: &Self) {
+        if self.name != other.name {
+            self.name.clear();
+        }
+        if self.media_type != other.media_type {
+            self.media_type.clear();
+        }
+    }
+}
+
 /// Immutable verification evidence for one criterion revision on one
 /// candidate. Current only if `criterion.rev` is the criterion's current rev
 /// and `candidate_id` the objective's current candidate.
@@ -1039,6 +1062,19 @@ pub struct Answer {
     pub value: Option<Value>,
 }
 
+/// Exact exception offered when correction rounds run out. The first
+/// finding triggered the question. The rest are earlier attempts to
+/// correct the same failures.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CorrectionScope {
+    /// Latest candidate at the time of the question, if any.
+    pub candidate: Option<Ref>,
+    /// Failed required criteria named by the initiating finding.
+    pub criteria: Vec<Ref>,
+    /// Blocking findings included in this decision.
+    pub findings: Vec<Ref>,
+}
+
 /// Escalates a material ambiguity to the user before dependent work.
 /// `blocks` lists the record IDs (tasks) whose work is blocked; empty means
 /// the whole objective waits.
@@ -1075,6 +1111,9 @@ pub struct Question {
     /// The user's answer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub answer: Option<Answer>,
+    /// Pinned exception for a correction-round question.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub correction: Option<CorrectionScope>,
     /// `interface_request` questions: the request, the proposed amendment
     /// and its outcome (see the engine's `InterfaceAsk`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1087,6 +1126,31 @@ pub struct Question {
     /// (`answer_from_record`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub manager: Option<ManagerCite>,
+    /// Preserved when the user replaces a manager answer. The current
+    /// answer is the user's and does not inherit these citations.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overridden_manager: Option<ManagerCite>,
+}
+
+impl Question {
+    /// Whether a nonblank text reply can stand alone, without an option.
+    pub fn accepts_text_only(&self) -> bool {
+        self.options.is_empty()
+            || matches!(
+                self.escalation,
+                None | Some(
+                    Escalation::TaskBlocked
+                        | Escalation::ProductFinding
+                        | Escalation::DesignRounds
+                        | Escalation::PlanRounds
+                        | Escalation::ReviewCycles
+                        | Escalation::CorrectionRounds
+                        | Escalation::OutputRounds
+                        | Escalation::PhaseApproval
+                        | Escalation::Acceptance
+                )
+            )
+    }
 }
 
 impl RecordData for Question {

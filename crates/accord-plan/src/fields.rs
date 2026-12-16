@@ -993,6 +993,29 @@ impl Default for OutputScope {
     }
 }
 
+impl OutputScope {
+    /// Per-task container in published data.
+    pub const TASKS_KEY: &str = "tasks";
+    /// Per-criterion container in published data.
+    pub const CRITERIA_KEY: &str = "criteria";
+
+    /// The service-owned grouping key, if this scope has one.
+    pub const fn group_key(self) -> Option<&'static str> {
+        match self {
+            Self::Task => Some(Self::TASKS_KEY),
+            Self::Criterion => Some(Self::CRITERIA_KEY),
+            Self::Phase => None,
+        }
+    }
+
+    /// Migration advice for a declared field that would hide grouped values.
+    pub fn group_conflict(self, name: &str) -> Option<String> {
+        (self.group_key() == Some(name)).then(|| format!(
+            "{name:?} is reserved for grouped service outputs. Rename this field and update its input references."
+        ))
+    }
+}
+
 /// The fields a kind publishes itself: filled in by the service, never by
 /// agents (they cannot be forged), and not redefinable by `outputs`.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -1032,7 +1055,8 @@ fn code_outputs() -> BuiltinOutputs {
             (
                 "files",
                 FieldSpec::list(FieldSpec::new(FieldType::FilePath))
-                    .describe("Files the commit changes."),
+                    .optional()
+                    .describe("Files changed from base to head. Empty for no changes, null if unavailable."),
             ),
         ]),
     }

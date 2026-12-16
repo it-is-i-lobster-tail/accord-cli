@@ -79,20 +79,9 @@ fn is_job_escalation(q: &Question) -> bool {
     )
 }
 
-/// Answered questions naming `id` (blocks or subject), excluding job-retry
-/// escalations.
-fn answers_for(b: &Board, id: &str) -> Vec<Value> {
-    b.questions()
-        .iter()
-        .filter(|q| q.state == QuestionState::Answered && !is_job_escalation(&q.data))
-        .filter(|q| q.data.subject_id == id || q.data.blocks.iter().any(|x| x == id))
-        .map(|q| json!({"question_id": q.rec.id, "title": q.data.title, "answer": q.data.answer}))
-        .collect()
-}
-
 /// Answered objective-wide agent / product questions.
 fn objective_answers(b: &Board) -> Vec<Value> {
-    // The user's answers and guidance: plain and product questions, plus
+    // Answers and guidance: plain and product questions, plus
     // round, approval and acceptance escalations answered with text.
     b.questions()
         .iter()
@@ -112,8 +101,25 @@ fn objective_answers(b: &Board) -> Vec<Value> {
                     _ => false,
                 }
         })
-        .map(|q| json!({"question_id": q.rec.id, "title": q.data.title, "answer": q.data.answer}))
+        .filter_map(answer_context)
         .collect()
+}
+
+fn answer_context(q: &accord_board::Question) -> Option<Value> {
+    let answer = accord_board::question_answer(q)?;
+    Some(json!({"question_id": q.rec.id, "title": q.data.title, "answer": answer}))
+}
+
+/// Refresh mutable guidance at launch and check-in, preserving the rest
+/// of the queued input and any pinned handoff.
+pub fn refresh_job_answers(b: &Board, job: &mut Job) {
+    let Some(slot) = job.input.as_mut().and_then(|v| v.get_mut("answers")) else {
+        return;
+    };
+    *slot = Value::Array(match job.kind {
+        JobKind::Implement | JobKind::Review => b.task_answers(&job.subject_id),
+        _ => objective_answers(b),
+    });
 }
 
 fn task_suffix(b: &Board, task_id: &str) -> String {
@@ -728,7 +734,7 @@ impl Wtx<'_, '_> {
                     let mut input = vec![
                         ("task", tref),
                         ("round", json!(t.data.review_cycles)),
-                        ("answers", json!(answers_for(b, &t.rec.id))),
+                        ("answers", json!(b.task_answers(&t.rec.id))),
                         ("review_challenges", json!(challenges_of(b, &t.rec.id))),
                     ];
                     if let Some(id) = &custom {
@@ -777,7 +783,7 @@ impl Wtx<'_, '_> {
                         ("task", tref),
                         ("commit", json!(t.data.candidate_commit)),
                         ("round", json!(t.data.review_cycles)),
-                        ("answers", json!(answers_for(b, &t.rec.id))),
+                        ("answers", json!(b.task_answers(&t.rec.id))),
                     ];
                     if let Some(id) = &custom {
                         input.push((crate::plan::PHASE_INPUT, json!(id)));
@@ -801,7 +807,7 @@ impl Wtx<'_, '_> {
                     });
                 }
                 TaskState::Approved if b.task_approved(t) && b.human_needed(phase) => {
-                    let subject = format!("{}:{}@{}", phase.id, t.rec.id, t.data.candidate_commit);
+                    let subject = Board::task_approval_subject(phase, t);
                     changed |=
                         self.ask_phase_approval(b, phase, &subject, vec![t.rec.id.clone()])?;
                 }
@@ -1065,22 +1071,13 @@ impl Wtx<'_, '_> {
         let Some(cc) = b.current_candidate() else {
             return Ok(Step::Wait);
         };
-        let mut lacking = Vec::new();
         let Some(inputs) = b.verification_key(cc) else {
             return Ok(Step::Wait);
         };
-        let mut needed = b.verification_receipt(cc).is_none();
-        for c in b.active_criteria() {
-            if b.evidence_for(&c.rec.id)
-                .iter()
-                .any(|e| b.evidence_current(e))
-            {
-                continue;
-            }
-            lacking.push(c.rec.id.clone());
-            needed |= c.data.required;
-        }
-        if !needed {
+        let criteria = b.verification_criteria(cc);
+        if b.verification_receipt(cc).is_some()
+            && !criteria.remaining.iter().any(|c| c.data.required)
+        {
             return Ok(Step::Wait);
         }
         let (_, od) = self.objective()?;
@@ -1099,16 +1096,7 @@ impl Wtx<'_, '_> {
             input: obj(vec![
                 ("candidate", to_value(&ref_of(&cc.rec))?),
                 ("commit", json!(cc.data.commit)),
-                ("criteria", json!(lacking)),
-                (
-                    "criterion_revisions",
-                    json!(
-                        b.active_criteria()
-                            .into_iter()
-                            .map(|c| (&c.rec.id, c.rec.rev))
-                            .collect::<std::collections::BTreeMap<_, _>>()
-                    ),
-                ),
+                ("criteria", json!(criteria.remaining_ids())),
                 (
                     "verification_handoff",
                     b.verification_handoff(phase, cc, &inputs),
@@ -1250,7 +1238,21 @@ impl Wtx<'_, '_> {
                         }
                     }
                 }
+                // Requeued work can keep its dedupe key after the plan or
+                // an upstream source changes. Never repin a running claim.
+                let refreshed = matches!(
+                    j.state,
+                    JobState::Queued | JobState::Cancelled | JobState::Succeeded
+                ) && b.refresh_task_handoff(&mut j);
                 match j.state {
+                    JobState::Queued if wt.input.get("answers").is_some() => {
+                        if let Some(input) = j.input.as_mut()
+                            && (refreshed || input.get("answers") != wt.input.get("answers"))
+                        {
+                            input["answers"] = wt.input["answers"].clone();
+                            self.tx.update_job(&j)?;
+                        }
+                    }
                     // A queued verify retry carries what is still lacking.
                     JobState::Queued
                         if j.kind == JobKind::Verify && j.input.as_ref() != Some(&wt.input) =>
@@ -1350,7 +1352,7 @@ impl Wtx<'_, '_> {
             _ => return Ok(false),
         };
         let now = self.now();
-        let job = Job {
+        let mut job = Job {
             id: ids::job_id(&wt.key),
             objective_id: self.obj_id.clone(),
             kind: wt.kind,
@@ -1370,6 +1372,11 @@ impl Wtx<'_, '_> {
             created_at: now,
             updated_at: now,
         };
+        if let Some(snapshot) = b.capture_task_handoff(&job)
+            && let Some(input) = job.input.as_mut()
+        {
+            input["task_handoff"] = snapshot;
+        }
         if self.tx.insert_job(&job)? {
             let p = crate::payload! {
                 "job_id": job.id,

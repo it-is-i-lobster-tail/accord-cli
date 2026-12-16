@@ -409,6 +409,10 @@ impl P {
             "Research brief ({} rev {})",
             br.rec.id, br.rec.rev
         ));
+        if jc.task_handoff.is_some() {
+            self.line(&br.data.summary);
+            return;
+        }
         self.line(format!("Summary: {}\n\n{}", br.data.summary, br.data.body));
         for s in &br.data.sources {
             self.line(format!("- source: {} {} {}", s.title, s.url, s.note));
@@ -482,9 +486,34 @@ impl P {
         if !self.want(HandoffItem::Answers) {
             return;
         }
+        if let Some(handoff) = &jc.task_handoff {
+            // Own ticket answers appear with their request, including the
+            // instructions for overriding a manager's interpretation.
+            let own: std::collections::HashSet<_> = handoff.live["tickets"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|t| t["id"].as_str())
+                .collect();
+            let mut answers = handoff.live["answers"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|a| !own.contains(a["question_id"].as_str().unwrap_or_default()))
+                .peekable();
+            if answers.peek().is_some() {
+                self.section("Current answers");
+            }
+            for entry in answers {
+                self.line(answer_guidance(
+                    entry["title"].as_str().unwrap_or_default(),
+                    &entry["answer"],
+                ));
+            }
+            return;
+        }
         let mut lines = Vec::new();
         for q in jc.board.questions() {
-            let Some(ans) = &q.data.answer else { continue };
             if q.state != accord_core::record::QuestionState::Answered {
                 continue;
             }
@@ -500,26 +529,15 @@ impl P {
             if !ok {
                 continue;
             }
-            let mut a = format!("- {}: {}", q.rec.id, q.data.title);
-            for o in &q.data.options {
-                if o.key == ans.option_key {
-                    let _ = write!(a, "\n  chosen option: {}", o.label);
-                    if !o.consequences.is_empty() {
-                        let _ = write!(a, " (consequences: {})", o.consequences);
-                    }
-                }
+            if let Some(answer) = accord_board::question_answer(q) {
+                lines.push(answer_guidance(&q.data.title, &answer));
             }
-            let t = ans.text.trim();
-            if !t.is_empty() {
-                let _ = write!(a, "\n  the user wrote: {t}");
-            }
-            lines.push(a);
         }
         if lines.is_empty() {
             return;
         }
-        self.section("Decisions made by the user");
-        self.line("These answers are binding requirements; follow them.");
+        self.section("Current answers");
+        self.line("Follow direct user decisions. Check each manager interpretation against its cited records.");
         for l in lines {
             self.line(l);
         }
@@ -544,15 +562,54 @@ impl P {
         }
     }
 
-    fn task_criteria(&mut self, jc: &JobContext<'_>, t: &accord_board::Task) {
-        let crits: Vec<(Record, Criterion)> = t
-            .data
-            .criteria
-            .iter()
-            .filter_map(|id| jc.board.criterion_by_id(id))
-            .map(|c| (c.rec.clone(), c.data.clone()))
+    fn task_context(&mut self, jc: &JobContext<'_>, t: &accord_board::Task) {
+        self.objective(jc);
+        if self.want(HandoffItem::Task) {
+            self.section("Task");
+            self.task_detail(t);
+        }
+        let Some(handoff) = &jc.task_handoff else {
+            // Older objectives may have no resolved phase to reconstruct.
+            let criteria: Vec<_> = t
+                .data
+                .criteria
+                .iter()
+                .filter_map(|id| jc.board.criterion_by_id(id))
+                .map(|c| (c.rec.clone(), c.data.clone()))
+                .collect();
+            self.criteria(&criteria);
+            if let Some(bl) = &jc.baseline {
+                self.sections("Design (approved baseline)", &jc.baseline_sections(bl));
+            }
+            return;
+        };
+        self.section("Captured task handoff");
+        self.line(tools::TASK_HANDOFF_GUIDANCE);
+        if handoff.legacy {
+            self.line("This legacy job has reconstructed references. Check the original task revision and commit.");
+        }
+        self.line(handoff.snapshot.to_string());
+        for change in &handoff.changes {
+            self.line(format!(
+                "Changed dependency: {change}. Revalidate before submitting."
+            ));
+        }
+        let criteria: Vec<_> = handoff.snapshot["criteria"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|v| serde_json::from_value::<accord_core::Ref>(v.clone()).ok())
+            .filter_map(|source| jc.resolve(&source).filter(|r| r.rev == source.rev))
+            .filter_map(|record| record.decode::<Criterion>().ok().map(|data| (record, data)))
             .collect();
-        self.criteria(&crits);
+        self.criteria(&criteria);
+        if self.want(HandoffItem::Design)
+            && handoff.snapshot["sections"]
+                .as_array()
+                .is_some_and(|sections| !sections.is_empty())
+        {
+            self.line("Read the approved design sections by id and rev from the captured handoff.");
+        }
     }
 
     fn workspace(&mut self, jc: &JobContext<'_>) {
@@ -573,6 +630,8 @@ impl P {
 
     fn extras(&mut self, jc: &JobContext<'_>) {
         if let Some(input) = &jc.job.input
+            && jc.task_handoff.is_none()
+            && !(jc.job.kind == JobKind::Verify && input.get("verification_handoff").is_some())
             && !input.is_null()
             && input.as_object().is_none_or(|m| !m.is_empty())
         {
@@ -692,7 +751,7 @@ impl P {
         let mut lines = Vec::new();
         for cr in jc.board.active_criteria() {
             for e in jc.board.evidence_for(&cr.rec.id) {
-                if e.data.candidate_id == c.rec.id {
+                if jc.board.evidence_current_for(e, c) {
                     lines.push(format!(
                         "- {}: {} ({})",
                         cr.rec.id, e.data.result, e.data.procedure
@@ -712,7 +771,6 @@ impl P {
     fn finish(mut self, jc: &JobContext<'_>) -> String {
         self.handoff_extras(jc);
         self.typed_inputs(jc);
-        self.interface_outcomes(jc);
         self.declared_outputs(jc);
         self.workspace(jc);
         self.extras(jc);
@@ -721,8 +779,7 @@ impl P {
 }
 
 impl P {
-    /// The phase's resolved inputs: one section per source phase and the
-    /// whole as one JSON object `inputs` (what `accord_checkin` returns).
+    /// Resolve once for both the typed fields and the interface links.
     fn typed_inputs(&mut self, jc: &JobContext<'_>) {
         let Some(phase) = jc.extras.phase.as_ref() else {
             return;
@@ -730,19 +787,36 @@ impl P {
         if jc.job.kind == JobKind::Supply {
             return;
         }
-        let inputs = jc
-            .board
-            .job_inputs(Some(phase), crate::planned::is_checker(jc.job.kind));
+        let resolved;
+        let inputs = if let Some(task) = &jc.task_handoff {
+            &task.inputs
+        } else {
+            resolved = jc
+                .board
+                .job_inputs(Some(phase), crate::planned::is_checker(jc.job.kind));
+            &resolved
+        };
+        self.input_summary(jc, inputs);
+        if jc.job.kind != JobKind::Consult {
+            self.interface_outcomes(jc, inputs);
+        }
+    }
+
+    fn input_summary(&mut self, jc: &JobContext<'_>, inputs: &accord_board::Inputs) {
         let empty = inputs.value.as_object().is_none_or(|m| m.is_empty());
         if empty && inputs.notes.is_empty() {
             return;
         }
         self.section("Inputs");
-        self.line(
-            "What earlier phases published for you (`<phase>` is everything a phase published, \
-             `<phase>.<field>` one field). Missing optional values are omitted. `accord_checkin` returns the same \
-             object as `inputs`, re-read at each call, so values that arrive later show up there.",
-        );
+        if jc.task_handoff.is_some() {
+            self.line("Selected inputs are in accord_checkin. This preview only includes short scalar values. Read document bodies there.");
+        } else {
+            self.line(
+                "What earlier phases published for you (`<phase>` is everything a phase published, \
+                 `<phase>.<field>` one field). Missing optional values are omitted. `accord_checkin` returns the same \
+                 object as `inputs`, re-read at each call, so values that arrive later show up there.",
+            );
+        }
         if let Some(m) = inputs.value.as_object() {
             for (id, v) in m {
                 let keys: Vec<&str> = v
@@ -756,7 +830,7 @@ impl P {
                     .is_some_and(|p| p.is_document())
                 {
                     self.line(format!(
-                        "- Document of phase {id}: see `inputs.{id}` below."
+                        "- Document of phase {id}: see `inputs.{id}` in accord_checkin."
                     ));
                 } else if keys.is_empty() {
                     self.line(format!("- {id}"));
@@ -768,24 +842,28 @@ impl P {
         for n in &inputs.notes {
             self.line(format!("- note: {n}"));
         }
-        let s = serde_json::to_string_pretty(&serde_json::json!({ "inputs": inputs.value }))
-            .unwrap_or_default();
+        let preview;
+        let value = if jc.task_handoff.is_some() {
+            preview = task_preview(&inputs.value);
+            &preview
+        } else {
+            &inputs.value
+        };
+        let s =
+            serde_json::to_string_pretty(&std::collections::BTreeMap::from([("inputs", value)]))
+                .unwrap_or_default();
         self.line(format!("\n```json\n{s}\n```"));
     }
 
     /// What became of this phase's interface requests.
-    fn interface_outcomes(&mut self, jc: &JobContext<'_>) {
+    fn interface_outcomes(&mut self, jc: &JobContext<'_>, inputs: &accord_board::Inputs) {
         let Some(phase) = jc.extras.phase.as_ref() else {
             return;
         };
-        if jc.job.kind == JobKind::Supply {
-            return;
-        }
         let Some(plan) = jc.board.plan() else {
             return;
         };
         let checker = crate::planned::is_checker(jc.job.kind);
-        let inputs = jc.board.job_inputs(Some(phase), checker);
         let mut lines = Vec::new();
         for (q, a) in jc.board.interface_asks() {
             if !a.for_role(&phase.id, checker) {
@@ -884,6 +962,60 @@ impl P {
         let spec = serde_json::to_string_pretty(&phase.outputs.declared).unwrap_or_default();
         self.line(format!("```json\n{spec}\n```"));
     }
+}
+
+/// Keep the launch preview small without truncating a typed value or
+/// copying a document. The full selected fields remain in accord_checkin.
+fn task_preview(inputs: &serde_json::Value) -> serde_json::Value {
+    let mut preview = serde_json::json!({});
+    for (phase, fields) in inputs.as_object().into_iter().flatten() {
+        for (name, value) in fields.as_object().into_iter().flatten() {
+            if name != "body"
+                && (value.is_boolean()
+                    || value.is_number()
+                    || value.as_str().is_some_and(|text| text.len() <= 256))
+            {
+                preview[phase][name] = value.clone();
+            }
+        }
+    }
+    preview
+}
+
+fn answer_guidance(title: &str, answer: &serde_json::Value) -> String {
+    let field = |name: &str| answer[name].as_str().unwrap_or_default();
+    let mut line = format!(
+        "- {}@{} — {title}",
+        field("question_id"),
+        answer["question_rev"]
+    );
+    if field("answered_by") == "manager" {
+        let _ = write!(
+            line,
+            "\n  Manager interpretation using {}. Cited records {}",
+            field("ability"),
+            answer["based_on"]
+        );
+    } else if answer["overrode_manager"] == true {
+        line.push_str("\n  User decision replacing the manager's answer.");
+    } else {
+        line.push_str("\n  User decision.");
+    }
+    if !field("option_key").is_empty() {
+        let _ = write!(
+            line,
+            "\n  Chosen option {} ({})",
+            field("option_key"),
+            field("option_label")
+        );
+        if !field("consequences").is_empty() {
+            let _ = write!(line, " — {}", field("consequences"));
+        }
+    }
+    if !field("text").trim().is_empty() {
+        let _ = write!(line, "\n  {}", field("text").trim());
+    }
+    line
 }
 
 fn approvals_for<'b>(jc: &'b JobContext<'_>, id: &str) -> Vec<&'b ApprovalData> {
@@ -1124,15 +1256,7 @@ fn implement(jc: &JobContext<'_>) -> String {
         tools::ASK_QUESTION.name,
         tools::BLOCK_TASK.name
     ));
-    b.objective(jc);
-    if b.want(HandoffItem::Task) {
-        b.section("Task");
-        b.task_detail(t);
-    }
-    b.task_criteria(jc, t);
-    if let Some(bl) = &jc.baseline {
-        b.sections("Design (approved baseline)", &jc.baseline_sections(bl));
-    }
+    b.task_context(jc, t);
     if !jc.ws.conflicts.is_empty() {
         b.section("Merge conflicts");
         for c in &jc.ws.conflicts {
@@ -1200,15 +1324,7 @@ fn review(jc: &JobContext<'_>) -> String {
         t.rec.rev,
         tools::SUBMIT_VERDICT.name
     ));
-    b.objective(jc);
-    if b.want(HandoffItem::Task) {
-        b.section("Task");
-        b.task_detail(t);
-    }
-    b.task_criteria(jc, t);
-    if let Some(bl) = &jc.baseline {
-        b.sections("Design (approved baseline)", &jc.baseline_sections(bl));
-    }
+    b.task_context(jc, t);
     if b.want(HandoffItem::Diff) {
         b.section("Change under review");
         b.line(format!(
@@ -1297,16 +1413,11 @@ fn verify(jc: &JobContext<'_>) -> String {
         return String::new();
     };
     b.task(&format!(
-        "Verify candidate {} (commit {}), checked out in the working directory, against the acceptance criteria by \
-         actually exercising it (build, run, test end to end as each criterion's check level demands). Call `{}` once \
-         per criterion you verified, using its exact ID, with a repeatable procedure and the observed result. For command-line checks include the actual command and observed exit_code when known. A \
-         criterion you could not verify gets no evidence; explain why in your summary. Do not fix code; report each \
-         failure as a finding with `{}` naming the criterion IDs (blocking for required criteria). Then call `{}`.",
+        "Verify candidate {} (commit {}) in the working directory. Build, run and test end to end as each criterion's check level demands. \
+         For command-line checks include the actual command and observed exit_code when known. Do not fix code. {}",
         c.rec.id,
         c.data.commit,
-        tools::RECORD_EVIDENCE.name,
-        tools::REPORT_FINDING.name,
-        tools::COMPLETE_VERIFICATION.name
+        tools::verification_guidance(!jc.extras.questions_forbidden)
     ));
     if let Some(handoff) = jc
         .job
@@ -1319,7 +1430,13 @@ fn verify(jc: &JobContext<'_>) -> String {
         b.line(handoff.to_string());
     }
     b.objective(jc);
-    b.criteria(&jc.active_criteria());
+    let criteria = jc.board.verification_criteria(c);
+    let remaining: Vec<_> = criteria
+        .remaining
+        .iter()
+        .map(|cr| (cr.rec.clone(), cr.data.clone()))
+        .collect();
+    b.criteria(&remaining);
     b.section("Candidate");
     b.line(format!(
         "ID: {}\nCommit: {}\nBranch: {}",
@@ -1328,26 +1445,16 @@ fn verify(jc: &JobContext<'_>) -> String {
     if !c.data.build_command.is_empty() {
         b.line(format!("Build command: {}", c.data.build_command));
     }
-    // A retried verification only needs to cover what an earlier attempt
-    // of this job did not record (evidence is immutable and stays).
-    let done: Vec<&str> = jc
-        .board
-        .active_criteria()
-        .into_iter()
-        .filter(|cr| {
-            jc.board.evidence_for(&cr.rec.id).iter().any(|e| {
-                e.data.candidate_id == c.rec.id
-                    && e.data.candidate_commit == c.data.commit
-                    && e.data.criterion.rev == cr.rec.rev
-            })
-        })
+    let done: Vec<&str> = criteria
+        .verified
+        .iter()
         .map(|cr| cr.rec.id.as_str())
         .collect();
     if !done.is_empty() {
         b.section("Already verified");
         b.line(format!(
-            "An earlier run of this job already recorded current evidence on this candidate for {}. \
-             Verify only the remaining criteria (job.input.criteria in `accord_checkin`); do not record those again.",
+            "Current evidence covers {}. The handoff snapshot includes all criteria. \
+             Verify only the remaining IDs in `accord_checkin` job.input.criteria.",
             done.join(", ")
         ));
     }
@@ -1579,4 +1686,45 @@ fn select(jc: &JobContext<'_>) -> String {
         b.line(jc.extras.instructions.trim());
     }
     b.finish(jc)
+}
+
+#[cfg(test)]
+mod answer_tests {
+    use super::answer_guidance;
+    use serde_json::json;
+
+    #[test]
+    fn answer_guidance_attributes_current_choice_to_its_source() {
+        let mut answer = json!({
+            "question_id":"q_separator", "question_rev":2, "answered_by":"manager",
+            "ability":"answer_from_record", "based_on":["cr_export", "plan:implement"],
+            "option_key":"tab", "option_label":"Tab", "consequences":"Use TSV"
+        });
+        let manager = answer_guidance("Separator?", &answer);
+        for expected in [
+            "q_separator@2",
+            "Manager interpretation",
+            "answer_from_record",
+            "cr_export",
+            "plan:implement",
+            "tab (Tab)",
+            "Use TSV",
+        ] {
+            assert!(manager.contains(expected), "{manager}");
+        }
+        assert!(!manager.contains("User decision"));
+        answer = json!({
+            "question_id":"q_separator", "question_rev":3, "answered_by":"user",
+            "overrode_manager":true, "text":"Use a comma"
+        });
+        let override_text = answer_guidance("Separator?", &answer);
+        assert!(override_text.contains("q_separator@3"));
+        assert!(override_text.contains("User decision replacing the manager"));
+        assert!(override_text.contains("Use a comma"));
+        assert!(!override_text.contains("TSV"));
+        answer["overrode_manager"] = json!(false);
+        let direct = answer_guidance("Separator?", &answer);
+        assert!(direct.contains("User decision."));
+        assert!(!direct.contains("manager"));
+    }
 }

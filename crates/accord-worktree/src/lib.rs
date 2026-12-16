@@ -97,6 +97,14 @@ fn git<S: AsRef<str>>(dir: &Path, args: &[S]) -> Result<String> {
 }
 
 fn git_raw<S: AsRef<str>>(dir: &Path, args: &[S]) -> Result<String> {
+    git_with_input(dir, args, None)
+}
+
+fn git_with_input<S: AsRef<str>>(dir: &Path, args: &[S], input: Option<&[u8]>) -> Result<String> {
+    Ok(String::from_utf8_lossy(&git_bytes(dir, args, input)?).into_owned())
+}
+
+fn git_bytes<S: AsRef<str>>(dir: &Path, args: &[S], input: Option<&[u8]>) -> Result<Vec<u8>> {
     let args: Vec<String> = args.iter().map(|a| a.as_ref().to_string()).collect();
     let mut cmd = Command::new("git");
     for k in [
@@ -117,7 +125,7 @@ fn git_raw<S: AsRef<str>>(dir: &Path, args: &[S]) -> Result<String> {
         .envs(GIT_ENV.iter().copied())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    Ok(String::from_utf8_lossy(&git_output(cmd, args, None)?).into_owned())
+    git_output(cmd, args, input)
 }
 
 fn git_output(mut cmd: Command, args: Vec<String>, input: Option<&[u8]>) -> Result<Vec<u8>> {
@@ -159,9 +167,11 @@ fn git_output(mut cmd: Command, args: Vec<String>, input: Option<&[u8]>) -> Resu
                 }
             }
         };
-        let stdout = out_reader.map(join_reader).unwrap_or_default();
-        let stderr =
-            String::from_utf8_lossy(&err_reader.map(join_reader).unwrap_or_default()).into_owned();
+        // Backup commands redirect stdout to a file. A piped stream that
+        // failed to read must still propagate the error to its caller.
+        let stdout = out_reader.map(join_reader).transpose()?.unwrap_or_default();
+        let stderr = err_reader.map(join_reader).transpose()?.unwrap_or_default();
+        let stderr = String::from_utf8_lossy(&stderr).into_owned();
         if let Some(w) = writer {
             let result = w
                 .join()
@@ -186,16 +196,18 @@ fn git_output(mut cmd: Command, args: Vec<String>, input: Option<&[u8]>) -> Resu
     })
 }
 
-fn spawn_reader<R: Read + Send + 'static>(mut r: R) -> thread::JoinHandle<Vec<u8>> {
+fn spawn_reader<R: Read + Send + 'static>(mut r: R) -> thread::JoinHandle<io::Result<Vec<u8>>> {
     thread::spawn(move || {
         let mut buf = Vec::new();
-        let _ = r.read_to_end(&mut buf);
-        buf
+        r.read_to_end(&mut buf)?;
+        Ok(buf)
     })
 }
 
-fn join_reader(h: thread::JoinHandle<Vec<u8>>) -> Vec<u8> {
-    h.join().unwrap_or_default()
+fn join_reader(h: thread::JoinHandle<io::Result<Vec<u8>>>) -> Result<Vec<u8>> {
+    h.join()
+        .map_err(|_| Error::Invalid("Git output reader panicked".into()))?
+        .map_err(io_err("read Git output"))
 }
 
 fn exit_code(e: &Error) -> Option<i32> {
@@ -284,6 +296,7 @@ struct WtInfo {
     branch: String, // refs/heads/... or ""
     detached: bool,
     prunable: bool,
+    locked: bool,
 }
 
 /// The user's repository (its top-level working directory, canonical).
@@ -341,9 +354,9 @@ impl Repo {
     }
 
     fn worktrees(&self) -> Result<Vec<WtInfo>> {
-        let out = git_raw(&self.path, &["worktree", "list", "--porcelain"])?;
+        let out = git_raw(&self.path, &["worktree", "list", "--porcelain", "-z"])?;
         let mut list: Vec<WtInfo> = Vec::new();
-        for line in out.lines() {
+        for line in out.split('\0') {
             let (key, val) = line.split_once(' ').unwrap_or((line, ""));
             if key == "worktree" {
                 list.push(WtInfo {
@@ -358,26 +371,69 @@ impl Repo {
                 "branch" => cur.branch = val.to_string(),
                 "detached" => cur.detached = true,
                 "prunable" => cur.prunable = true,
+                "locked" => cur.locked = true,
                 _ => {}
             }
         }
         Ok(list)
     }
 
-    /// The registered worktree at `dir` (canonical), if any.
-    fn find_worktree(&self, dir: &Path) -> Result<Option<WtInfo>> {
-        Ok(self.worktrees()?.into_iter().find(|w| {
-            canonical(Path::new(&w.path))
-                .map(|p| p == dir)
-                .unwrap_or(false)
-        }))
+    /// Only forget a missing checkout when Git identifies this exact
+    /// registration as stale. Other worktrees may be temporarily offline.
+    fn live_worktree(&self, dir: &Path, branch: Option<&str>) -> Result<Option<WtInfo>> {
+        let mut matches = self
+            .worktrees()?
+            .into_iter()
+            .filter(|w| Path::new(&w.path) == dir);
+        let Some(w) = matches.next() else {
+            return Ok(None);
+        };
+        let repair = |reason: &str| {
+            Error::Invalid(format!(
+                "check or repair worktree {}: {reason}",
+                dir.display()
+            ))
+        };
+        if matches.next().is_some() {
+            return Err(repair("multiple registrations at the same path"));
+        }
+        if w.locked {
+            return Err(repair("registration is locked"));
+        }
+        let expected = match branch {
+            Some(name) => w.branch.strip_prefix("refs/heads/") == Some(name),
+            None => w.detached || w.branch.starts_with("refs/heads/accord/"),
+        };
+        if !expected {
+            return Err(repair(&format!("unexpected branch {:?}", w.branch)));
+        }
+        match dir.symlink_metadata() {
+            Ok(_) => {
+                if w.prunable {
+                    return Err(repair("stale registration at an occupied path"));
+                }
+                accord_core::trust::check_worktree_registration(&self.path, dir)
+                    .map_err(|e| repair(&e.to_string()))?;
+                Ok(Some(w))
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                if !w.prunable {
+                    return Err(repair("cannot confirm stale registration"));
+                }
+                git(&self.path, &["worktree", "remove", "--", path_str(dir)?])
+                    .map_err(|e| repair(&e.to_string()))?;
+                Ok(None)
+            }
+            Err(e) => Err(io_err(format!("inspect {}", dir.display()))(e)),
+        }
     }
 
-    /// Canonicalizes `dir`, refuses the main checkout, prunes stale
-    /// registrations, and returns the registered worktree at `dir` if live.
-    fn prepare_dir(&self, dir: &Path) -> Result<(PathBuf, Option<WtInfo>)> {
-        if dir.as_os_str().is_empty() {
-            return Err(Error::Invalid("empty dir".into()));
+    fn checkout_path(&self, dir: &Path) -> Result<PathBuf> {
+        if dir.as_os_str().is_empty() || dir.is_symlink() {
+            return Err(Error::Invalid(format!(
+                "invalid worktree path: {}",
+                dir.display()
+            )));
         }
         let cdir = canonical(dir)?;
         if cdir == self.path {
@@ -385,15 +441,12 @@ impl Repo {
                 "refusing to use the main checkout as a worktree".into(),
             ));
         }
-        let mut wt = self.find_worktree(&cdir)?;
-        if wt
-            .as_ref()
-            .is_some_and(|w| w.prunable || !cdir.join(".git").exists())
-        {
-            // Registered but its directory is gone: forget it.
-            git(&self.path, &["worktree", "prune"])?;
-            wt = None;
-        }
+        Ok(cdir)
+    }
+
+    fn prepare_dir(&self, dir: &Path, branch: Option<&str>) -> Result<(PathBuf, Option<WtInfo>)> {
+        let cdir = self.checkout_path(dir)?;
+        let wt = self.live_worktree(&cdir, branch)?;
         if wt.is_none() {
             ensure_absent_or_empty(&cdir)?;
             if let Some(parent) = cdir.parent() {
@@ -429,16 +482,9 @@ impl Repo {
         check_branch(branch)?;
         let lock = self.lock();
         let _g = lock.guard();
-        let (cdir, wt) = self.prepare_dir(dir.as_ref())?;
+        let (cdir, wt) = self.prepare_dir(dir.as_ref(), Some(branch))?;
         let cdir_s = path_str(&cdir)?;
-        if let Some(w) = wt {
-            if w.branch != format!("refs/heads/{branch}") {
-                return Err(Error::Invalid(format!(
-                    "{} has {:?} checked out, want branch {branch}",
-                    cdir.display(),
-                    w.branch
-                )));
-            }
+        if wt.is_some() {
             return Ok(());
         }
         if self.branch_exists(branch)? {
@@ -455,21 +501,18 @@ impl Repo {
 
     /// Creates a detached worktree at `dir` checked out at `commit` (for
     /// review / verification). One already at the same commit is left
-    /// as-is; at a different commit (or on a branch) it is recreated.
+    /// as-is. At a different commit or on an Accord branch it is recreated.
     pub fn ensure_detached(&self, dir: impl AsRef<Path>, commit: &str) -> Result<()> {
         let lock = self.lock();
         let _g = lock.guard();
         let full = resolve_commit(&self.path, "commit", commit)?;
-        let (cdir, wt) = self.prepare_dir(dir.as_ref())?;
+        let (cdir, wt) = self.prepare_dir(dir.as_ref(), None)?;
         let cdir_s = path_str(&cdir)?;
         if let Some(w) = wt {
             if w.detached && w.head == full {
                 return Ok(());
             }
-            git(
-                &self.path,
-                &["worktree", "remove", "--force", "--force", cdir_s],
-            )?;
+            git(&self.path, &["worktree", "remove", "--force", "--", cdir_s])?;
         }
         git(&self.path, &["worktree", "add", "--detach", cdir_s, &full])?;
         Ok(())
@@ -488,7 +531,7 @@ impl Repo {
         let lock = self.lock();
         let _g = lock.guard();
         let base = resolve_commit(&self.path, "base commit", base_commit)?;
-        let (cdir, wt) = self.prepare_dir(dir.as_ref())?;
+        let (cdir, wt) = self.prepare_dir(dir.as_ref(), Some(branch))?;
         // Rebuilding an integration normally discards its working files.
         // Protect the first rebuild after offline recovery and retain the
         // reconciled commit even if the integration branch is then reset.
@@ -526,32 +569,19 @@ impl Repo {
         Ok(())
     }
 
-    /// Removes the worktree at `dir` (discarding its uncommitted changes;
-    /// its branch is kept). Removing a worktree that does not exist is a
-    /// no-op.
+    /// Removes a detached or Accord-branch worktree at `dir`, discarding
+    /// its uncommitted changes and keeping its branch. An absent checkout
+    /// with no registration is a no-op.
     pub fn remove(&self, dir: impl AsRef<Path>) -> Result<()> {
         let lock = self.lock();
         let _g = lock.guard();
-        let cdir = canonical(dir.as_ref())?;
-        if cdir == self.path {
-            return Err(Error::Invalid(
-                "refusing to remove the main checkout".into(),
-            ));
-        }
-        let Some(_) = self.find_worktree(&cdir)? else {
-            if cdir.exists() {
-                ensure_absent_or_empty(&cdir)?;
-                std::fs::remove_dir(&cdir).map_err(io_err(format!("remove {}", cdir.display())))?;
-            }
-            return Ok(());
-        };
-        if !cdir.exists() {
-            git(&self.path, &["worktree", "prune"])?;
-            return Ok(());
+        let cdir = self.checkout_path(dir.as_ref())?;
+        if self.live_worktree(&cdir, None)?.is_none() {
+            return ensure_absent_or_empty(&cdir);
         }
         git(
             &self.path,
-            &["worktree", "remove", "--force", "--force", path_str(&cdir)?],
+            &["worktree", "remove", "--force", "--", path_str(&cdir)?],
         )?;
         Ok(())
     }
@@ -800,6 +830,30 @@ pub fn diff_stat(repo_dir: impl AsRef<Path>, base: &str, head: &str) -> Result<S
     )
 }
 
+/// Resolve a batch of commit references in one Git process. Each result
+/// corresponds to one input, including duplicates and missing objects.
+pub fn commits_exist(repo_dir: impl AsRef<Path>, commits: &[String]) -> Result<Vec<bool>> {
+    if commits.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut input = String::new();
+    for commit in commits {
+        check_ref("commit", commit)?;
+        input.push_str(commit);
+        input.push_str("^{commit}\n");
+    }
+    let out = git_with_input(
+        repo_dir.as_ref(),
+        &["cat-file", "--batch-check=%(objecttype)"],
+        Some(input.as_bytes()),
+    )?;
+    let found: Vec<_> = out.lines().map(|line| line == "commit").collect();
+    if found.len() != commits.len() {
+        return Err(Error::Invalid("incomplete Git commit lookup".into()));
+    }
+    Ok(found)
+}
+
 /// Whether `commit` names a commit of the repository at `repo_dir`. An
 /// argument that is not a valid revision is simply absent.
 pub fn commit_exists(repo_dir: impl AsRef<Path>, commit: &str) -> Result<bool> {
@@ -814,25 +868,51 @@ pub fn commit_exists(repo_dir: impl AsRef<Path>, commit: &str) -> Result<bool> {
     }
 }
 
-/// The paths changed between `base` and `head` (`git diff --name-only`).
+/// Paths changed between `base` and `head`. If a name is not UTF-8 the list
+/// cannot be represented faithfully in JSON and is unavailable.
 pub fn changed_files(repo_dir: impl AsRef<Path>, base: &str, head: &str) -> Result<Vec<String>> {
     check_ref("ref", base)?;
     check_ref("ref", head)?;
-    let out = git(
+    let out = git_bytes(
         repo_dir.as_ref(),
-        &["diff", "--name-only", "--no-color", base, head, "--"],
+        &["diff", "--name-only", "-z", "--no-color", base, head, "--"],
+        None,
     )?;
-    Ok(out
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .map(str::to_owned)
-        .collect())
+    changed_paths(&out)
+}
+
+fn changed_paths(out: &[u8]) -> Result<Vec<String>> {
+    if !out.is_empty() && !out.ends_with(&[0]) {
+        return Err(Error::Invalid("incomplete Git path list".into()));
+    }
+    let paths = std::str::from_utf8(out)
+        .map_err(|_| Error::Invalid("a changed path is not valid UTF-8".into()))?;
+    Ok(paths.split_terminator('\0').map(str::to_owned).collect())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn changed_paths_reject_unrepresentable_names() {
+        assert!(changed_paths(b"valid\0invalid\xff\0").is_err());
+        assert!(changed_paths(b"valid\0truncated").is_err());
+    }
+
+    #[test]
+    fn unreadable_git_output_is_not_an_empty_diff() {
+        struct Unreadable;
+        impl Read for Unreadable {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                Err(io::Error::other("broken pipe"))
+            }
+        }
+        assert!(matches!(
+            join_reader(spawn_reader(Unreadable)),
+            Err(Error::Io { .. })
+        ));
+    }
 
     #[test]
     fn clean_and_canonical() {

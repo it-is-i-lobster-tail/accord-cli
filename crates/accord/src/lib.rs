@@ -29,7 +29,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use accord_core::config;
 use accord_core::service::base64;
-use accord_mcp::{Client, ToolError, codes};
+use accord_mcp::{Client, ToolError, Upstream, codes};
 use clap::{Parser, Subcommand};
 use serde_json::{Value, json};
 
@@ -114,6 +114,16 @@ pub enum UiSetting {
     Port { port: std::num::NonZeroU16 },
 }
 
+// Parse the flag and environment through the same path, before autostart
+// or any credential lookup. Only omission selects the owner credential.
+fn explicit_token(value: &str) -> std::result::Result<String, &'static str> {
+    let token = value.trim();
+    if token.is_empty() {
+        return Err("--token or ACCORD_TOKEN must not be blank");
+    }
+    Ok(token.to_owned())
+}
+
 /// Command-line interface.
 #[derive(Debug, Parser)]
 #[command(
@@ -126,7 +136,7 @@ pub struct Cli {
     /// Data directory (default: $ACCORD_HOME or the platform default).
     #[arg(long, global = true, env = "ACCORD_HOME", value_name = "DIR")]
     pub home: Option<PathBuf>,
-    /// MCP endpoint URL (default: from <data>/endpoint.json).
+    /// MCP URL. Overrides must match <data>/endpoint.json unless supplying a token.
     #[arg(long, global = true, value_name = "URL")]
     pub url: Option<String>,
     /// Bearer token (default: <data>/user.token).
@@ -135,6 +145,7 @@ pub struct Cli {
         global = true,
         env = "ACCORD_TOKEN",
         hide_env_values = true,
+        value_parser = explicit_token,
         value_name = "TOKEN"
     )]
     pub token: Option<String>,
@@ -809,6 +820,55 @@ struct App {
     io: Io,
 }
 
+/// Resolve afresh on each bridge request. Only an explicit credential can
+/// be paired with a manually selected endpoint without proof of identity.
+fn upstream(home: &Path, url: Option<&str>, token: Option<&str>) -> Result<Upstream, ToolError> {
+    if let Some(url) = url {
+        accord_mcp::check_local_url(url)?;
+        if let Some(token) = token {
+            return Ok(Upstream {
+                url: url.to_owned(),
+                token: Some(token.to_owned()),
+                instance_key: None,
+            });
+        }
+    }
+    let unavailable = |message: &str| ToolError::new(codes::UNAVAILABLE, message);
+    let ep = config::read_endpoint(home).map_err(|e| {
+        if url.is_some() {
+            unavailable("cannot verify --url for this home. Start accordd or supply an explicit client token")
+        } else {
+            unavailable(&format!("accordd is not running or endpoint.json is unreadable: {}", e.message))
+        }
+    })?;
+    if url.is_some_and(|url| url != ep.url) {
+        return Err(unavailable(
+            "--url differs from this home's endpoint. Omit --url or supply an explicit client token",
+        ));
+    }
+    accord_mcp::check_local_url(&ep.url)?;
+    let instance_key = Some(ep.instance_key).filter(|key| !key.trim().is_empty());
+    let token = match token {
+        Some(token) => token.to_owned(),
+        None if instance_key.is_none() => {
+            return Err(unavailable(
+                "endpoint.json has no instance key. Upgrade and restart accordd or supply an explicit client token",
+            ));
+        }
+        None => config::read_user_token(home).map_err(|e| {
+            unavailable(&format!(
+                "no user token: {}. Pass --token or set ACCORD_TOKEN",
+                e.message
+            ))
+        })?,
+    };
+    Ok(Upstream {
+        url: ep.url,
+        token: Some(token),
+        instance_key,
+    })
+}
+
 impl App {
     fn finish(&mut self, res: Result<()>) -> i32 {
         let token_file = config::user_token_file(&self.data_dir());
@@ -885,36 +945,12 @@ impl App {
         }
     }
 
-    /// The service URL, token and (from `endpoint.json`) instance key.
-    fn endpoint(&self) -> Result<(String, Option<String>, Option<String>)> {
-        let home = self.data_dir();
-        let (url, key) = match &self.cli.url {
-            Some(u) => (u.clone(), None),
-            None => match config::read_endpoint(&home) {
-                Ok(ep) => (ep.url, Some(ep.instance_key).filter(|k| !k.is_empty())),
-                Err(e) if e.code == accord_core::Code::NotFound => {
-                    return Err(CliError::NotRunning(format!(
-                        "no {}",
-                        config::endpoint_file(&home).display()
-                    )));
-                }
-                Err(e) => return Err(CliError::Other(e.message)),
-            },
-        };
-        let token = match &self.cli.token {
-            Some(t) if !t.trim().is_empty() => Some(t.trim().to_owned()),
-            _ => match config::read_user_token(&home) {
-                Ok(t) => Some(t),
-                Err(e) if e.code == accord_core::Code::NotFound => {
-                    return Err(CliError::Other(format!(
-                        "no user token at {} (accordd creates it on first start); pass --token or set ACCORD_TOKEN",
-                        config::user_token_file(&home).display()
-                    )));
-                }
-                Err(e) => return Err(CliError::Other(e.message)),
-            },
-        };
-        Ok((url, token, key))
+    fn endpoint(&self) -> Result<Upstream> {
+        Ok(upstream(
+            &self.data_dir(),
+            self.cli.url.as_deref(),
+            self.cli.token.as_deref(),
+        )?)
     }
 
     async fn call(&self, tool: &str, args: Value) -> Result<Value> {
@@ -924,7 +960,11 @@ impl App {
     }
 
     async fn call_existing(&self, tool: &str, args: Value) -> Result<Value> {
-        let (url, token, key) = self.endpoint()?;
+        let Upstream {
+            url,
+            token,
+            instance_key: key,
+        } = self.endpoint()?;
         // Never send the token to whatever now listens on a stale URL.
         if let Some(key) = &key {
             accord_mcp::verify_instance(&url, key).await?;
@@ -1502,35 +1542,9 @@ impl App {
         autostart::ensure(&self.cli, &self.data_dir()).await?;
         let home = self.data_dir();
         let url = self.cli.url.clone();
-        let token = self.cli.token.clone().filter(|t| !t.trim().is_empty());
-        let resolve: accord_mcp::EndpointResolver = Arc::new(move || {
-            let (u, key) = match &url {
-                Some(u) => (u.clone(), None),
-                None => {
-                    let ep = config::read_endpoint(&home).map_err(|e| {
-                        ToolError::new(
-                            codes::UNAVAILABLE,
-                            format!("accordd is not running ({}). {START_HINT}", e.message),
-                        )
-                    })?;
-                    (ep.url, Some(ep.instance_key).filter(|k| !k.is_empty()))
-                }
-            };
-            let t = match &token {
-                Some(t) => Some(t.clone()),
-                None => Some(config::read_user_token(&home).map_err(|e| {
-                    ToolError::new(
-                        codes::UNAVAILABLE,
-                        format!("no user token ({}). {START_HINT}", e.message),
-                    )
-                })?),
-            };
-            Ok(accord_mcp::Upstream {
-                url: u,
-                token: t,
-                instance_key: key,
-            })
-        });
+        let token = self.cli.token.clone();
+        let resolve: accord_mcp::EndpointResolver =
+            Arc::new(move || upstream(&home, url.as_deref(), token.as_deref()));
         accord_mcp::run_stdio_bridge_resolving(resolve, tokio::io::stdin(), tokio::io::stdout())
             .await
             .map_err(|e| CliError::Other(e.to_string()))

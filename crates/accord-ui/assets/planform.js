@@ -230,7 +230,7 @@ function kindCard(name, def, ctx) {
 }
 
 const PHASE_KEYS = new Set(['id', 'kind', 'agent', 'optional', 'handoff', 'inputs', 'outputs', 'tools', 'skills', 'talk_to', 'questions', 'check', 'human', 'max_correction_rounds', 'on_no_accord', 'max_interface_requests']);
-const CHECK_KEYS = new Set(['agent', 'max_rounds', 'on_no_accord', 'independent_provider', 'tools']);
+const CHECK_KEYS = new Set(['agent', 'max_rounds', 'on_no_accord', 'independent_provider', 'tools', 'handoff', 'inputs']);
 
 /** A collapsible group of a phase card; its open state survives re-renders. */
 function group(ctx, key, title, summary, prefixes, render) {
@@ -355,8 +355,9 @@ function phaseCard(phase, i, ctx, env) {
     checkBody,
     extra.length ? yamlNote(`Also set in YAML: ${extra.join(', ')}.`) : null,
     h('div', { class: 'pgroups' },
-      group(ctx, gkey('data'), 'Data', dataSummary(phase), [`${base}.outputs`, `${base}.inputs`, `${base}.handoff`], () => h('div', { class: 'group-body' },
-        outputsBlock(phase, i, ctx, env), inputsBlock(phase, i, ctx, env))),
+      group(ctx, gkey('data'), 'Data', dataSummary(phase), [`${base}.outputs`, `${base}.inputs`, `${base}.handoff`, `${base}.check.inputs`, `${base}.check.handoff`], () => h('div', { class: 'group-body' },
+        outputsBlock(phase, i, ctx, env), inputsBlock(phase, i, ctx, env),
+        check ? inputsBlock(phase, i, ctx, env, true) : null)),
       group(ctx, gkey('comms'), 'Communication', commsSummary(phase), [`${base}.talk_to`, `${base}.questions`, `${base}.max_interface_requests`, `${base}.on_no_accord`, `${base}.check.on_no_accord`], () => communicationGroup(phase, i, ctx, env)),
       group(ctx, gkey('human'), 'When I am needed', humanSummary(phase), [`${base}.human`], () => humanGroup(phase, i, ctx))));
 }

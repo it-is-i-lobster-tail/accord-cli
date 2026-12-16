@@ -66,7 +66,7 @@ pub(crate) fn events(inner: &Inner, who: &Identity, req: &EventsRequest) -> Resu
     permission::check_current(inner, who)?;
     inner.store.read(|tx| {
         permission::viewer_objective(tx, who, &req.objective_id)?;
-        let agent = permission::resolve(tx, who)?;
+        let agent = permission::resolve(tx, who, &inner.instance)?;
         let (consumer, scope) =
             permission::event_scope(agent.as_ref(), &req.consumer, &req.objective_id)?;
         // Viewers page with an explicit after position and never share writable cursors.
@@ -108,7 +108,7 @@ pub(crate) fn events(inner: &Inner, who: &Identity, req: &EventsRequest) -> Resu
 pub(crate) fn ack(inner: &Inner, who: &Identity, req: &AckRequest) -> Result<AckResponse> {
     permission::check_write(who)?;
     inner.store.write(|tx| {
-        let agent = permission::resolve(tx, who)?;
+        let agent = permission::resolve(tx, who, &inner.instance)?;
         let (consumer, scope) =
             permission::event_scope(agent.as_ref(), &req.consumer, &req.objective_id)?;
         if !scope.is_empty() {
@@ -137,7 +137,7 @@ pub(crate) async fn wait_events(
             let (e, w, r) = (eng.clone(), who.clone(), req.clone());
             spawn(move || e.events(&w, r)).await?
         };
-        if !page.events.is_empty() || page.more {
+        if !page.events.is_empty() || page.more || tokio::time::Instant::now() >= deadline {
             return Ok(page);
         }
         if req.important_only {
@@ -146,13 +146,18 @@ pub(crate) async fn wait_events(
         }
         loop {
             match tokio::time::timeout_at(deadline, rx.recv()).await {
+                // Recheck both client and attempt authorization, and cover a
+                // commit whose notification never arrived, on the blocking pool.
                 Err(_) | Ok(Err(RecvError::Closed)) => {
-                    permission::check_current(&eng.inner, &who)?;
-                    return Ok(page);
+                    return spawn(move || eng.events(&who, req)).await;
                 }
                 Ok(Err(RecvError::Lagged(_))) => break,
                 Ok(Ok(c)) => {
-                    if scope.is_empty() || c.objective_id.is_empty() || c.objective_id == scope {
+                    if scope.is_empty()
+                        || c.objective_id.is_empty()
+                        || c.objective_id == scope
+                        || tokio::time::Instant::now() >= deadline
+                    {
                         break;
                     }
                 }

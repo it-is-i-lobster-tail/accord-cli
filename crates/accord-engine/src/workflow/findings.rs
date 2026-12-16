@@ -232,11 +232,22 @@ impl Wtx<'_, '_> {
     /// `deferred` (opened by an attempt that has not delivered its terminal
     /// report). Non-blocking findings stay open for the user.
     pub(crate) fn route_findings(&mut self, b: &Board, deferred: &HashSet<String>) -> Result<bool> {
+        // Another finding may start work on this candidate while the user
+        // reviews an exception. Leave the initiating finding up to them.
+        let awaiting_decision: HashSet<_> = b
+            .open_questions()
+            .into_iter()
+            .filter_map(|q| q.data.correction.as_ref()?.findings.first())
+            .map(|r| r.id.as_str())
+            .collect();
         for f in b.findings() {
             if f.state != FindingState::Open || f.data.severity != Severity::Blocking {
                 continue;
             }
             if b.exception_covering(&f.rec.id).is_some() || deferred.contains(&f.rec.id) {
+                continue;
+            }
+            if awaiting_decision.contains(f.rec.id.as_str()) {
                 continue;
             }
             let mut d = f.data.clone();

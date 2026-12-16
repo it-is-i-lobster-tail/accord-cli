@@ -281,6 +281,43 @@ mod tests {
     const FLOW: &str = "version: 1\nname: x\nacceptance: user\nagents:\n  a:\n    profile: p\n  b:\n    profile: p\nphases:\n  - id: design\n    kind: design\n    agent: a\n    outputs:\n      risk: {type: enum, values: [low, high]}\n      breaking: {type: bool}\n  - id: implement\n    kind: implement\n    agent: b\n    inputs: [objective, design.risk, design.baseline]\n    talk_to:\n      - {phase: design, when: anytime, max: 3}\n      - {human: true, when: no_accord}\n    check:\n      agent: a\n      on_no_accord: [{consult: design}, {consult: manager}, ask_human]\n    human:\n      approve: when\n      when:\n        - difficulty: [large]\n        - output: {migration: true}\n        - rounds_over: 2\n        - consulted: true\n    outputs:\n      migration: {type: bool}\n    max_interface_requests: 0\nmanager:\n  can: [digest, rule_disputes, {approve_phases: [implement]}]\n  max_turns: 50\n";
 
     #[test]
+    fn preview_resolves_inputs_for_each_role_including_verifier_exclusions() {
+        let yaml = FLOW.replace(
+            "manager:\n",
+            "  - id: verify\n    kind: verify\n    agent: a\nmanager:\n",
+        );
+        let r = resolve(&yaml, Difficulty::Medium, &[]);
+        let implement = &r.phases[1];
+        assert_eq!(implement.input_fields, ["design.baseline", "design.risk"]);
+        let checker = &implement.check.as_ref().unwrap().input_fields;
+        assert!(checker.iter().any(|field| field == "design.breaking"));
+        let verify = &r.phases[2];
+        assert_eq!(&verify.input_fields, checker);
+        assert!(
+            !verify
+                .input_fields
+                .iter()
+                .any(|field| field.starts_with("implement."))
+        );
+        let with_inputs = |inputs: &str| {
+            let plan = yaml.replace(
+                "    kind: verify\n",
+                &format!("    kind: verify\n    inputs: {inputs}\n"),
+            );
+            resolve(&plan, Difficulty::Medium, &[])
+                .phases
+                .remove(2)
+                .input_fields
+        };
+        assert!(with_inputs("[]").is_empty());
+        assert_eq!(with_inputs("[implement.head]"), ["implement.head"]);
+        assert_eq!(
+            with_inputs("[$defaults, implement.head]"),
+            [checker.clone(), vec!["implement.head".into()]].concat()
+        );
+    }
+
+    #[test]
     fn typed_data_talk_human_manager() {
         assert!(paths(FLOW).is_empty(), "{:?}", paths(FLOW));
         // A field a phase does not publish; a later phase; both spellings.
@@ -303,6 +340,13 @@ mod tests {
         assert_eq!(
             paths(&FLOW.replace("breaking: {type: bool}", "baseline: {type: bool}")),
             ["phases[0].outputs.baseline"]
+        );
+        assert_eq!(
+            paths(&FLOW.replace(
+                "migration: {type: bool}",
+                "migration: {type: bool}\n      tasks: {type: text}"
+            )),
+            ["phases[1].outputs.tasks"]
         );
         // talk_to: itself, twice.
         assert_eq!(

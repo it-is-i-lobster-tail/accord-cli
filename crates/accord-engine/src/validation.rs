@@ -1075,16 +1075,8 @@ pub fn verify_complete(b: &Board, who: Caller<'_>, created: &[String]) -> Result
     let cand = tester_candidate(b, who)?;
     permission::check_tester(who.assignment, &cand.rec.id)?;
     let mine = |id: &String| created.contains(id);
-    let mut evidenced: BTreeSet<&str> = BTreeSet::new();
     let mut explained: BTreeSet<&str> = BTreeSet::new();
     let mut wide = false;
-    for e in b
-        .evidence()
-        .iter()
-        .filter(|e| mine(&e.rec.id) && b.evidence_current_for(e, cand))
-    {
-        evidenced.insert(&e.data.criterion.id);
-    }
     for f in b.findings().iter().filter(|f| mine(&f.rec.id)) {
         explained.extend(f.data.criteria.iter().map(String::as_str));
     }
@@ -1093,15 +1085,8 @@ pub fn verify_complete(b: &Board, who: Caller<'_>, created: &[String]) -> Result
         explained.extend(q.data.blocks.iter().map(String::as_str));
     }
     let mut missing = Vec::new();
-    for c in b.active_criteria() {
-        if !c.data.required || evidenced.contains(c.rec.id.as_str()) {
-            continue;
-        }
-        let earlier = b
-            .evidence_for(&c.rec.id)
-            .iter()
-            .any(|e| !mine(&e.rec.id) && b.evidence_current_for(e, cand));
-        if earlier || wide || explained.contains(c.rec.id.as_str()) {
+    for c in b.verification_criteria(cand).remaining {
+        if !c.data.required || wide || explained.contains(c.rec.id.as_str()) {
             continue;
         }
         missing.push(c.rec.id.clone());
@@ -1221,6 +1206,8 @@ pub fn question_ask(b: &Board, p: &QuestionAsk, source: &str) -> Result<Question
         escalation: None,
         subject_id: String::new(),
         answer: None,
+        correction: None,
+        overridden_manager: None,
         interface: None,
         ticket: None,
         manager: None,
@@ -1248,9 +1235,7 @@ pub fn insist_on(b: &Board, ticket: &str, job_id: &str) -> Result<()> {
     Ok(())
 }
 
-/// `question.answer`: an open question; an option key that exists, or text
-/// (escalations with options need a key, except blocked-task and product
-/// questions, which take guidance text).
+/// Validate an option, a supported text-only reply or a plan selection.
 pub fn question_answer(q: &accord_board::Question, ans: &Answer) -> Result<()> {
     if q.state != QuestionState::Open {
         return Err(Error::gate(format!("question {} is {}", q.rec.id, q.state)));
@@ -1275,21 +1260,7 @@ pub fn question_answer(q: &accord_board::Question, ans: &Answer) -> Result<()> {
                 ans.option_key
             )));
         }
-    } else if let Some(esc) = q.data.escalation
-        && !q.data.options.is_empty()
-        && !plan_choice
-        && !matches!(
-            esc,
-            Escalation::TaskBlocked
-                | Escalation::ProductFinding
-                | Escalation::DesignRounds
-                | Escalation::PlanRounds
-                | Escalation::ReviewCycles
-                | Escalation::CorrectionRounds
-                | Escalation::PhaseApproval
-                | Escalation::Acceptance
-        )
-    {
+    } else if !plan_choice && !q.data.accepts_text_only() {
         return Err(Error::invalid(
             "this escalation needs one of its option keys",
         ));

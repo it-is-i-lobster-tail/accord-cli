@@ -46,6 +46,10 @@ phases:
 ";
 
 fn install(env: &Env) {
+    install_plan(env, PLAN);
+}
+
+fn install_plan(env: &Env, yaml: &str) {
     let src = Arc::new(accord_engine::StaticPlanSource::builtin(
         &engine_env::test_config(),
     ));
@@ -61,7 +65,7 @@ fn install(env: &Env) {
                 path: "typed.yaml".into(),
                 overrides_builtin: false,
             },
-            PLAN.to_owned(),
+            yaml.to_owned(),
             &ctx,
         );
         assert!(entry.is_valid(), "{:?}", entry.problems);
@@ -103,6 +107,123 @@ fn interface_question(env: &Env, obj: &str) -> Value {
         .find(|q| q.data.escalation == Some(accord_core::record::Escalation::InterfaceRequest))
         .expect("interface question");
     json!({"id": q.rec.id, "options": q.data.options.iter().map(|o| o.key.clone()).collect::<Vec<_>>()})
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn existing_interface_rights_explain_every_path_and_missing_values() {
+    let env = Env::new().await;
+    install_plan(
+        &env,
+        "version: 1
+name: typed
+acceptance: none
+agents:
+  author: {profile: claude}
+kinds:
+  notes: {produces: document, instructions: Write change notes.}
+phases:
+  - {id: breakdown, kind: breakdown, agent: author}
+  - id: implement
+    kind: implement
+    agent: author
+    outputs:
+      owner: {type: str, required: false}
+  - id: notes
+    kind: notes
+    agent: author
+    inputs: [implement]
+    talk_to: [{phase: implement, when: anytime}]
+",
+    );
+    let user = env.user().await;
+    let obj = start(&env, &user).await;
+    let planner = next_job(&env, &obj, JobKind::Plan);
+    let criterion = env.eng.board(&obj).unwrap().active_criteria()[0]
+        .rec
+        .id
+        .clone();
+    Env::call(
+        &env.client(&planner.token).await,
+        "accord_submit_plan",
+        json!({
+            "tasks":[
+                {"key":"alpha","title":"A","description":"first","criteria":[criterion]},
+                {"key":"beta","title":"B","description":"second","criteria":[criterion]}
+            ]
+        }),
+    )
+    .await;
+    env.finish(&planner, OutcomeKind::Succeeded);
+    let mut expected = Vec::new();
+    for n in 1..=2 {
+        let worker = next_job(&env, &obj, JobKind::Implement);
+        let task = &worker.job.subject_id;
+        expected.push(format!("inputs.implement.tasks.{task}.head"));
+        env.inspector.set_task(
+            &obj,
+            task,
+            accord_core::ObservedCommit {
+                head: format!("c{n:04}"),
+                base: "base0".into(),
+                branch: format!("accord/{task}"),
+            },
+        );
+        Env::call(
+            &env.client(&worker.token).await,
+            "accord_submit_task",
+            json!({"summary":"done"}),
+        )
+        .await;
+        env.finish(&worker, OutcomeKind::Succeeded);
+    }
+    let notes = next_job(&env, &obj, JobKind::Custom);
+    let client = env.client(&notes.token).await;
+    let request = |name: &str, kind: &str| {
+        json!({
+            "kind":"field", "from_phase":"implement", "name":name, "field":{"type":kind}, "why":"notes"
+        })
+    };
+    let heads = Env::call(
+        &client,
+        "accord_request_interface",
+        request("head", "commit"),
+    )
+    .await;
+    expected.sort();
+    assert_eq!(heads["availability"], "published");
+    assert_eq!(heads["paths"], json!(expected));
+    assert_eq!(heads["path"], heads["paths"][0]);
+    let checkin = Env::call(&client, "accord_checkin", json!({})).await;
+    for path in expected {
+        assert!(heads["next"].as_str().unwrap().contains(&path));
+        assert!(
+            path.split('.')
+                .try_fold(&checkin, |v, key| v.get(key))
+                .is_some()
+        );
+    }
+    let absent = Env::call(&client, "accord_request_interface", request("owner", "str")).await;
+    assert_eq!(absent["availability"], "not_published");
+    assert_eq!(absent["paths"], json!([]));
+    assert!(absent["path"].is_null());
+    assert!(
+        absent["next"]
+            .as_str()
+            .unwrap()
+            .contains("published no value")
+    );
+    let talk = Env::call(
+        &client,
+        "accord_request_interface",
+        json!({
+            "kind":"talk_to", "target":"implement", "why":"clarify details"
+        }),
+    )
+    .await;
+    assert_eq!(talk["availability"], "consultation");
+    assert_eq!(talk["path"], "talk_to");
+    assert!(talk["next"].as_str().unwrap().contains("accord_consult"));
+    assert!(env.eng.board(&obj).unwrap().open_questions().is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread")]

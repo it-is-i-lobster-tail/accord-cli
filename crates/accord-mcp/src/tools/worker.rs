@@ -716,7 +716,7 @@ pub(crate) fn specs() -> Vec<Spec> {
             "Approve or challenge",
             &[Op::ApprovalSubmit],
             WRITE,
-            "Challenger / architect (plan check) / reviewer: approve or challenge the artifact your job is about (the baseline, the plan or the task's candidate commit — the service binds your verdict to its current revision and commit). A challenge needs a rationale the author can act on; conditions are optional notes on an approval. Approving while you opened a blocking finding counts as a challenge. This finishes your job.",
+            "Challenger / architect (plan check) / reviewer: approve or challenge the assigned revision of the baseline, plan or task candidate. A review is bound to the assigned commit. A challenge needs a rationale the author can act on. Conditions are optional notes on an approval. Approving while you opened a blocking finding counts as a challenge. This finishes your job.",
             || object(
                 vec![
                     (
@@ -854,7 +854,7 @@ pub(crate) fn specs() -> Vec<Spec> {
             "Record verification evidence",
             &[Op::EvidenceRecord],
             WRITE,
-            "Tester: record the result of checking one acceptance criterion against the current candidate (one call per criterion; attach logs stored with accord_put_artifact). Evidence is immutable. When every criterion in your job is recorded, call accord_complete_verification.",
+            "Tester: record the observed result of one check you ran. Evidence is immutable. Report missing prerequisites using the steps in accord_checkin.",
             || object(
                 vec![
                     ("criterion_id", string("The criterion (crit_...).")),
@@ -891,7 +891,7 @@ pub(crate) fn specs() -> Vec<Spec> {
             "Complete verification",
             &[Op::VerifyComplete],
             WRITE,
-            "Tester: finish verification after recording evidence for every criterion in your job (the service checks that none is missing). This finishes your job.",
+            "Tester: finish when every required criterion has current evidence or an explanation in a finding or question from this attempt. Park instead if a ticket still blocks your result.",
             || object(
                 vec![
                     ("data", data_schema()),
@@ -998,6 +998,8 @@ fn checkin_kinds(kind: JobKind) -> &'static [Kind] {
             K::Finding,
             K::Question,
         ],
+        // The task handoff supplies upstream documents once, through the
+        // selected typed inputs. Unselected bodies stay behind accord_record.
         JobKind::Implement | JobKind::Review => &[
             K::Objective,
             K::Criterion,
@@ -1005,7 +1007,6 @@ fn checkin_kinds(kind: JobKind) -> &'static [Kind] {
             K::Baseline,
             K::Plan,
             K::Task,
-            K::Output,
             K::Approval,
             K::Finding,
             K::Question,
@@ -1069,8 +1070,8 @@ fn checkin_kinds(kind: JobKind) -> &'static [Kind] {
     }
 }
 
-fn instructions(kind: JobKind) -> &'static str {
-    match kind {
+fn instructions(kind: JobKind, ops: &[Op]) -> String {
+    let role = match kind {
         JobKind::Research => {
             "You are the researcher. Study the objective, its acceptance criteria and the repository (read-only; the web if available). Then call accord_submit_brief with what the objective really requires, what exists, constraints and risks, and your sources."
         }
@@ -1096,7 +1097,7 @@ fn instructions(kind: JobKind) -> &'static str {
             "You are the integrator. Address the user's feedback on the rejected candidate when job.input.rejection is present. Merge every approved task commit (job.input.tasks) into the integration worktree, resolve conflicts, build and test, then call accord_record_candidate with the build command and result."
         }
         JobKind::Verify => {
-            "You are the tester. For every criterion in job.input.criteria, check it against the candidate (job.subject_id) in your fresh worktree and call accord_record_evidence (pass or fail, with the procedure). Then call accord_complete_verification."
+            "You are the tester. Check the candidate (job.subject_id) in your fresh worktree."
         }
         JobKind::Custom => {
             "You are the author of a custom document phase (job.input.phase). Write the document the phase's kind asks for and submit it with accord_submit_output (title, summary, body, optional data object). job.input carries the round and, after a challenge or finding, what to address."
@@ -1116,7 +1117,17 @@ fn instructions(kind: JobKind) -> &'static str {
         JobKind::Select => {
             "You are the selector. Read the objective, its criteria and the repository (read-only) and judge its difficulty by blast radius and uncertainty; job.input.options shows what each difficulty runs. Report with accord_select_plan."
         }
+    };
+    let mut text = role.to_owned();
+    if kind == JobKind::Verify {
+        text.push(' ');
+        text.push_str(&t::verification_guidance(ops.contains(&Op::QuestionAsk)));
     }
+    if matches!(kind, JobKind::Implement | JobKind::Review) {
+        text.push(' ');
+        text.push_str(t::TASK_HANDOFF_GUIDANCE);
+    }
+    text
 }
 
 /// The instructions every job shares, naming only the tools the attempt
@@ -1168,8 +1179,35 @@ fn checkin(ctx: &Ctx<'_>, _: &Args) -> Result<Value, ToolError> {
             _ => records.push(to_json(r)?),
         }
     }
-    let typed = typed_context(&checkin.board, j)?;
-    let comms = comms_context(&checkin.board, j)?;
+    let mut input = j.input.clone().unwrap_or(Value::Null);
+    let mut status = None;
+    let (resolved, comms) = if let Some(task) = checkin.board.task_handoff(j) {
+        let mut live = task.live;
+        // Legacy jobs get an explicitly labelled reconstruction in the
+        // response only. Never replace a captured reference with a live one.
+        input["task_handoff"] = task.snapshot;
+        input["answers"] = live["answers"].take();
+        status = Some(json!({
+            "matches": task.changes.is_empty(),
+            "legacy": task.legacy,
+            "changes": task.changes,
+            "updates": live["updates"],
+            "decisions": live["decisions"],
+            "additions": live["additions"],
+            "omissions": live["omissions"],
+        }));
+        (
+            Some(task.inputs),
+            CommsContext {
+                tickets: live["tickets"].take(),
+                rulings: live["rulings"].take(),
+                guidance: live["guidance"].take(),
+            },
+        )
+    } else {
+        (None, comms_context(&checkin.board, j)?)
+    };
+    let typed = typed_context(&checkin.board, j, resolved)?;
     let mut response = json!({
         "assignment": {
             "id": a.id,
@@ -1184,7 +1222,6 @@ fn checkin(ctx: &Ctx<'_>, _: &Args) -> Result<Value, ToolError> {
             "kind": j.kind,
             "subject_id": j.subject_id,
             "round": j.round,
-            "input": j.input.clone().unwrap_or(Value::Null),
         },
         "objective": objective,
         "cursor": checkin.board.cursor(),
@@ -1192,10 +1229,9 @@ fn checkin(ctx: &Ctx<'_>, _: &Args) -> Result<Value, ToolError> {
         "terminal_tools": terminal_tools(j.kind),
         "instructions": format!(
             "{} {}",
-            instructions(j.kind),
+            instructions(j.kind, &checkin.ops),
             common_instructions(&checkin.ops)
         ),
-        "inputs": typed.inputs,
         "input_notes": typed.notes,
         "outputs": typed.outputs,
         "interface_requests": typed.requests,
@@ -1203,6 +1239,28 @@ fn checkin(ctx: &Ctx<'_>, _: &Args) -> Result<Value, ToolError> {
         "rulings": comms.rulings,
         "guidance": comms.guidance,
     });
+    response["job"]["input"] = input;
+    response["inputs"] = typed.inputs;
+    if let Some(status) = status {
+        response["task_handoff_status"] = status;
+        let snapshot = &response["job"]["input"]["task_handoff"];
+        let source = &snapshot["task"]["data_source"];
+        // A sibling submission can advance the shared publication revision.
+        // The resolver compares only this task's declared and service values.
+        if j.kind == JobKind::Review
+            && let Some(phase) = snapshot["phase"].as_str()
+            && let Some(record) = checkin.board.published_for(phase)
+            && source["id"] == record.rec.id
+            && response["task_handoff_status"]["changes"]
+                .as_array()
+                .is_some_and(|changes| !changes.iter().any(|field| field == "task.data_hash"))
+        {
+            response["task_submission"] = json!({
+                "data": record.data.submitted.get(&j.subject_id),
+                "service": record.data.service.get(&j.subject_id),
+            });
+        }
+    }
     if j.kind == JobKind::Verify
         && let Some(snapshot) = j.input.as_ref().and_then(|i| i.get("verification_handoff"))
     {
@@ -1257,7 +1315,11 @@ struct TypedContext {
     requests: Vec<Value>,
 }
 
-fn typed_context(b: &accord_board::Board, j: &Job) -> Result<TypedContext, ToolError> {
+fn typed_context(
+    b: &accord_board::Board,
+    j: &Job,
+    resolved: Option<accord_board::Inputs>,
+) -> Result<TypedContext, ToolError> {
     let mut out = TypedContext {
         inputs: json!({}),
         notes: Vec::new(),
@@ -1272,7 +1334,9 @@ fn typed_context(b: &accord_board::Board, j: &Job) -> Result<TypedContext, ToolE
         return Ok(out);
     };
     let checker = accord_engine::plan::is_checker(j.kind);
-    let inputs = if j.kind == JobKind::Supply {
+    let inputs = if let Some(inputs) = resolved {
+        inputs
+    } else if j.kind == JobKind::Supply {
         accord_board::Inputs {
             value: json!({ phase.id.clone(): b.phase_published(phase) }),
             notes: Vec::new(),
@@ -1394,6 +1458,12 @@ fn worker_err(ctx: &Ctx<'_>, e: accord_core::Error) -> ToolError {
         Code::Invalid => format!(
             "Your {tool} call was rejected as invalid. Fix the arguments as the message says and call {tool} again."
         ),
+        Code::Gate if tool == t::COMPLETE_VERIFICATION.name => {
+            t::verification_guidance(ctx.can_ask)
+        }
+        Code::Gate | Code::Conflict if tool == t::SUBMIT_VERDICT.name => {
+            "Call accord_checkin. If the assigned revision or commit changed, stop and wait for a new assignment. Otherwise resolve the blocker before submitting again.".to_owned()
+        }
         Code::Gate => format!(
             "The workflow does not accept this {tool} call in the current state. Call accord_checkin to re-read the current state, fix your work or arguments, and call {tool} again; if it cannot be fixed, explain why with accord_report_finding or accord_ask_question and stop."
         ),
@@ -1592,21 +1662,15 @@ fn request_interface(ctx: &Ctx<'_>, a: &Args) -> Result<Value, ToolError> {
                 .and_then(Value::as_str)
                 == Some(accord_engine::typed::ALREADY_AVAILABLE) =>
         {
-            let path = e
-                .details
-                .as_ref()
-                .and_then(|d| d.get("path"))
-                .cloned()
-                .unwrap_or(Value::Null);
+            let details = e.details.unwrap_or_default();
             Ok(json!({
                 "accepted": false,
                 "terminal": false,
                 "already_available": true,
-                "path": path,
-                "next": format!(
-                    "Nothing to ask: the plan already gives you this. Read it at {} in accord_checkin's inputs and continue.",
-                    path.as_str().unwrap_or_default()
-                ),
+                "availability": details["availability"],
+                "path": details["path"],
+                "paths": details["paths"],
+                "next": details["next"],
             }))
         }
         Err(e) => Err(e),
@@ -1897,7 +1961,10 @@ fn submit_verdict(ctx: &Ctx<'_>, a: &Args) -> Result<Value, ToolError> {
     let commit = if j.kind == JobKind::Review {
         j.input
             .as_ref()
-            .and_then(|v| v["commit"].as_str())
+            .and_then(|v| match v.get("task_handoff") {
+                Some(snapshot) => snapshot["task"]["head"].as_str(),
+                None => v["commit"].as_str(),
+            })
             .unwrap_or_default()
             .to_owned()
     } else {
@@ -2091,7 +2158,14 @@ fn record_evidence(ctx: &Ctx<'_>, a: &Args) -> Result<Value, ToolError> {
     let criterion_rev = j
         .input
         .as_ref()
-        .and_then(|v| v["criterion_revisions"][&criterion_id].as_i64())
+        .and_then(|v| match v.get("verification_handoff") {
+            Some(snapshot) => snapshot["criteria"]
+                .as_array()?
+                .iter()
+                .find(|entry| entry["source"]["id"] == criterion_id)?["source"]["rev"]
+                .as_i64(),
+            None => v["criterion_revisions"][&criterion_id].as_i64(),
+        })
         .ok_or_else(|| {
             ToolError::new(
                 "invalid",
@@ -2116,11 +2190,7 @@ fn record_evidence(ctx: &Ctx<'_>, a: &Args) -> Result<Value, ToolError> {
         vec![change(Op::EvidenceRecord, "", &p)?],
         BTreeMap::new(),
     )?;
-    accepted(
-        &r,
-        false,
-        "Evidence recorded. Record evidence for every remaining criterion of your job, then call accord_complete_verification.",
-    )
+    accepted(&r, false, t::verification_guidance(ctx.can_ask))
 }
 
 fn complete_verification(ctx: &Ctx<'_>, a: &Args) -> Result<Value, ToolError> {

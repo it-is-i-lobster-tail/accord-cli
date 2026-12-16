@@ -37,6 +37,7 @@
 //! in plan"); no breakdown → one task covering every criterion; no
 //! integrate → a mechanical merge.
 
+mod correction;
 mod findings;
 pub(crate) mod jobs;
 pub(crate) mod planning;
@@ -55,6 +56,7 @@ use crate::report::attempt_log;
 use crate::wtx::{COORDINATOR, Wtx};
 
 pub(crate) use jobs::grants;
+pub use jobs::refresh_job_answers;
 pub use planning::{OPT_ACCEPT_PROPOSAL, OPT_PLAN_PREFIX};
 pub use steps::{ACCEPTED_NO_ACCORD, MERGE_CONFLICT, NO_CHECK, OPT_ACCEPT_LATEST};
 
@@ -278,6 +280,9 @@ impl Wtx<'_, '_> {
         if sticky(b.objective_state()) {
             return Ok(false);
         }
+        if self.withdraw_stale_questions(b)? {
+            return Ok(true);
+        }
         // The manager runs beside the work (its own slot) and is never held
         // by an open question.
         if self.manager_step(b)? {
@@ -445,7 +450,7 @@ impl Wtx<'_, '_> {
                 | Escalation::ReviewCycles
                 | Escalation::CorrectionRounds
                 | Escalation::OutputRounds,
-            ) => self.on_no_accord_answer(q)?,
+            ) => self.on_no_accord_answer(qid, q)?,
             Some(Escalation::PlanSelection) => self.on_plan_selection(q, &actor)?,
             Some(Escalation::PhaseApproval) => self.on_phase_approval(q, qid)?,
             Some(Escalation::Acceptance) => self.on_acceptance(q, qid)?,

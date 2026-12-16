@@ -381,46 +381,84 @@ impl ReadTx<'_> {
     }
 }
 
+const REPOSITORY_IDS: &str = "IN (SELECT substr(key, length('engine.repository.') + 1) FROM meta
+    WHERE key GLOB 'engine.repository.*' AND value = ?1)";
+
 impl ReadTx<'_> {
     /// Only typed references grant access. A digest quoted in a prompt,
     /// arbitrary record data or prose must never confer permission.
     pub fn artifact_in_objective(&self, objective_id: &str, sha256: &str) -> Result<bool> {
-        self.artifact_in_scope("= ?1", objective_id, sha256)
+        Ok(self
+            .artifact_in_scope("= ?1", objective_id, sha256, false)?
+            .is_some())
     }
 
-    /// Check the same immutable references across objectives pinned to a repository.
+    /// Check immutable references across objectives pinned to a repository.
     pub fn artifact_in_repository(&self, repository: &str, sha256: &str) -> Result<bool> {
-        self.artifact_in_scope(
-            "IN (SELECT substr(key, length('engine.repository.') + 1) FROM meta
-                 WHERE key GLOB 'engine.repository.*' AND value = ?1)",
-            repository,
-            sha256,
-        )
+        Ok(self
+            .artifact_in_scope(REPOSITORY_IDS, repository, sha256, false)?
+            .is_some())
     }
 
-    fn artifact_in_scope(&self, predicate: &str, scope: &str, sha256: &str) -> Result<bool> {
+    /// Return only unambiguous display metadata from this objective's references.
+    pub fn objective_artifact(
+        &self,
+        objective_id: &str,
+        sha256: &str,
+    ) -> Result<Option<ArtifactRef>> {
+        self.artifact_in_scope("= ?1", objective_id, sha256, true)
+    }
+
+    /// The corresponding references across a viewer's repository grant.
+    pub fn repository_artifact(
+        &self,
+        repository: &str,
+        sha256: &str,
+    ) -> Result<Option<ArtifactRef>> {
+        self.artifact_in_scope(REPOSITORY_IDS, repository, sha256, true)
+    }
+
+    fn artifact_in_scope(
+        &self,
+        predicate: &str,
+        scope: &str,
+        sha256: &str,
+        metadata: bool,
+    ) -> Result<Option<ArtifactRef>> {
         if !valid_sha(sha256) {
-            return Ok(false);
+            return Ok(None);
         }
-        // Every record revision, including the current one, is immutable.
+        // Restrict each source before comparing references. No global
+        // filename or media type from the deduplicated index is consulted.
+        let mut found: Option<ArtifactRef> = None;
         for q in [
-            format!("SELECT EXISTS(SELECT 1 FROM revisions v JOIN records r ON r.id = v.record_id
-              WHERE r.objective_id {predicate} AND r.kind = 'candidate' AND json_extract(v.data, '$.build_log.sha256') = ?2)"),
-            format!("SELECT EXISTS(SELECT 1 FROM revisions v JOIN records r ON r.id = v.record_id,
+            format!("SELECT json_extract(v.data, '$.build_log') FROM revisions v JOIN records r ON r.id = v.record_id
+              WHERE r.objective_id {predicate} AND r.kind = 'candidate' AND json_extract(v.data, '$.build_log.sha256') = ?2"),
+            format!("SELECT item.value FROM revisions v JOIN records r ON r.id = v.record_id,
               json_each(v.data, '$.artifacts') AS item WHERE r.objective_id {predicate} AND r.kind = 'evidence'
-              AND json_extract(item.value, '$.sha256') = ?2)"),
-            format!("SELECT EXISTS(SELECT 1 FROM attempts a JOIN jobs j ON j.id = a.job_id
-              WHERE j.objective_id {predicate} AND json_extract(a.log, '$.sha256') = ?2)"),
+              AND json_extract(item.value, '$.sha256') = ?2"),
+            format!("SELECT a.log FROM attempts a JOIN jobs j ON j.id = a.job_id
+              WHERE j.objective_id {predicate} AND json_extract(a.log, '$.sha256') = ?2"),
         ] {
-            let found: bool = self
-                .conn
-                .prepare_cached(&q)?
-                .query_row(rusqlite::params![scope, sha256], |r| r.get(0))?;
-            if found {
-                return Ok(true);
+            let mut stmt = self.conn.prepare_cached(&q)?;
+            let mut rows = stmt.query(rusqlite::params![scope, sha256])?;
+            while let Some(row) = rows.next()? {
+                if !metadata {
+                    return Ok(Some(ArtifactRef::default()));
+                }
+                let reference: ArtifactRef = serde_json::from_str(&row.get::<_, String>(0)?)
+                    .map_err(|e| StoreError::Invalid(format!("invalid artifact reference: {e}")))?;
+                if let Some(meta) = &mut found {
+                    meta.retain_common_metadata(&reference);
+                    if meta.name.is_empty() && meta.media_type.is_empty() {
+                        return Ok(found);
+                    }
+                } else {
+                    found = Some(reference);
+                }
             }
         }
-        Ok(false)
+        Ok(found)
     }
 }
 

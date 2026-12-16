@@ -806,6 +806,13 @@ impl WorkspaceInspector for Inspector {
             .map_err(wt_err("look up commit"))
     }
 
+    fn commits_exist(&self, repo_path: &str, commits: &[String]) -> Result<Vec<Option<bool>>> {
+        let root = accord_core::trust::require(&self.0.layout.data_dir, Path::new(repo_path))?;
+        wt::commits_exist(root, commits)
+            .map(|found| found.into_iter().map(Some).collect())
+            .map_err(wt_err("look up commits"))
+    }
+
     fn changed_files(
         &self,
         repo_path: &str,

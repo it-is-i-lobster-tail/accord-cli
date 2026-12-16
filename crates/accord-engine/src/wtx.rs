@@ -298,12 +298,11 @@ pub(crate) fn load_board(
     let records = tx.list_records(objective_id, &[])?;
     let assignments = tx.list_assignments(objective_id)?;
     let jobs = tx.list_jobs(objective_id)?;
-    let mut attempts = Vec::new();
-    if with_attempts {
-        for j in &jobs {
-            attempts.extend(tx.list_attempts_by_job(&j.id)?);
-        }
-    }
+    let attempts = if with_attempts {
+        tx.list_objective_attempts(objective_id)?
+    } else {
+        Vec::new()
+    };
     let cursor = tx.max_seq()?;
     let od = obj.decode::<Objective>()?;
     let cfg = eng.cfg.resolve(od.overrides.as_ref());

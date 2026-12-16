@@ -16,8 +16,8 @@
 //!   service, and the request ID is derived from (attempt, tool, canonical
 //!   arguments) so an accidental duplicate call replays its receipt.
 //!
-//! Handlers are synchronous (the engine blocks on SQLite) and run on tokio's
-//! blocking pool.
+//! Synchronous handlers run on Tokio's blocking pool. Long polls wait on
+//! commit notifications asynchronously between short database reads.
 
 mod config;
 mod schema;
@@ -137,7 +137,7 @@ pub(crate) struct Ctx<'a> {
     pub engine: &'a Engine,
     pub who: &'a Identity,
     pub tool: &'a str,
-    pub rt: tokio::runtime::Handle,
+    pub can_ask: bool,
     /// The configuration repository (config tools; see
     /// [`EngineBackend::with_config`]).
     pub config: Option<&'a accord_config::ConfigRepo>,
@@ -452,6 +452,10 @@ impl ToolBackend for EngineBackend {
         self.visible(who).map(|e| e.def.clone()).collect()
     }
 
+    fn cancel_on_disconnect(&self, tool: &str) -> bool {
+        matches!(tool, "accord_events" | "accord_ask_manager")
+    }
+
     async fn call(&self, who: &Identity, tool: &str, args: Value) -> Result<Value, ToolError> {
         let Some(entry) = self.visible(who).find(|e| e.spec.name == tool) else {
             return Err(ToolError::new(
@@ -476,24 +480,41 @@ impl ToolBackend for EngineBackend {
                 control_chars(k, v)?;
             }
         }
-        let handler = entry.spec.handler;
-        let engine = self.engine.clone();
-        let repo = self.config.clone();
-        let who = who.clone();
         let name = entry.spec.name;
-        let rt = tokio::runtime::Handle::current();
-        tokio::task::spawn_blocking(move || {
-            let ctx = Ctx {
-                engine: &engine,
-                who: &who,
-                tool: name,
-                rt,
-                config: repo.as_ref(),
-            };
-            handler(&ctx, &Args(args))
-        })
-        .await
-        .map_err(|e| ToolError::new(codes::INTERNAL, format!("tool {name} failed: {e}")))?
+        let handler = entry.spec.handler;
+        let args = Args(args);
+        let can_ask = matches!(
+            name,
+            "accord_record_evidence" | "accord_complete_verification"
+        ) && self.allowed(who).contains(&Op::QuestionAsk);
+        // Once submitted, the blocking portion (including a new manager
+        // request) may finish even if its caller disconnects.
+        let run = |args: Args| {
+            let engine = self.engine.clone();
+            let repo = self.config.clone();
+            let who = who.clone();
+            async move {
+                tokio::task::spawn_blocking(move || {
+                    let ctx = Ctx {
+                        engine: &engine,
+                        who: &who,
+                        tool: name,
+                        can_ask,
+                        config: repo.as_ref(),
+                    };
+                    handler(&ctx, &args)
+                })
+                .await
+                .map_err(|e| ToolError::new(codes::INTERNAL, format!("tool {name} failed: {e}")))?
+            }
+        };
+        match name {
+            "accord_events" if args.int("wait_seconds").unwrap_or(0) > 0 => {
+                user::wait_events(&self.engine, who, &args).await
+            }
+            "accord_ask_manager" => user::wait_manager(&self.engine, args, run).await,
+            _ => run(args).await,
+        }
     }
 
     fn server_info(&self) -> ServerMeta {

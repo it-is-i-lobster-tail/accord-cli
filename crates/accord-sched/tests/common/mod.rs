@@ -661,13 +661,43 @@ impl Fx {
         accord_core::trust::grant(dir.path(), &repo).expect("trust fixture repository");
         let clock = Arc::new(TickClock::new());
         let clk: Arc<dyn Clock> = clock.clone();
-        let store = Store::open(dir.path(), clk.clone()).unwrap();
+        let store = Store::open(dir.path(), clk).unwrap();
+        Self::on_store(cfg, dir, repo_dir, repo, base, clock, store)
+    }
+
+    /// Start fresh workers on the same store after changing the fixture configuration.
+    pub fn reopen(self) -> Fx {
+        let next = Self::on_store(
+            self.cfg,
+            self.dir,
+            self._repo_dir,
+            self.repo,
+            self.base,
+            self.clock,
+            self.store,
+        );
+        if let Some(source) = self.plans.into_inner().unwrap() {
+            next.eng.set_plan_source(source.clone());
+            *next.plans.lock().unwrap() = Some(source);
+        }
+        next
+    }
+
+    fn on_store(
+        cfg: Config,
+        dir: TempDir,
+        repo_dir: TempDir,
+        repo: PathBuf,
+        base: String,
+        clock: Arc<TickClock>,
+        store: Store,
+    ) -> Fx {
         let eng = Engine::new(EngineOptions {
             store: store.clone(),
             config: cfg.clone(),
             version: "test".into(),
             instance: INSTANCE.into(),
-            clock: clk.clone(),
+            clock: clock.clone(),
             user_token: USER_TOKEN.into(),
             inspector: None,
             data_dir: dir.path().to_path_buf(),

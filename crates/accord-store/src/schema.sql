@@ -24,6 +24,8 @@ CREATE TABLE IF NOT EXISTS records (
   updated_by   TEXT NOT NULL
 ) STRICT;
 CREATE INDEX IF NOT EXISTS records_obj_kind ON records(objective_id, kind);
+CREATE INDEX IF NOT EXISTS records_open_questions ON records(kind, state, objective_id)
+    WHERE kind = 'question' AND state = 'open';
 CREATE UNIQUE INDEX IF NOT EXISTS records_key ON records(objective_id, kind, key) WHERE key IS NOT NULL;
 
 -- Immutable revisions: one row per (record, rev), including rev 1.

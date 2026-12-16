@@ -140,6 +140,40 @@ fn submit_with_an_open_result_ticket_is_refused_with_park_guidance() {
 }
 
 #[test]
+fn tester_parks_for_a_missing_prerequisite_then_verifies_only_the_remaining_check() {
+    let mut h = Harness::new("tester_prerequisite");
+    h.create(vec![]);
+    let j = h.run_until(JobKind::Verify);
+    let worker = h.claim(&j.id);
+    let mut results = verify_changes(&j, &[]);
+    let complete = results.pop().unwrap();
+    report(&mut h, &worker, vec![results.remove(0)]).unwrap();
+    let missing = h.crit_ids()[1].clone();
+    let err = want_code(report(&mut h, &worker, vec![complete.clone()]), Code::Gate);
+    assert!(err.message.contains(&missing));
+    let ask = question(
+        &format!("Which sample covers {missing}?"),
+        Some(TicketBlocks::Result),
+        "",
+    );
+    let qid = report(&mut h, &worker, vec![ask]).unwrap().records[0]
+        .id
+        .clone();
+    let blocked = want_code(report(&mut h, &worker, vec![complete]), Code::Gate);
+    assert!(blocked.message.contains("accord_park"));
+    report(&mut h, &worker, vec![park("Waiting for the sample")]).unwrap();
+    h.finish(&worker, OutcomeKind::Retry, "parked", "");
+    assert_eq!(h.job(&j.id).state, JobState::Waiting);
+    assert_eq!(h.board().evidence().len(), 1);
+    h.answer(&qid, text("Use sample.csv"));
+    let retry = h.run_until(JobKind::Verify);
+    assert_eq!(j.id, retry.id);
+    assert_eq!(job_input(&retry)["criteria"], serde_json::json!([missing]));
+    h.run_job(&retry).unwrap();
+    assert_eq!(h.obj_state().0, ObjectiveState::Completed);
+}
+
+#[test]
 fn park_is_refused_without_a_result_ticket_and_with_a_result() {
     let mut h = Harness::new("park_is_refused_without_a_result_ticket");
     let (j, c) = research(&mut h);
@@ -204,6 +238,12 @@ fn park_uses_no_attempt_and_resumes_the_same_job_in_the_same_session() {
     let t = &h.board().job_tickets(&j.id)[0];
     assert_eq!(t.status, "answered");
     assert_eq!(t.answer.as_ref().expect("answer")["text"], "power users");
+    assert_eq!(t.answer.as_ref().unwrap()["answered_by"], "user");
+    assert_eq!(t.answer.as_ref().unwrap()["overrode_manager"], false);
+    assert_eq!(
+        job_input(&q[0])["answers"][0]["answer"],
+        *t.answer.as_ref().unwrap()
+    );
     h.run_all();
     assert_eq!(h.obj_state().0, ObjectiveState::Completed);
 }

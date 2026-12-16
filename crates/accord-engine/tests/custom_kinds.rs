@@ -317,6 +317,45 @@ fn document_rounds_exhausted_ask_the_user() {
     assert_eq!(qs.len(), 1);
     assert_eq!(qs[0].data.escalation, Some(Escalation::OutputRounds));
     assert_eq!(h.obj_state().0, ObjectiveState::WaitingInput);
+    assert!(qs[0].data.accepts_text_only());
+    let guidance = |text: &str| {
+        ch_id(
+            Op::QuestionAnswer,
+            &qs[0].rec.id,
+            &Answer {
+                text: text.into(),
+                ..Default::default()
+            },
+        )
+    };
+    want_code(h.user(vec![guidance("  ")]), Code::Invalid);
+    let request = accord_core::ReportRequest {
+        objective_id: h.obj.clone(),
+        request_id: h.req_id(),
+        changes: vec![guidance("Include the data retention policy")],
+        ..Default::default()
+    };
+    h.eng
+        .report(&accord_core::Identity::User, request.clone())
+        .unwrap();
+    assert!(
+        h.eng
+            .report(&accord_core::Identity::User, request)
+            .unwrap()
+            .replayed
+    );
+    let jobs = h.queued();
+    assert_eq!(jobs.len(), 1);
+    assert_eq!(jobs[0].kind, JobKind::Custom);
+    assert_eq!(jobs[0].round, 2);
+    assert_eq!(
+        job_input(&jobs[0])["answers"][0]["answer"]["text"],
+        "Include the data retention policy"
+    );
+    h.run_all();
+    let qs = h.open_questions();
+    assert_eq!(qs.len(), 1);
+    assert_eq!(qs[0].data.escalation, Some(Escalation::OutputRounds));
     // Continue grants another round.
     let qid = qs[0].rec.id.clone();
     h.answer(&qid, answer_opt(OPT_CONTINUE));
@@ -541,10 +580,15 @@ fn revised_release_notes_require_fresh_acceptance_for_the_same_candidate() {
     let candidate = h.board().current_candidate().unwrap().clone();
     let original_notes = output_of(&h, "notes");
     let candidate_subject = format!("acceptance:{}@{}", candidate.rec.id, candidate.data.commit);
+    let requirements = h
+        .crit_ids()
+        .iter()
+        .map(|id| format!("+{id}@1"))
+        .collect::<String>();
     assert_eq!(
         first[0].data.subject_id,
         format!(
-            "{candidate_subject}+{}@{}",
+            "{candidate_subject}+{}@{}{requirements}",
             original_notes.rec.id, original_notes.data.submitted_rev
         )
     );
@@ -568,7 +612,7 @@ fn revised_release_notes_require_fresh_acceptance_for_the_same_candidate() {
     assert_eq!(
         next[0].data.subject_id,
         format!(
-            "{candidate_subject}+{}@{}",
+            "{candidate_subject}+{}@{}{requirements}",
             revised_notes.rec.id, revised_notes.data.submitted_rev
         )
     );
@@ -763,7 +807,13 @@ fn user_acceptance_uses_the_candidate_when_the_document_is_skipped() {
     assert!(board.output_for_phase("notes").is_none());
     assert_eq!(
         questions[0].data.subject_id,
-        format!("acceptance:{}@{}", candidate.rec.id, candidate.data.commit)
+        format!(
+            "acceptance:{}@{}+{}@1+{}@1",
+            candidate.rec.id,
+            candidate.data.commit,
+            h.crit_ids()[0],
+            h.crit_ids()[1]
+        )
     );
     h.answer(&questions[0].rec.id, answer_opt(accord_board::OPT_ACCEPT));
     assert_eq!(h.obj_state().0, ObjectiveState::Completed);
@@ -1132,6 +1182,7 @@ fn verification_handoff_survives_restart_with_custom_and_skipped_phases() {
     let job = h.run_until(JobKind::Verify);
     let mut input = job_input(&job);
     let total = input.to_string().len();
+    assert!(input.get("criterion_revisions").is_none());
     let snapshot = input
         .as_object_mut()
         .unwrap()

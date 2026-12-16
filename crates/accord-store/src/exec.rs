@@ -225,6 +225,25 @@ impl ReadTx<'_> {
         )
     }
 
+    /// Jobs identified as the askers of questions that will be displayed.
+    pub fn inbox_jobs(&self, objective_id: &str, include_closed: bool) -> Result<Vec<Job>> {
+        let filter = if include_closed {
+            ""
+        } else {
+            "AND state = 'open'"
+        };
+        self.query_all(
+            &format!(
+                "SELECT {JOB_COLS} FROM jobs WHERE objective_id = ?1 AND id IN
+                (SELECT json_extract(data, '$.ticket.job_id') FROM records
+                 WHERE objective_id = ?1 AND kind = 'question' {filter})
+                 ORDER BY created_at, id"
+            ),
+            [objective_id],
+            scan_job,
+        )
+    }
+
     /// All jobs in `state`, ordered by (created_at, id).
     pub fn list_jobs_by_state(&self, state: JobState) -> Result<Vec<Job>> {
         self.query_all(
@@ -346,6 +365,19 @@ impl ReadTx<'_> {
         self.query_all(
             &format!("SELECT {ATTEMPT_COLS} FROM attempts WHERE job_id = ?1 ORDER BY n"),
             [job_id],
+            scan_attempt,
+        )
+    }
+
+    /// Preserve list_jobs ordering, then attempt number within each job.
+    pub fn list_objective_attempts(&self, objective_id: &str) -> Result<Vec<Attempt>> {
+        self.query_all(
+            &format!(
+                "SELECT {ATTEMPT_COLS} FROM attempts JOIN
+                (SELECT id AS job, created_at FROM jobs WHERE objective_id = ?1)
+                ON job_id = job ORDER BY created_at, job, n"
+            ),
+            [objective_id],
             scan_attempt,
         )
     }

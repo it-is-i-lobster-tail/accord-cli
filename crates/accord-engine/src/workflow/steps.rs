@@ -6,10 +6,9 @@
 
 use accord_board::{Board, OPT_ACCEPT, OPT_APPROVE, OPT_REJECT};
 use accord_core::record::{
-    Approval, ApprovalState, BaselineState, BriefState, CandidateState, Escalation, Exception,
-    ExceptionState, Finding, FindingState, Kind, ObjectiveState, OutputState, Plan, PlanState,
-    Question, QuestionOption, QuestionState, Ref, Route, Severity, Task, TaskCommit, TaskState,
-    Verdict,
+    Approval, ApprovalState, BaselineState, BriefState, CandidateState, Escalation, Finding,
+    FindingState, Kind, ObjectiveState, OutputState, Plan, PlanState, Question, QuestionOption,
+    QuestionState, Ref, Route, Severity, Task, TaskCommit, TaskState, Verdict,
 };
 use accord_core::{IntegrationOutcome, IntegrationRequest, Persona, Record, Result};
 use accord_plan::{NoAccordStep, OnNoAccord, PhaseKind, ResolvedPhase};
@@ -226,9 +225,9 @@ impl Wtx<'_, '_> {
 
     // ------------------------------------------------------------ no breakdown
 
-    /// Without a breakdown phase the service writes the work plan: one task
-    /// covering every active criterion, approved by the coordinator. A new
-    /// plan replaces it when criteria change. Returns whether it wrote one.
+    /// Without breakdown the service initially plans one task for all
+    /// criteria. Subsequent plans retain approved work and add a dependent
+    /// task for missing criteria. Returns whether it wrote a plan.
     pub(crate) fn auto_plan(&mut self, b: &Board) -> Result<bool> {
         let crits: Vec<String> = b
             .active_criteria()
@@ -252,7 +251,7 @@ impl Wtx<'_, '_> {
                 b.approved_baseline()
                     .is_some_and(|bl| bl.rec.id != lp.data.baseline.id)
             });
-        // Earlier service tasks are replaced (approved work stays in git).
+        // Carry forward approved work unless the design has changed.
         let mut kept: Vec<Ref> = Vec::new();
         for t in b.work_tasks() {
             if !t.data.corrects_finding.is_empty() {
@@ -265,9 +264,9 @@ impl Wtx<'_, '_> {
                 self.set_state(&t.rec.id, TaskState::Cancelled.as_str(), COORDINATOR)?;
                 continue;
             }
-            if t.data.criteria.iter().all(|c| crits.contains(c)) && t.state == TaskState::Approved {
+            if t.state == TaskState::Approved {
                 kept.push(t.rec.to_ref());
-            } else if t.state != TaskState::Approved {
+            } else {
                 self.set_state(&t.rec.id, TaskState::Cancelled.as_str(), COORDINATOR)?;
             }
         }
@@ -284,10 +283,18 @@ impl Wtx<'_, '_> {
         if !missing.is_empty() || kept.is_empty() {
             let task = Task {
                 title: od.title.clone(),
-                description: format!(
-                    "{}\n\n(The plan has no breakdown phase: this one task covers every criterion.)",
-                    od.description
-                ),
+                description: if kept.is_empty() {
+                    format!(
+                        "{}\n\n(The plan has no breakdown phase: this one task covers every criterion.)",
+                        od.description
+                    )
+                } else {
+                    format!(
+                        "{}\n\nExtend the approved implementation to cover the additional criteria listed for this task.",
+                        od.description
+                    )
+                },
+                deps: kept.iter().map(|r| r.id.clone()).collect(),
                 criteria: if kept.is_empty() {
                     crits.clone()
                 } else {
@@ -559,21 +566,27 @@ impl Wtx<'_, '_> {
         }
     }
 
-    fn no_accord_question(&self, _b: &Board, what: &NoAccord) -> Question {
+    fn no_accord_question(&self, b: &Board, what: &NoAccord) -> Question {
         let mut q = self.no_accord_question_text(what);
         q.escalation = Some(what.escalation());
+        if q.accepts_text_only() {
+            q.context
+                .push_str(" Answer with text alone to hand the author guidance for another round.");
+        }
+        if let NoAccord::Correction { finding_id, .. } = what {
+            super::correction::describe_exception(b, &mut q, finding_id);
+        }
         q
     }
 
     fn no_accord_question_text(&self, what: &NoAccord) -> Question {
         let n = what.limit();
         let options = no_accord_options(what.what(), n);
-        let guidance = " Answer with text alone to hand the author guidance for another round.";
         match what {
             NoAccord::Design { done, .. } => Question {
                 title: "Design rounds exhausted".into(),
                 context: format!(
-                    "The architect and challenger have not converged after {done} design rounds. Both positions are in the design and decisions views.{guidance}"
+                    "The architect and challenger have not converged after {done} design rounds. Both positions are in the design and decisions views."
                 ),
                 options,
                 recommendation: "Read the latest challenge; continue if the disagreement looks resolvable, otherwise stop.".into(),
@@ -584,7 +597,7 @@ impl Wtx<'_, '_> {
             NoAccord::Breakdown { done, .. } => Question {
                 title: "Plan rounds exhausted".into(),
                 context: format!(
-                    "The planner and architect have not agreed on a plan after {done} rounds.{guidance}"
+                    "The planner and architect have not agreed on a plan after {done} rounds."
                 ),
                 options,
                 recommendation: "Read the architect's latest challenge; continue if it looks resolvable.".into(),
@@ -595,7 +608,7 @@ impl Wtx<'_, '_> {
             NoAccord::Review { task_id, cycles, .. } => Question {
                 title: format!("Task {task_id} reached its review-cycle limit"),
                 context: format!(
-                    "Task {task_id} has been challenged in review {cycles} times. The latest dissent is in the decisions view.{guidance}"
+                    "Task {task_id} has been challenged in review {cycles} times. The latest dissent is in the decisions view."
                 ),
                 options,
                 recommendation: "Read the reviewer's latest challenge; continue if the remaining disagreement looks resolvable.".into(),
@@ -606,7 +619,7 @@ impl Wtx<'_, '_> {
             NoAccord::Output { phase, done, .. } => Question {
                 title: format!("Phase {phase}: document rounds exhausted"),
                 context: format!(
-                    "The author and checker of phase {phase} have not converged after {done} rounds. The latest document and the checker's challenge are in the design and decisions views.{guidance}"
+                    "The author and checker of phase {phase} have not converged after {done} rounds. The latest document and the checker's challenge are in the design and decisions views."
                 ),
                 options,
                 recommendation: "Read the checker's latest challenge; continue if the disagreement looks resolvable, otherwise accept the latest document or stop.".into(),
@@ -619,7 +632,7 @@ impl Wtx<'_, '_> {
             } => Question {
                 title: "Correction rounds exhausted".into(),
                 context: format!(
-                    "Verification has sent work back for correction {rounds} times; finding {finding_id} needs another round. Accepting the latest result records an exception for the failing criteria.{guidance}"
+                    "Verification has sent work back for correction {rounds} times; finding {finding_id} needs another round."
                 ),
                 options,
                 recommendation: "Look at the failing criteria in the acceptance view; continue if the failures look fixable, or accept an exception.".into(),
@@ -714,49 +727,8 @@ impl Wtx<'_, '_> {
                 self.update(&rec.id, OutputState::Approved.as_str(), &d, COORDINATOR)?;
             }
             NoAccord::Correction { finding_id, .. } => {
-                if per == Persona::User {
-                    let criteria: Vec<String> = b
-                        .acceptance()
-                        .into_iter()
-                        .filter(|c| {
-                            c.required
-                                && c.status != accord_board::CriterionStatus::Satisfied
-                                && !c.excepted
-                        })
-                        .map(|c| c.criterion_id)
-                        .collect();
-                    let findings: Vec<String> = b
-                        .blocking_findings()
-                        .iter()
-                        .filter(|f| b.exception_covering(&f.rec.id).is_none())
-                        .map(|f| f.rec.id.clone())
-                        .collect();
-                    if criteria.is_empty() && findings.is_empty() {
-                        return Ok(());
-                    }
-                    let ex = Exception {
-                        criteria,
-                        findings: findings.clone(),
-                        rationale: why,
-                    };
-                    let id = self.derived_id(Kind::Exception.id_prefix());
-                    self.create(
-                        &id,
-                        Kind::Exception,
-                        "",
-                        ExceptionState::Accepted.as_str(),
-                        &ex,
-                        "user",
-                    )?;
-                    for fid in &findings {
-                        if let Some(f) = b.finding_by_id(fid)
-                            && f.state == FindingState::Routed
-                            && !f.data.corrective_task_id.is_empty()
-                        {
-                            self.retire_finding_work(&f.data.corrective_task_id, "")?;
-                        }
-                    }
-                } else if let Some(f) = b.finding_by_id(finding_id) {
+                // Human answers use the pinned scope in accept_correction.
+                if let Some(f) = b.finding_by_id(finding_id) {
                     // Still blocking in kind (so no duplicate is derived),
                     // but set aside; failing criteria keep blocking.
                     let mut d = f.data.clone();
@@ -937,6 +909,9 @@ impl Wtx<'_, '_> {
             return Ok(());
         }
         let b = self.board()?;
+        if !b.approval_subject_current(&q.subject_id) {
+            return Ok(());
+        }
         let Some((phase_id, rest)) = q.subject_id.split_once(':') else {
             return Ok(());
         };
@@ -964,6 +939,9 @@ impl Wtx<'_, '_> {
             return Ok(());
         }
         let b = self.board()?;
+        if b.acceptance_subject().as_ref() != Some(&q.subject_id) {
+            return Ok(());
+        }
         let Some(plan) = b.plan().cloned() else {
             return Ok(());
         };
@@ -1137,10 +1115,40 @@ impl Wtx<'_, '_> {
         Ok(())
     }
 
+    /// A question that no longer names the same decision must not block
+    /// the workflow. Settling will ask again if the decision is still due.
+    pub(crate) fn withdraw_stale_questions(&mut self, b: &Board) -> Result<bool> {
+        let mut changed = false;
+        for q in b.open_questions() {
+            let stale = match q.data.escalation {
+                Some(Escalation::CorrectionRounds) => !super::correction::current(b, &q.data),
+                Some(Escalation::PhaseApproval) => q
+                    .data
+                    .subject_id
+                    .split_once(':')
+                    .and_then(|(id, _)| b.plan()?.phase_by_id(id))
+                    .is_some_and(|phase| {
+                        (phase.is_changes() || phase.kind.builtin() == Some(PhaseKind::Implement))
+                            && !b.approval_subject_current(&q.data.subject_id)
+                    }),
+                Some(Escalation::Acceptance) => {
+                    b.acceptance_mode() != accord_plan::Acceptance::User
+                        || b.acceptance_subject().as_ref() != Some(&q.data.subject_id)
+                }
+                _ => false,
+            };
+            if stale {
+                self.set_state(&q.rec.id, QuestionState::Withdrawn.as_str(), COORDINATOR)?;
+                changed = true;
+            }
+        }
+        Ok(changed)
+    }
+
     /// Applies a no-accord answer other than stop: `accept` accepts the
     /// latest result; `continue` and guidance grant rounds (counted by
     /// `grants`).
-    pub(crate) fn on_no_accord_answer(&mut self, q: &Question) -> Result<()> {
+    pub(crate) fn on_no_accord_answer(&mut self, qid: &str, q: &Question) -> Result<()> {
         let Some(a) = &q.answer else {
             return Ok(());
         };
@@ -1158,11 +1166,22 @@ impl Wtx<'_, '_> {
                 cycles: 0,
                 limit: 0,
             },
-            Some(Escalation::CorrectionRounds) => NoAccord::Correction {
-                finding_id: String::new(),
-                rounds: 0,
-                limit: 0,
-            },
+            Some(Escalation::CorrectionRounds) => {
+                if a.option_key != OPT_ACCEPT_LATEST {
+                    return Ok(());
+                }
+                // Check again inside the answer transaction (including
+                // legacy unpinned questions and multi-change reports).
+                if let Some(scope) = &q.correction
+                    && super::correction::current(&b, q)
+                {
+                    return self.accept_correction(&b, scope, &note);
+                }
+                let mut stale = q.clone();
+                stale.answer = None;
+                self.update(qid, QuestionState::Withdrawn.as_str(), &stale, COORDINATOR)?;
+                return Ok(());
+            }
             Some(Escalation::OutputRounds) => NoAccord::Output {
                 phase: q
                     .subject_id
