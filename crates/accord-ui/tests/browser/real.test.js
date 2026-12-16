@@ -311,9 +311,13 @@ async function noToast(page) {
     await page.locator('.problems-ok', { hasText: 'Valid' }).waitFor();
     check(!fs.existsSync(path.join(cfg, 'skills', 'claude-docs')), 'validating a selection does not copy the skill');
     await page.getByLabel('Sections').getByRole('link', { name: 'Plans', exact: true }).click();
+    // A status request consumes outside edits. Finish the Plans refresh
+    // before creating the change that the Selector should report.
+    const plansStatus = page.waitForResponse('**/ui/api/status');
     await page.getByRole('button', { name: 'Discard changes' }).click();
     await page.locator('.plan-card').first().waitFor();
 
+    await (await plansStatus).finished();
     console.log('edits made outside Accord');
     await noToast(page);
     const broken = before.replace('name: standard', 'name: broken').replace('max_rounds: 3', 'max_rounds: 0');
