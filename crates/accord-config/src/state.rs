@@ -30,6 +30,8 @@ pub struct FileProblems {
 /// change).
 #[derive(Debug, Clone)]
 pub(crate) struct State {
+    pub roots: Vec<(&'static str, PathBuf)>,
+    installed: std::cell::OnceCell<crate::installed::Catalog>,
     pub root: PathBuf,
     /// `plans/<stem>.yaml` → text (every `*.yaml`, valid name or not).
     pub plans: BTreeMap<String, String>,
@@ -81,6 +83,8 @@ impl State {
             }
         }
         Ok(State {
+            roots: Vec::new(),
+            installed: Default::default(),
             root: root.to_path_buf(),
             plans,
             selector: read_text(&files::selector_path(root))?,
@@ -123,10 +127,18 @@ impl State {
         }
     }
 
+    pub fn installed(&self) -> &crate::installed::Catalog {
+        self.installed.get_or_init(|| {
+            let mut catalog = crate::installed::discover(&self.roots);
+            catalog.retain(|name, _| !self.skills.contains_key(name));
+            catalog
+        })
+    }
+
     pub fn evaluate(&self, config: &accord_core::Config) -> Evaluated {
         let ctx = Ctx {
             config,
-            skills: self.skills.keys().cloned().collect(),
+            state: self,
         };
         let mut library = PlanLibrary::builtin(&ctx);
         let mut problems = BTreeMap::new();
@@ -200,7 +212,7 @@ pub(crate) fn skill_problems(text: &str) -> Vec<Problem> {
 /// Profiles from the service configuration, skills from a [`State`].
 struct Ctx<'a> {
     config: &'a accord_core::Config,
-    skills: BTreeSet<String>,
+    state: &'a State,
 }
 
 impl ValidationContext for Ctx<'_> {
@@ -208,7 +220,7 @@ impl ValidationContext for Ctx<'_> {
         self.config.profiles.get(name).map(|p| p.provider.clone())
     }
     fn skill_exists(&self, name: &str) -> bool {
-        self.skills.contains(name)
+        self.state.skills.contains_key(name) || self.state.installed().contains_key(name)
     }
 }
 

@@ -36,8 +36,11 @@ function git(...args) {
 }
 
 async function startDaemon() {
+  const env = { ...process.env, HOME: home, ACCORD_HOME: home,
+    CLAUDE_CONFIG_DIR: path.join(home, '.claude'), CODEX_HOME: path.join(home, '.codex'),
+    HERMES_HOME: path.join(home, '.hermes') };
   const child = spawn(path.join(binDir, 'accordd'), ['--home', home, '--bind', '127.0.0.1:0', '--no-scheduler'],
-    { stdio: ['ignore', 'ignore', 'pipe'] });
+    { env, stdio: ['ignore', 'ignore', 'pipe'] });
   let err = '';
   child.stderr.on('data', (d) => { err += d; });
   const ep = path.join(home, 'endpoint.json');
@@ -86,8 +89,6 @@ async function noToast(page) {
     daemon = await startDaemon();
     const { base, token } = daemon;
     console.log(`accordd at ${base} (home ${home})`);
-    accord('plan', 'init');
-    check(git('log', '-1', '--format=%s').includes('built-in plans'), 'accord plan init committed the built-ins');
     const uiLine = accord('ui').trim();
     const signInPrefix = `${base}#token=`;
     const editorToken = uiLine.slice(signInPrefix.length);
@@ -105,6 +106,29 @@ async function noToast(page) {
     check(!page.url().includes(editorToken) && !page.url().includes(token), 'address bar has no token');
     check(await page.evaluate((session) => sessionStorage.getItem('accord-ui-token') === session, editorToken),
       'the editor runs with the session token');
+    await page.goto(`${base}#/selector`);
+    await page.getByRole('radiogroup', { name: 'Mode' }).getByText('Agent decides').click();
+    const instructions = page.getByLabel('Instructions', { exact: true });
+    check((await instructions.inputValue()).includes('Trivial'), 'starter instructions in a new selector');
+    for (const [level, plan] of Object.entries({ trivial: 'quick', small: 'standard', medium: 'full', large: 'full' })) {
+      check(await page.getByLabel(`Plan for ${level}`).inputValue() === plan, `starter rule for ${level}`);
+    }
+    await instructions.scrollIntoViewIfNeeded();
+    await shot(page, 'selector-starter');
+    await instructions.fill('My custom guidance');
+    await page.getByLabel('Plan for small').selectOption('');
+    await page.getByText('Fill missing defaults').click();
+    check(await instructions.inputValue() === 'My custom guidance', 'fill preserves edited guidance');
+    check(await page.getByLabel('Plan for small').inputValue() === 'standard', 'fill restores missing rule');
+    await page.locator('.problems-ok', { hasText: 'Valid' }).waitFor();
+    await page.getByRole('link', { name: 'Plans', exact: true }).click();
+    await page.getByRole('button', { name: 'Discard changes' }).click();
+    await page.getByRole('heading', { name: 'Plans', level: 1 }).waitFor();
+    await page.locator('.plan-card').first().waitFor();
+    check(!fs.existsSync(path.join(cfg, 'selector.yaml')), 'preview leaves configuration untouched');
+    accord('plan', 'init');
+    check(git('log', '-1', '--format=%s').includes('built-in plans'), 'accord plan init committed the built-ins');
+    await page.reload();
     const cards = page.locator('.plan-card');
     await cards.first().waitFor();
     check((await cards.count()) === 3, 'three plans (the built-ins) listed');
@@ -188,10 +212,14 @@ async function noToast(page) {
     await tm.locator('.phase-id', { hasText: 'threat-model' }).waitFor();
     check(await tm.getByText('A document.').isVisible(), 'the custom phase says it produces a document');
     await tm.getByRole('button', { name: 'Move threat-model up' }).click();
+    const implPhase = page.locator('[data-path="phases[1]"]');
+    await implPhase.locator('.phase-head').click();
     await page.locator('[data-path="phases[1]"] .pgroup-summary', { hasText: 'Data' }).click();
+    await implPhase.getByRole('radiogroup', { name: 'Author inputs' }).getByText('Custom').click();
     const implChip = page.locator('[data-path="phases[1]"]').getByRole('group', { name: 'Earlier phases' }).getByRole('button', { name: 'threat-model', exact: true });
     await implChip.waitFor();
     await implChip.click();
+    await implPhase.getByRole('group', { name: 'Built-in items' }).getByText('Include defaults').click();
     await page.waitForFunction(() => document.querySelector('.code-text').value.includes('inputs: [threat-model]'));
     await page.waitForFunction(() => !document.querySelector('.page-actions .btn-primary').disabled);
     check(true, 'the daemon validates the input of the earlier document');
@@ -227,6 +255,18 @@ async function noToast(page) {
     await page.locator('.plan-card', { hasText: 'site' }).click();
     await page.getByLabel('Notes').waitFor();
     check(await page.getByLabel('Name').evaluate((e) => e.readOnly), 'an existing project\'s name is read-only');
+    if (process.platform === 'darwin') {
+      const pick = page.getByRole('button', { name: 'Choose folder' });
+      const repo = page.getByLabel('Repository', { exact: true });
+      await page.route('**/ui/api/choose-folder', r => r.fulfill({ json: { path: null } }), { times: 1 });
+      await pick.click();
+      await pick.waitFor();
+      check(await repo.inputValue() === repoDir, 'cancelling leaves the path intact');
+      await page.route('**/ui/api/choose-folder', r => r.fulfill({ json: { path: repoDir + ' with space' } }), { times: 1 });
+      await pick.click();
+      await page.waitForFunction(() => document.querySelector('.repository-input input').value.endsWith(' with space'));
+      check(true, 'native picker response updates the editable path');
+    }
     await page.getByLabel('Notes').fill('Static site. Content changes only.');
     await page.waitForFunction(() => !document.querySelector('.page-actions .btn-primary').disabled);
     await shot(page, 'real-project-edit');
@@ -239,6 +279,40 @@ async function noToast(page) {
     check(/web editor/i.test(git('log', '-1', '--format=%s%n%b')), 'project commit by the web editor');
     const shown = JSON.parse(accord('project', 'show', 'site'));
     check(shown.project.notes === 'Static site. Content changes only.', 'accord project show sees the edit');
+
+    console.log('installed skills');
+    await noToast(page);
+    for (const sub of ['.claude/skills/synced/team/docs', '.codex/skills/.system/docs', '.hermes/skills/office/docs']) {
+      const folder = path.join(home, sub);
+      fs.mkdirSync(folder, { recursive: true });
+      fs.writeFileSync(path.join(folder, 'SKILL.md'), 'Instructions from ' + sub);
+    }
+    await page.goto(`${base}#/skills`);
+    await page.getByLabel('Search skills').fill('hermes');
+    check(await page.locator('.side-list a:visible').count() === 1, 'filter installed skills by app');
+    await page.locator('.side-list a', { hasText: 'hermes-docs' }).click();
+    const preview = page.getByLabel('SKILL.md', { exact: true });
+    check((await preview.inputValue()).includes('.hermes') && !(await preview.isEditable()), 'installed skill opens read-only');
+    await page.goto(`${base}#/plans/full`);
+    await page.locator('.phase-list').screenshot({ path: path.join(shots, 'phase-overview.png') });
+    const research = page.locator('.phase-card').first();
+    await research.locator('.phase-head').click();
+    await research.locator('.pgroup-summary', { hasText: 'Tools and skills' }).click();
+    await research.getByText('Edit agent skills').click();
+    const picker = page.locator('[data-path="agents.researcher.skills"] select');
+    await picker.waitFor();
+    for (const app of ['claude', 'codex', 'hermes']) {
+      check(await picker.locator(`option[value="${app}-docs"]`).count() === 1, app + ' skill available on the agent');
+    }
+    await picker.selectOption('claude-docs');
+    const confirm = page.getByRole('button', { name: 'Edit with the form', exact: true });
+    if (await confirm.isVisible()) await confirm.click();
+    await page.waitForFunction(() => document.querySelector('.code-text')?.value.includes('claude-docs'));
+    await page.locator('.problems-ok', { hasText: 'Valid' }).waitFor();
+    check(!fs.existsSync(path.join(cfg, 'skills', 'claude-docs')), 'validating a selection does not copy the skill');
+    await page.getByLabel('Sections').getByRole('link', { name: 'Plans', exact: true }).click();
+    await page.getByRole('button', { name: 'Discard changes' }).click();
+    await page.locator('.plan-card').first().waitFor();
 
     console.log('edits made outside Accord');
     await noToast(page);
@@ -257,6 +331,9 @@ async function noToast(page) {
     await page.goto(`${base}#/plans/full`);
     await page.locator('.code-text').waitFor();
     const fullImpl = page.locator('.phase-card', { has: page.locator('.phase-id', { hasText: /^implement$/ }) });
+    await fullImpl.locator('.phase-head').scrollIntoViewIfNeeded();
+    await shot(page, 'phase-list');
+    await fullImpl.locator('.phase-head').click();
     await fullImpl.locator('.pgroup-summary', { hasText: 'Communication' }).click();
     await fullImpl.locator('.chain-step', { hasText: 'design' }).first().waitFor();
     check(true, 'the built-in full plan shows its consult-design chain in the form');

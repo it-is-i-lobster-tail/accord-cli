@@ -22,7 +22,12 @@ default_difficulty: medium     # trivial | small | medium | large
 agent:                         # the selector agent (mode: agent)
   profile: claude              # a profile in config.json; a cheap, fast one is best
   instructions: |
-    Judge by blast radius and uncertainty, not by line count.
+    Check the affected code and tests. Choose the highest level that fits.
+    Trivial — wording, formatting or a typo with no behavior change.
+    Small — one isolated fix with a clear regression test.
+    Medium — a feature spanning components or a change to a shared interface.
+    Large — a migration, permissions change or hard-to-reverse operation.
+    Explain the main risk. If scope is unclear, choose the higher level and say why.
 
 confirm: never                 # never | always | large   (ask the user to confirm the selection)
 agent_levels: true             # false: every agent uses its `default` profile

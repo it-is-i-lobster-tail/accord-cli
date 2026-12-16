@@ -72,12 +72,11 @@ function talkBlock(phase, i, ctx) {
   const notArray = phase.talk_to !== undefined && !Array.isArray(phase.talk_to);
   return h('div', { class: 'data-block', dataset: { path: `${base}.talk_to` } },
     h('div', { class: 'block-head' },
-      h('span', { class: 'block-title', text: 'Talks to' }),
-      list.length ? null : h('span', { class: 'pill', text: 'Nobody' })),
+      h('span', { class: 'block-title', text: 'Contacts' })),
     list.length ? h('div', { class: 'talk-head', 'aria-hidden': 'true' }, h('span', { text: 'Who' }), h('span', { text: 'When' }), h('span', { text: 'At most' }), h('span'))
       : h('p', { class: 'hint', text: earlier.length
-        ? 'Its agents may consult no other phase. They may still ask you if questions are allowed.'
-        : 'The first phase can only ask you: there is no earlier phase to consult.' }),
+        ? 'Add a person or earlier phase the agent can consult.'
+        : 'Only you can be a contact for the first phase.' }),
     notArray ? yamlNote('Not a list — edit in YAML.') : null,
     list.length ? h('ul', { class: 'talk-list' }, list.map((e, j) => talkRow(e, j, i, ctx))) : null,
     h('div', { class: 'field-errors' }),

@@ -408,7 +408,7 @@ export async function planEditor(main, name, params) {
   head.querySelector('.page-title').append(badge(srcLabel, srcKind, srcTitle));
   head.prepend(h('a', { class: 'crumb', href: '#/plans' }, icon('back', 14), h('span', { text: 'Plans' })));
 
-  const env = { profiles, skills: skills.map((s) => s.name), builtins: schemaData && schemaData.builtin_outputs };
+  const env = { profiles, skills: skills.map((s) => ({ value: s.name, label: s.name, group: s.source || 'Accord' })), builtins: schemaData && schemaData.builtin_outputs };
   let lastCommit = null;
   const editor = docEditor({
     doc: 'plan',

@@ -413,6 +413,9 @@ pub struct ChangeNote {
 /// One skill of the skill list.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SkillSummary {
+    /// For read-only skills discovered in a local application's skill library.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
     pub name: String,
     /// The first heading or line of `SKILL.md`.
     pub title: String,

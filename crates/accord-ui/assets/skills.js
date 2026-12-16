@@ -29,15 +29,26 @@ export async function skillsPage(main, selected) {
     h('span', { class: 'side-item-meta', text: s.used_by.length ? `Used by ${s.used_by.join(', ')}` : 'Not used by any plan' }))));
   }
 
+  const search = h('input', { type: 'search', class: 'input', placeholder: 'Search skills or apps', 'aria-label': 'Search skills' });
+  const empty = h('p', { class: 'hint', hidden: true, text: 'No matching skills.' });
+  search.addEventListener('input', () => {
+    const q = search.value.toLowerCase().trim();
+    let count = 0;
+    for (const row of list.children) {
+      row.hidden = !row.textContent.toLowerCase().includes(q);
+      if (!row.hidden) count++;
+    }
+    empty.hidden = count > 0;
+  });
   const pane = h('section', { class: 'detail-pane', 'aria-label': 'Skill' });
   const layout = h('div', { class: 'master-detail' },
-    h('nav', { class: 'master-pane', 'aria-label': 'Skill list' }, skills.length ? list : h('div', { class: 'empty empty-inline' }, h('p', { text: 'No skills yet.' }))),
+    h('nav', { class: 'master-pane', 'aria-label': 'Skill list' }, skills.length ? [search, empty, list] : h('div', { class: 'empty empty-inline' }, h('p', { text: 'No skills yet.' }))),
     pane);
   clear(main).append(head, layout);
 
   if (!selected) {
     pane.append(emptyState(skills.length ? 'Choose a skill' : 'No skills yet',
-      skills.length ? 'Pick a skill on the left to read or edit its SKILL.md.' : 'A skill is a SKILL.md that plans can give to their agents.',
+      skills.length ? 'Select a skill to preview it. Skills from Claude, Codex and Hermes stay in their original apps. Add them to an agent in Plans.' : 'A skill is a SKILL.md that plans can give to their agents.',
       button('New skill', () => navigate('#/skills/new'), { variant: skills.length ? 'secondary' : 'primary', icon: 'plus' })));
     return {};
   }
@@ -53,6 +64,12 @@ export async function skillsPage(main, selected) {
     }
   }
   const summary = skills.find((s) => s.name === selected);
+  if (summary?.source) {
+    pane.append(h('div', { class: 'detail-head' }, h('h2', { text: selected })),
+      h('p', { class: 'hint', text: `Managed in ${summary.source}. Accord snapshots SKILL.md when a plan is selected. Scripts and supporting files stay in ${summary.source}.` }),
+      h('textarea', { class: 'input textarea mono skill-text', readonly: true, 'aria-label': 'SKILL.md', value: original }));
+    return {};
+  }
   let saved = isNew ? null : original;
   let savedName = selected;
   const nameId = nextId('skill-name');
@@ -79,6 +96,10 @@ export async function skillsPage(main, selected) {
     const name = isNew ? nameInput.value.trim() : selected;
     let baseline = name === savedName ? saved : null;
     if (isNew && name !== savedName && skills.some((s) => s.name === name)) {
+      if (skills.find(s => s.name === name)?.source) {
+        toast('That name belongs to an installed skill. Choose another name.', 'error');
+        return;
+      }
       try {
         baseline = (await api.skill(name)).markdown;
       } catch (e) {

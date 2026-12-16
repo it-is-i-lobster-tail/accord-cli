@@ -212,7 +212,8 @@ impl Wtx<'_, '_> {
         rationale: &str,
         actor: &str,
     ) -> Result<()> {
-        self.apply_plan_pinned(plan, commit, commit, rationale, actor)
+        let skills = self.eng.plan_source().pin_skills(plan, commit)?;
+        self.apply_plan_pinned(plan, commit, &skills, rationale, actor)
     }
 
     /// Saving an interface amendment advances the plan-file comparison

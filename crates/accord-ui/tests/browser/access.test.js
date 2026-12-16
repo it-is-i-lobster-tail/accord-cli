@@ -214,7 +214,7 @@ async function lowContrast(page) {
     await page.goto(`${d.base}#/plans/layout-small`);
     await page.getByRole('heading', { name: 'layout-small', level: 1 }).waitFor();
     // Open every agent card so their controls are part of the pass.
-    for (const s of await page.locator('.agent-card > summary, .pgroup > summary').all()) {
+    for (const s of await page.locator('.phase-details > summary, .agent-card > summary, .pgroup > summary').all()) {
       if (!(await s.evaluate((e) => e.parentElement.open))) await s.click();
     }
     await page.waitForTimeout(300);
@@ -337,7 +337,7 @@ async function lowContrast(page) {
           prev = name;
           await p.waitForFunction(() => !document.querySelector('.loading, .spinner') && document.querySelector('h1'), null, { timeout: 15000 });
           if (name.startsWith('plan')) {
-            for (const s of await p.locator('.agent-card > summary, .pgroup > summary').all()) { if (!(await s.evaluate((e) => e.parentElement.open))) await s.click(); }
+            for (const s of await p.locator('.phase-details > summary, .agent-card > summary, .pgroup > summary').all()) { if (!(await s.evaluate((e) => e.parentElement.open))) await s.click(); }
             await p.waitForTimeout(200);
           }
           const ov = await overflow(p);
@@ -370,13 +370,13 @@ async function lowContrast(page) {
       check(ms < 3000, `${width}px: 15 agents render in ${ms} ms`);
       check((await p.locator('.agent-card:not(.kind-card)').count()) === 15, `${width}px: all 15 agents are listed`);
       check((await p.locator('.phase-card').count()) === 12, `${width}px: all 12 phases are listed`);
-      for (const s of await p.locator('.agent-card > summary').all()) { if (!(await s.evaluate((e) => e.parentElement.open))) await s.click(); }
-      // Open all 36 phase groups at once; time until they are all built.
+      for (const s of await p.locator('.phase-details > summary, .agent-card > summary').all()) { if (!(await s.evaluate((e) => e.parentElement.open))) await s.click(); }
+      // Open all 48 phase groups at once; time until they are all built.
       const t2 = Date.now();
       await p.evaluate(() => { for (const d of document.querySelectorAll('.pgroup')) d.open = true; });
       await H.until('every group to be built', () => p.evaluate(() => [...document.querySelectorAll('.pgroup')].every((d) => d.querySelector('.group-body'))), 5000, 20);
       const openMs = Date.now() - t2;
-      check(openMs < 1500, `${width}px: all 36 phase groups open in ${openMs} ms`);
+      check(openMs < 1500, `${width}px: all 48 phase groups open in ${openMs} ms`);
       perf.push(`${width}px: render ${ms} ms, open all groups ${openMs} ms`);
       // A form edit that rebuilds the whole form (add an output) with everything open.
       const t3 = Date.now();

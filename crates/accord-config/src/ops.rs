@@ -584,6 +584,11 @@ impl ConfigRepo {
         let _g = self.guard()?;
         let outside = self.sync_locked()?;
         let state = self.read_state()?;
+        if state.installed().contains_key(name) {
+            return Err(Error::invalid(
+                "Installed skills are read-only. Edit them in their source app.",
+            ));
+        }
         check_revision(expected, state.skills.get(name).map(String::as_str))?;
         let before = state.evaluate(&self.config());
         let verb = if state.skills.contains_key(name) {
@@ -616,6 +621,11 @@ impl ConfigRepo {
         let _g = self.guard()?;
         let outside = self.sync_locked()?;
         let state = self.read_state()?;
+        if state.installed().contains_key(name) {
+            return Err(Error::invalid(
+                "Installed skills are read-only. Edit them in their source app.",
+            ));
+        }
         check_revision(expected, state.skills.get(name).map(String::as_str))?;
         if !state.skills.contains_key(name) {
             return Err(Error::not_found(format!("no skill {name:?}")));

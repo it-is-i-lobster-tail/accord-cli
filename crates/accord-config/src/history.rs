@@ -169,7 +169,7 @@ impl ConfigRepo {
         Ok(self.git().run(&args)?.trim_start_matches('\n').to_owned())
     }
 
-    fn content_at(&self, id: &str, rel: &str) -> Result<Option<Vec<u8>>> {
+    pub(crate) fn content_at(&self, id: &str, rel: &str) -> Result<Option<Vec<u8>>> {
         let spec = format!("{id}:{rel}");
         let blob = match self.git().run(&[
             "rev-parse",

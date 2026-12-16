@@ -14,6 +14,32 @@ import { rulesTable, statusFor, MODES } from './selector.js';
 
 const editHref = (name) => `#/projects/edit?name=${encodeURIComponent(name)}`;
 
+function repositoryInput(value, onChange, available) {
+  const input = textInput(value, onChange, { mono: true, placeholder: '/path/to/repo' });
+  if (!available) return input;
+  const pick = button('Choose folder', async () => {
+    const before = input.value;
+    pick.disabled = true;
+    pick.setAttribute('aria-busy', 'true');
+    pick.querySelector('span').textContent = 'Choosing…';
+    try {
+      const { path } = await api.chooseFolder();
+      if (path && input.isConnected && !input.matches(':disabled') && input.value === before) {
+        input.value = path;
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+        input.focus();
+      }
+    } catch (err) {
+      if (input.isConnected) toast(err.message, 'error');
+    } finally {
+      pick.disabled = false;
+      pick.removeAttribute('aria-busy');
+      pick.querySelector('span').textContent = 'Choose folder';
+    }
+  }, { icon: 'projects' });
+  return h('div', { class: 'control repository-input' }, input, pick);
+}
+
 /** The fields of one project. `base` is the problem path prefix. */
 function projectFields(p, base, mut, env, { nameEditable = true } = {}) {
   const planOpts = env.plans.filter((x) => x.valid).map((x) => ({ value: x.name, label: x.name }));
@@ -26,7 +52,7 @@ function projectFields(p, base, mut, env, { nameEditable = true } = {}) {
   return [
     h('div', { class: 'grid grid-2' },
       field('Name', nameInput, { path: `${base}.name`, hint: nameEditable ? 'Lowercase letters, digits, - and _.' : null }),
-      field('Repository', textInput(p.repo, (v) => mut((x) => setKey(x, 'repo', v)), { mono: true, placeholder: '/path/to/repo' }), { path: `${base}.repo`, hint: 'Absolute path; matched against the objective’s repository.' })),
+      field('Repository', repositoryInput(p.repo, (v) => mut((x) => setKey(x, 'repo', v)), env.folderPicker), { path: `${base}.repo`, hint: 'Use the repository root. Saving this path does not grant trust.' })),
     field('Plan', select(p.plan, planOpts, (v) => mut((x) => setKey(x, 'plan', v), true), { placeholder: 'Let the selector decide' }), { path: `${base}.plan`, hint: 'Objectives in this repository run this plan unless one is given when they start.' }),
     field('Notes', textArea(p.notes, (v) => mut((x) => setKey(x, 'notes', v)), { rows: 2, placeholder: 'Shown to apps and the selector agent choosing a plan for this project' }), { path: `${base}.notes` }),
     toggle('Override selector settings for this project', !!sel, (v) => mut((x) => {
@@ -157,7 +183,7 @@ async function projectEditor(main, name) {
   function render() {
     clear(formHost).append(h('div', { class: 'card project-card', dataset: { path: 'project' } },
       h('div', { class: 'field-errors' }),
-      projectFields(model, 'project', mut, { plans }, { nameEditable: isNew })));
+      projectFields(model, 'project', mut, { plans, folderPicker: doc.folder_picker }, { nameEditable: isNew })));
     paint();
   }
   function paint() {
@@ -295,7 +321,7 @@ async function projectsFile(main) {
     doc: 'projects',
     yaml: doc.yaml, parsed: doc.parsed, problems: doc.problems,
     validate: (y) => api.validateProjects(y),
-    renderForm: projectsForm({ plans }),
+    renderForm: projectsForm({ plans, folderPicker: doc.folder_picker }),
     formBanner: () => (doc.exists ? null : h('div', { class: 'banner banner-info' }, icon('book', 16),
       h('span', { text: 'projects.yaml does not exist yet. Saving creates it.' }))),
     onChange: (st) => statusFor(st, saveBtn, status),

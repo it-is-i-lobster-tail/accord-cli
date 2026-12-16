@@ -482,7 +482,7 @@ impl ConfigBackend for RepoBackend {
     }
 
     async fn list_skills(&self) -> BackendResult<Vec<SkillSummary>> {
-        let skills = self
+        let (skills, installed) = self
             .run(None, |r| {
                 let list = r.list_skills()?;
                 let mut out = Vec::new();
@@ -490,12 +490,13 @@ impl ConfigBackend for RepoBackend {
                     let doc = r.get_skill(&s.name)?;
                     out.push((s, doc.content));
                 }
-                Ok(out)
+                Ok((out, r.installed_skills()?))
             })
             .await?;
         Ok(skills
             .into_iter()
             .map(|(s, text)| SkillSummary {
+                source: None,
                 title: s.description.clone().unwrap_or_else(|| {
                     text.lines()
                         .map(|l| l.trim().trim_start_matches('#').trim())
@@ -507,16 +508,26 @@ impl ConfigBackend for RepoBackend {
                 used_by: s.referenced_by,
                 name: s.name,
             })
+            .chain(installed.into_iter().map(|s| SkillSummary {
+                source: Some(s.source.to_owned()),
+                title: format!("Managed by {}", s.source),
+                bytes: s.bytes,
+                name: s.name,
+                used_by: s.used_by,
+            }))
             .collect())
     }
 
     async fn get_skill(&self, name: &str) -> BackendResult<Skill> {
         let n = name.to_owned();
-        let s = self.run(None, move |r| r.get_skill(&n)).await?;
-        Ok(Skill {
-            name: s.summary.name,
-            markdown: s.content,
+        self.run(None, move |r| {
+            let markdown = match r.installed_skill(&n)? {
+                Some(text) => text,
+                None => r.get_skill(&n)?.content,
+            };
+            Ok(Skill { name: n, markdown })
         })
+        .await
     }
 
     async fn save_skill(

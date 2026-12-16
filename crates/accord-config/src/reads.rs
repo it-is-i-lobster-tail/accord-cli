@@ -504,6 +504,30 @@ impl ConfigRepo {
         }
     }
 
+    /// Installed editor choices. Listing does not read Markdown or create snapshots.
+    pub fn installed_skills(&self) -> Result<Vec<crate::InstalledSkill>> {
+        let (state, ev) = self.current()?;
+        Ok(state
+            .installed()
+            .iter()
+            .map(|(name, skill)| {
+                let used = ev.skill_referrers(name);
+                crate::InstalledSkill {
+                    source: skill.source,
+                    name: name.clone(),
+                    bytes: skill.bytes,
+                    used_by: used,
+                }
+            })
+            .collect())
+    }
+
+    /// Preview an installed skill in the owner editor.
+    pub fn installed_skill(&self, name: &str) -> Result<Option<String>> {
+        let state = self.read_state()?;
+        state.installed().get(name).map(|s| s.text()).transpose()
+    }
+
     /// Every skill (`skills/<name>/SKILL.md`).
     pub fn list_skills(&self) -> Result<Vec<SkillSummary>> {
         let (state, ev) = self.current()?;

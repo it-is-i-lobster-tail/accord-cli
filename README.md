@@ -244,9 +244,32 @@ in again. The editor has form and YAML views kept in
 step, live validation, a per-difficulty preview, per-project editing and
 History with one-click rollback.
 
+**Plan setup.** In **Projects**, choose a repository folder on supported
+desktops or enter its absolute path. Saving a path does not grant trust.
+The **Selector** starts in fixed mode. Choose **Agent decides** to review
+the suggested instructions and rules before saving. Trivial work uses
+`quick`, small work uses `standard`, and medium or large work uses `full`.
+
+**Installed skills.** Open **Skills** to search and preview skills from
+Claude, Codex and Hermes. In a plan, expand a phase and choose **Tools and
+skills → Edit agent skills**. The selection applies to every phase that
+uses that agent. Keep editing the original in its app.
+
+Accord looks for `SKILL.md` under `~/.claude/skills`, `~/.agents/skills`,
+`~/.codex/skills` and `~/.hermes/skills` in the service user's home.
+It respects `CLAUDE_CONFIG_DIR`, `CODEX_HOME` and `HERMES_HOME`.
+Names include the source, such as `hermes-docs`. A separate `--home`
+outside the configured Accord data directory disables discovery.
+When an objective adopts a plan, Accord snapshots only the selected
+installed instructions in its local configuration Git repository.
+Later edits apply to future objectives. Scripts and supporting files
+stay in the original app.
+
 **Local tools.** Open **Local tools** to see whether the service finds
 `claude`, `codex` and `hermes` on its PATH. Use **Check again** after
-installing a tool or signing in. The page runs the Claude Code and Codex
+installing a tool or signing in. The editor reuses results for 60 seconds
+in the same tab. On your next visit after that, it shows the previous
+results while refreshing. The page runs the Claude Code and Codex
 login status commands and checks Hermes provider credentials separately.
 Filter **Hermes models** by provider or model ID. Listings may include
 cached or suggested models and do not guarantee permission to run each one.

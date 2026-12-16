@@ -43,7 +43,7 @@ function kindOptions(model, builtins) {
 export function profileOptions(profiles) {
   return profiles.map((p) => ({
     value: p.name,
-    label: `${p.name} — ${p.model}${p.effort ? ` · ${p.effort}` : ''}`,
+    label: `${p.name} — ${p.model || 'default model'}${p.effort ? ` · ${p.effort}` : ''}`,
     group: p.provider,
   }));
 }
@@ -93,7 +93,7 @@ function profileEditor(agent, path, ctx, env) {
 
   let body = null;
   if (mode === 'single') {
-    body = field('Profile', select(agent.profile, opts, (v) => mut((a) => { a.profile = v; }), { placeholder: 'Choose a profile…' }), { path: `${path.base}.profile` });
+    body = field('Profile', select(agent.profile, opts, (v) => mut((a) => { a.profile = v; }), { placeholder: 'Choose a profile…' }), { path: `${path.base}.profile`, hint: 'Claude Code and Codex run workers. Hermes connects as an MCP client.' });
   } else if (mode === 'list') {
     body = field('Profiles', chipList(agent.profile, (v) => mut((a) => { a.profile = v || []; }), { label: 'Profiles', suggestions: opts, placeholder: 'Add profile…' }),
       { path: `${path.base}.profile`, hint: 'Picked deterministically per objective and subject.' });
@@ -267,7 +267,7 @@ function humanSummary(phase) {
 function dataSummary(phase) {
   const outs = isObj(phase.outputs) ? Object.keys(phase.outputs) : [];
   const ins = Array.isArray(phase.inputs) ? phase.inputs : (Array.isArray(phase.handoff) ? phase.handoff : null);
-  const parts = [outs.length ? `${outs.length} output${outs.length === 1 ? '' : 's'}` : 'no outputs'];
+  const parts = [outs.length ? `${outs.length} output${outs.length === 1 ? '' : 's'}` : 'No custom outputs'];
   parts.push(ins ? `${ins.length} input${ins.length === 1 ? '' : 's'}` : 'default inputs');
   return parts.join(' · ');
 }
@@ -275,7 +275,7 @@ function dataSummary(phase) {
 function commsSummary(phase) {
   const parts = [];
   const talk = Array.isArray(phase.talk_to) ? phase.talk_to.filter(isObj).map((e) => (e.human === true ? 'you' : e.phase)) : [];
-  parts.push(talk.length ? `talks to ${talk.join(', ')}` : 'talks to nobody');
+  parts.push(talk.length ? `talks to ${talk.join(', ')}` : 'No contacts');
   if (isObj(phase.check)) parts.push(`no accord: ${chainText(phase.check.on_no_accord)}`);
   else if (phase.kind === 'verify' || phase.on_no_accord !== undefined) parts.push(`no accord: ${chainText(phase.on_no_accord)}`);
   return parts.join(' · ');
@@ -286,7 +286,12 @@ function phaseCard(phase, i, ctx, env) {
   const base = `phases[${i}]`;
   const count = model.phases.length;
   const agents = Object.keys(model.agents || {});
-  const mut = (fn, rerender) => ctx.update((m) => fn(m.phases[i], m), { rerender });
+  const mut = (fn, rerender) => ctx.update((m) => {
+    const oldId = phase.id;
+    fn(m.phases[i], m);
+    if (oldId !== phase.id && open.delete(oldId)) open.add(phase.id);
+    describe();
+  }, { rerender });
   const label = phase.id || phase.kind || `phase ${i + 1}`;
   const gkey = (g) => `${phase.id || `#${i}`}:${g}`;
 
@@ -324,42 +329,68 @@ function phaseCard(phase, i, ctx, env) {
   const approves = hm.approve === true || hm.approve === 'always' || hm.approve === 'when';
   const extra = Object.keys(phase).filter((k) => !PHASE_KEYS.has(k));
 
-  return h('li', { class: 'card phase-card', dataset: { path: base } },
-    h('div', { class: 'phase-head' },
-      h('span', { class: 'phase-num', text: String(i + 1), 'aria-hidden': 'true' }),
-      h('div', { class: 'phase-title' },
-        h('span', { class: 'phase-id mono', text: label }),
-        phase.kind ? h('span', { class: ['kind-chip', produces && 'kind-chip-custom'], text: phase.kind, title: produces ? `Custom kind: produces ${produces === 'document' ? 'a document' : 'a commit'}` : undefined }) : null,
-        phase.optional ? h('span', { class: 'tag', text: 'optional' }) : null,
-        approves ? h('span', { class: 'tag tag-accent', text: hm.approve === 'when' ? 'you approve when…' : 'you approve' }) : null),
-      h('div', { class: 'phase-actions' },
-        button('', () => move(-1), { variant: 'ghost', icon: 'up', small: true, label: `Move ${label} up`, disabled: i === 0, class: 'btn-sq' }),
-        button('', () => move(1), { variant: 'ghost', icon: 'down', small: true, label: `Move ${label} down`, disabled: i === count - 1, class: 'btn-sq' }),
-        button('', () => ctx.update((m) => { m.phases.splice(i, 1); }, { rerender: true }), { variant: 'ghost', icon: 'trash', small: true, label: `Remove ${label}`, class: 'btn-sq btn-danger-text' }))),
+  const open = ctx.ui.openPhases ||= new Set();
+  const owner = h('span', { class: 'phase-owner' });
+  const id = h('span', { class: 'phase-id', text: label });
+  const describe = () => {
+    id.textContent = phase.id || phase.kind || `Phase ${i + 1}`;
+    owner.textContent = [phase.agent || 'Choose an agent', check && `Review by ${check.agent || 'unassigned'}`].filter(Boolean).join(' · ');
+  };
+  describe();
+  const summary = h('summary', { class: 'phase-head' },
+    h('span', { class: 'phase-num', text: String(i + 1), 'aria-hidden': 'true' }),
+    h('div', { class: 'phase-title' }, id,
+      phase.kind && (produces || phase.kind !== label) ? h('span', { class: ['kind-chip', produces && 'kind-chip-custom'], text: phase.kind }) : null,
+      phase.optional ? h('span', { class: 'tag', text: 'Optional' }) : null,
+      approves ? h('span', { class: 'tag tag-accent', text: 'Your approval' }) : null,
+      owner));
+  const details = h('details', { class: 'phase-details', open: open.has(label) }, summary,
+    h('div', { class: 'phase-settings' },
     h('div', { class: 'field-errors' }),
     h('div', { class: 'grid grid-3' },
       field('Id', textInput(phase.id, (v) => mut((p) => setKey(p, 'id', v)), { mono: true }), { path: `${base}.id` }),
       field('Kind', select(phase.kind, kindOptions(model, KINDS), (v) => mut((p) => setKey(p, 'kind', v), true), { placeholder: 'Choose kind…' }), { path: `${base}.kind`, hint: kindHint }),
-      field('Agent', select(phase.agent, agents, (v) => mut((p) => setKey(p, 'agent', v)), { placeholder: agents.length ? 'Choose agent…' : 'Define an agent first' }), { path: `${base}.agent` })),
-    h('div', { class: 'grid grid-2' },
-      field('Extra tools', chipList(phase.tools, (v) => mut((p) => setKey(p, 'tools', v)), { label: 'Extra tools', mono: true, placeholder: 'Add tool, press Enter' }), { path: `${base}.tools` }),
-      field('Extra skills', chipList(phase.skills, (v) => mut((p) => setKey(p, 'skills', v)), { label: 'Extra skills', suggestions: env.skills, placeholder: 'Add skill…' }), { path: `${base}.skills` })),
+      field('Agent', select(phase.agent, agents, (v) => mut((p) => setKey(p, 'agent', v), true), { placeholder: agents.length ? 'Choose agent…' : 'Define an agent first' }), { path: `${base}.agent` })),
     h('div', { class: 'toggles' },
-      toggle('Optional', phase.optional === true, (v) => mut((p) => setKey(p, 'optional', v ? true : undefined), true), { path: `${base}.optional`, hint: 'The selector or you may skip it.' }),
+      toggle('Optional', phase.optional === true, (v) => mut((p) => setKey(p, 'optional', v ? true : undefined), true), { path: `${base}.optional`, hint: 'Can be skipped.' }),
       toggle('Checked by a second agent', !!check, (v) => mut((p) => {
         if (v) p.check = { agent: agents.find((a) => a !== p.agent) || agents[0], max_rounds: 3 };
         else delete p.check;
-      }, true), { path: `${base}.check`, hint: 'Without a check the result is accepted as submitted.' }),
+      }, true), { path: `${base}.check`, hint: check ? null : 'Accept the submitted result directly.' }),
       showCorrections ? field('Correction rounds', numberInput(phase.max_correction_rounds, (v) => mut((p) => setKey(p, 'max_correction_rounds', v)), { placeholder: '3' }),
         { path: `${base}.max_correction_rounds`, hint: 'Fix-and-retest rounds before no accord.' }) : null),
     checkBody,
     extra.length ? yamlNote(`Also set in YAML: ${extra.join(', ')}.`) : null,
     h('div', { class: 'pgroups' },
+      group(ctx, gkey('tools'), 'Tools and skills', [phase.tools, phase.skills].flat().filter(Boolean).join(', ') || 'Use agent settings', [`${base}.tools`, `${base}.skills`],
+        () => h('div', { class: 'group-body' }, h('div', { class: 'grid grid-2' },
+      field('Extra tools', chipList(phase.tools, (v) => mut((p) => setKey(p, 'tools', v)), { label: 'Extra tools', mono: true, placeholder: 'Add tool, press Enter' }), { path: `${base}.tools` }),
+      h('div', { class: 'field' }, h('span', { class: 'field-label', text: 'Agent skills' }),
+        button('Edit agent skills', (e) => {
+          const fields = e.currentTarget.closest('.form-root').querySelectorAll('[data-path]');
+          const target = [...fields].find(el => el.dataset.path === `agents.${phase.agent}.skills`);
+          if (target) {
+            target.closest('details').open = true;
+            target.scrollIntoView({ block: 'center' });
+            target.querySelector('select,button,a')?.focus({ preventScroll: true });
+          }
+        }, { small: true, disabled: !agents.includes(phase.agent) }))))),
+
       group(ctx, gkey('data'), 'Data', dataSummary(phase), [`${base}.outputs`, `${base}.inputs`, `${base}.handoff`, `${base}.check.inputs`, `${base}.check.handoff`], () => h('div', { class: 'group-body' },
         outputsBlock(phase, i, ctx, env), inputsBlock(phase, i, ctx, env),
         check ? inputsBlock(phase, i, ctx, env, true) : null)),
       group(ctx, gkey('comms'), 'Communication', commsSummary(phase), [`${base}.talk_to`, `${base}.questions`, `${base}.max_interface_requests`, `${base}.on_no_accord`, `${base}.check.on_no_accord`], () => communicationGroup(phase, i, ctx, env)),
-      group(ctx, gkey('human'), 'When I am needed', humanSummary(phase), [`${base}.human`], () => humanGroup(phase, i, ctx))));
+      group(ctx, gkey('human'), 'When I am needed', humanSummary(phase), [`${base}.human`], () => humanGroup(phase, i, ctx))),
+    h('div', { class: 'phase-actions' },
+        button('', () => move(-1), { variant: 'ghost', icon: 'up', small: true, label: `Move ${label} up`, disabled: i === 0, class: 'btn-sq' }),
+        button('', () => move(1), { variant: 'ghost', icon: 'down', small: true, label: `Move ${label} down`, disabled: i === count - 1, class: 'btn-sq' }),
+        button('', () => ctx.update((m) => { m.phases.splice(i, 1); }, { rerender: true }), { variant: 'ghost', icon: 'trash', small: true, label: `Remove ${label}`, class: 'btn-sq btn-danger-text' })),
+    ));
+  details.addEventListener('toggle', () => {
+    if (!details.isConnected) return;
+    if (details.open) open.add(phase.id || label); else open.delete(phase.id || label);
+  });
+  return h('li', { class: 'card phase-card', dataset: { path: base } }, details);
 }
 
 /** `env`: { profiles, skills (names) } → renderForm(ctx). */
@@ -402,6 +433,7 @@ export function planForm(env) {
           const ids = new Set(x.phases.map((q) => q && q.id));
           let id = addKind;
           for (let n = 2; ids.has(id); n += 1) id = `${addKind}-${n}`;
+          (ctx.ui.openPhases ||= new Set()).add(id);
           const p = { id, kind: addKind };
           if (agentNames.length) p.agent = agentNames[0];
           let at;
@@ -417,8 +449,12 @@ export function planForm(env) {
         }, { rerender: true });
       }, { icon: 'plus' })) : h('p', { class: 'hint', text: 'Every built-in kind is used; each may appear once. Define a kind of your own below to add more phases.' });
 
-    const phases = section('Phases', 'In order. Built-in kinds run research → design → breakdown → implement → integrate → verify, each at most once; phases of your own kinds go anywhere between them.',
+    const phases = section('Phases', 'Open a phase to edit its agent, review settings and handoff.',
       h('div', { dataset: { path: 'phases' } }, h('div', { class: 'field-errors' })),
+      m.phases.length > 1 ? h('div', { class: 'phase-bulk' }, ['Expand all', 'Collapse all'].map((label, index) =>
+        button(label, (e) => {
+          for (const d of e.currentTarget.closest('.form-section').querySelectorAll('.phase-details')) d.open = index === 0;
+        }, { small: true, variant: 'ghost' }))) : null,
       m.phases.length
         ? h('ol', { class: 'phase-list' }, m.phases.map((p, i) => phaseCard(p && typeof p === 'object' ? p : {}, i, ctx, env)))
         : h('div', { class: 'empty empty-inline' }, h('p', { text: 'No phases yet. A plan needs at least one.' })),

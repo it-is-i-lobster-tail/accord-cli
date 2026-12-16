@@ -45,6 +45,7 @@
 mod fsutil;
 mod git;
 mod history;
+mod installed;
 mod layout;
 mod ops;
 mod reads;
@@ -61,6 +62,7 @@ use serde::{Deserialize, Serialize};
 
 pub use git::GIT_TIMEOUT;
 pub use history::CommitInfo;
+pub use installed::InstalledSkill;
 pub use layout::ConfigFile;
 pub use ops::{InitEntry, InitOutcome};
 pub use reads::{
@@ -235,6 +237,7 @@ static LOCKS: LazyLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
 struct Inner {
+    roots: Vec<(&'static str, PathBuf)>,
     root: PathBuf,
     config: RwLock<accord_core::Config>,
     clock: Arc<dyn Clock>,
@@ -359,6 +362,7 @@ impl ConfigRepo {
         let repo = ConfigRepo {
             git: Git::new(root.clone()),
             inner: Arc::new(Inner {
+                roots: installed::roots(data_dir),
                 root,
                 config: RwLock::new(config.clone()),
                 clock,
@@ -589,7 +593,10 @@ impl ConfigRepo {
     }
 
     pub(crate) fn read_state(&self) -> Result<State> {
-        State::read(&self.inner.root).map_err(|e| fsutil::io_error(&self.inner.root, &e))
+        let mut state =
+            State::read(&self.inner.root).map_err(|e| fsutil::io_error(&self.inner.root, &e))?;
+        state.roots.clone_from(&self.inner.roots);
+        Ok(state)
     }
 
     /// The configuration as of now (after [`ConfigRepo::sync`]) and the

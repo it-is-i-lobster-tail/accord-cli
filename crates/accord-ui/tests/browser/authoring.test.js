@@ -135,6 +135,7 @@ async function saveDialog(page, message) {
     check((await phases.count()) === 4, 'four phases in kind order');
     check((await phases.locator('.phase-id').allTextContents()).join() === 'research,design,implement,verify', 'the phase order is research, design, implement, verify');
 
+    await page.locator('.phase-bulk').getByText('Expand all').click();
     const research = phases.nth(0);
     await research.locator('label.switch', { hasText: 'Optional' }).click();
     const design = phases.nth(1);
@@ -292,6 +293,7 @@ async function saveDialog(page, message) {
     await page.getByRole('heading', { name: PLAN, level: 1 }).waitFor();
     await page.locator('.code-text').waitFor();
     await page.getByLabel('Description', { exact: true }).first().fill('Version two of the docs plan.');
+    await page.locator('.phase-card').nth(2).locator('.phase-head').click();
     await page.locator('.phase-card').nth(2).getByLabel('Max rounds', { exact: true }).fill('4');
     await waitValid(page);
     await saveDialog(page, 'Version two');
@@ -356,6 +358,7 @@ async function saveDialog(page, message) {
     await page.goto(`${d.base}#/plans/new?from=${PLAN}`);
     await page.locator('.code-text').waitFor();
     await page.getByLabel('Name', { exact: true }).first().fill('typed-flow');
+    await page.locator('.phase-bulk').getByText('Expand all').click();
     const tcards = page.locator('.phase-card');
     const tDesign = tcards.nth(1);
     const tImpl = tcards.nth(2);
@@ -374,12 +377,14 @@ async function saveDialog(page, message) {
     check(await tDesign.locator('.builtin-list').isVisible() && (await tDesign.locator('.builtin-list').textContent()).includes('baseline'), 'the built-in fields of the kind are listed read-only');
 
     await tImpl.locator('.pgroup-summary', { hasText: 'Data' }).click();
+    await tImpl.getByRole('radiogroup', { name: 'Author inputs' }).getByText('Custom').click();
     const addField = tImpl.getByLabel('Add a field of an earlier phase');
     await addField.waitFor();
     const offered = await addField.locator('option').evaluateAll((os) => os.map((o) => o.value).filter(Boolean));
     check(offered.includes('design.risk') && offered.every((v) => /^(research|design)\./.test(v)), `the inputs picker offers only earlier phases' fields (${offered.length})`);
     check((await tcards.nth(0).locator('.pgroup-summary', { hasText: 'Data' }).count()) === 1, 'every phase has a Data group');
     await tImpl.getByRole('group', { name: 'Built-in items' }).getByRole('button', { name: 'objective', exact: true }).click();
+    await tImpl.getByRole('group', { name: 'Built-in items' }).getByText('Include defaults').click();
     await page.waitForFunction(() => document.querySelector('.code-text').value.includes('inputs: [objective]'));
     await tImpl.getByLabel('Add a field of an earlier phase').selectOption('design.risk');
     await page.waitForFunction(() => document.querySelector('.code-text').value.includes('inputs: [objective, design.risk]'));
@@ -399,7 +404,10 @@ async function saveDialog(page, message) {
     await expectInputs('Default', null);
     await inputs.getByText('None', { exact: true }).click();
     await expectInputs('None', '[]');
+    check(!await tVerify.getByLabel('Add a field of an earlier phase').isVisible(), 'None hides custom inputs');
+    await inputs.getByText('Custom').click();
     await tVerify.getByLabel('Add a field of an earlier phase').selectOption('implement.head');
+    await tVerify.getByRole('group', { name: 'Built-in items' }).getByText('Include defaults').click();
     await expectInputs('Custom', '[implement.head]');
     await tVerify.getByRole('button', { name: 'Remove implement.head' }).click();
     await expectInputs('None', '[]');

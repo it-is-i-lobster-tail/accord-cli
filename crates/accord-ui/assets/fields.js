@@ -280,7 +280,7 @@ export function outputsBlock(phase, i, ctx, env) {
   return h('div', { class: 'data-block' },
     h('div', { class: 'block-head' },
       h('span', { class: 'block-title', text: 'Outputs' }),
-      h('span', { class: 'block-note', text: names.length ? `Submitted by the author, ${scopeText(declaredScope)}.` : 'Typed fields the author must submit. None yet.' })),
+      h('span', { class: 'block-note', text: names.length ? `Submitted by the author, ${scopeText(declaredScope)}.` : 'Add fields the agent must return.' })),
     h('div', { dataset: { path: `${base}.outputs` } }, h('div', { class: 'field-errors' })),
     names.length ? h('ul', { class: 'out-list' }, names.map((n) => outputRow(n, outs[n], i, ctx, base))) : null,
     h('div', {}, button('Add output', () => ctx.update((m) => {
@@ -350,11 +350,12 @@ export function inputsBlock(phase, i, ctx, env, checker = false) {
         { value: 'custom', label: 'Custom', title: 'Start with the defaults and add or remove inputs' },
       ], (v) => set(v === 'default' ? undefined : (v === 'none' ? [] : ['$defaults'])), { label: `${role} inputs` })),
     h('p', { class: 'hint', text: mode === 'none'
-      ? 'No optional inputs. Choose an item or field below to add it.'
+      ? 'No optional inputs. Choose Custom to add fields.'
       : (phase.kind === 'verify'
         ? 'Default verification inputs exclude breakdown, implementation and other per-task outputs. Add specific fields explicitly.'
-        : 'Defaults include the usual items for this role and typed outputs from earlier phases. Preview shows the fields for each difficulty.') }),
+        : 'Use the role’s standard inputs and earlier outputs. See Preview for details.') }),
     usesHandoff ? yamlNote('Written as `handoff`, the older name. Editing here writes `inputs` instead.') : null,
+    mode === 'custom' ? [
     h('div', { class: 'pick-row' }, h('span', { class: 'pick-label', id: `${base}-items` }, 'Items'),
       h('div', { class: 'chip-toggles', role: 'group', 'aria-label': checker ? 'Checker items' : 'Built-in items' },
         chip('$defaults', 'Include defaults', 'Include role defaults alongside selected fields'), ITEMS.map((it) => chip(it, it)))),
@@ -363,6 +364,7 @@ export function inputsBlock(phase, i, ctx, env, checker = false) {
     earlier.length ? h('div', { class: 'pick-row' }, h('span', { class: 'pick-label' }, 'Fields'),
       h('div', { class: 'chips' }, h('ul', { class: 'chip-list', 'aria-label': 'Chosen fields' }, fieldChips), addField ? h('div', { class: 'chip-adder' }, addField) : null))
       : h('p', { class: 'hint', text: 'This is the first phase: there is nothing earlier to receive.' }),
+    ] : null,
     other.length ? yamlNote(`Also listed: ${other.join(', ')} — not an item or an earlier phase; see the problems.`) : null,
     h('div', { class: 'field-errors' }));
 }

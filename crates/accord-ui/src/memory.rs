@@ -313,6 +313,7 @@ impl MemoryBackend {
                     .unwrap_or_default()
                     .to_owned();
                 SkillSummary {
+                    source: None,
                     name: name.clone(),
                     title,
                     bytes: md.len() as u64,

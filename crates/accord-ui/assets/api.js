@@ -7,7 +7,41 @@ export function getToken() {
   try { return sessionStorage.getItem(KEY) || ''; } catch { return memoryToken; }
 }
 
+const TOOLS_KEY = 'accord-tools-v1';
+let toolsCache;
+let pending;
+
+export function cachedTools() {
+  if (!toolsCache) {
+    try { toolsCache = JSON.parse(sessionStorage.getItem(TOOLS_KEY)); } catch { /* storage unavailable */ }
+  }
+  return toolsCache;
+}
+
+export function scanTools() {
+  if (!pending) {
+    const token = getToken();
+    const scan = (async () => {
+      const flags = await api.tools();
+      if (getToken() !== token) throw new Error('Session changed');
+      const report = flags.claude || flags.codex || flags.hermes ? await api.toolStatus() : null;
+      const result = { flags, report, checkedAt: Date.now() };
+      if (pending === scan && getToken() === token) {
+        toolsCache = result;
+        try { sessionStorage.setItem(TOOLS_KEY, JSON.stringify(result)); } catch { /* memory only */ }
+      }
+      return result;
+    })().finally(() => { if (pending === scan) pending = null; });
+    pending = scan;
+  }
+  return pending;
+}
+
 export function setToken(token) {
+  if (token !== getToken()) {
+    pending = toolsCache = null;
+    try { sessionStorage.removeItem(TOOLS_KEY); } catch { /* memory only */ }
+  }
   try {
     if (token) sessionStorage.setItem(KEY, token);
     else sessionStorage.removeItem(KEY);
@@ -79,6 +113,7 @@ export const api = {
   selector: () => request('GET', '/selector'),
   validateSelector: (yaml) => request('POST', '/selector/validate', { yaml }),
   saveSelector: (yaml, message, expected_sha256) => request('PUT', '/selector', { yaml, message, expected_sha256 }),
+  chooseFolder: () => request('POST', '/choose-folder'),
   projects: () => request('GET', '/projects'),
   validateProjects: (yaml) => request('POST', '/projects/validate', { yaml }),
   saveProjects: (yaml, message, expected_sha256) => request('PUT', '/projects', { yaml, message, expected_sha256 }),

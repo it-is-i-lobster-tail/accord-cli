@@ -1,6 +1,6 @@
 // Shell: sign-in, navigation, the unsaved-changes guard and shared page parts.
 
-import { api, getToken, setToken } from './api.js';
+import { api, getToken, setToken, cachedTools, scanTools } from './api.js';
 import { h, clear, button, badge, errorState, dialog, toast, dismissToast, icon, shortId } from './dom.js';
 import { plansList, planEditor } from './plans.js';
 import { selectorPage } from './selector.js';
@@ -168,6 +168,7 @@ function hermesCatalog(providers) {
   filter();
   return h('section', { class: 'card tools-list' },
     h('div', { class: 'model-head' }, h('h2', {}, 'Hermes models ', summary), total ? search : null),
+    h('p', { class: 'hint model-note' }, 'Hermes can direct Accord over MCP. Its models are unavailable as worker profiles. Run ', h('code', { text: 'accord connect' }), ' for setup.'),
     list, h('p', { class: 'hint model-note', text: 'Hermes may include cached or suggested models. Access can vary by account. No prompts were sent.' }));
 }
 
@@ -178,41 +179,54 @@ function toolsPage(el) {
     ['hermes', 'Hermes', 'MCP client only'],
   ];
   const body = h('div', { class: 'page-body tools-page' });
+  const note = h('span', { class: 'hint', role: 'status' });
   const refresh = button('Check again', scan);
-  clear(el).append(pageHead('Local tools', 'Commands and sign-in status for the Accord service.', refresh), body);
+  clear(el).append(pageHead('Local tools', 'Commands and sign-in status for the Accord service.', note, refresh), body);
+  let last = cachedTools();
+  function display({ flags, report }) {
+    const count = tools.filter(([key]) => flags[key]).length;
+    const filter = body.querySelector('input[type=search]');
+    const active = filter && document.activeElement === filter;
+    clear(body).append(h('section', { class: 'card tools-list' },
+      h('h2', { text: `${count} of ${tools.length} commands found` }),
+      tools.map(([key, name, role]) => {
+        const login = key === 'hermes' ? report?.hermes?.login : report?.[key];
+        const state = h('div', { class: 'badges' }, flags[key]
+          ? [badge('Found'), login === true ? badge('Signed in', 'success')
+            : login === false ? badge('Signed out', 'warn') : badge('Sign-in unknown')]
+          : badge('Not found', 'warn'));
+        return h('div', { class: 'tool-row' },
+          h('div', {}, h('strong', { text: name }), ' ', h('code', { text: key }), h('p', { class: 'hint', text: role })), state);
+      })));
+    if (count < tools.length) body.append(h('p', {}, 'Install missing commands on the service’s PATH. Restart the service if PATH changes.'));
+    if (flags.hermes && report?.hermes?.login) body.append(hermesCatalog(report.hermes.providers));
+    body.append(h('p', { class: 'hint', text: 'Hermes sign-in reflects its provider credentials. Claude Code and Codex use their own logins.' }),
+      h('p', {}, 'Run ', h('code', { text: 'accord connect' }), ' in your terminal for MCP setup instructions.'));
+    const search = body.querySelector('input[type=search]');
+    if (search && filter) {
+      search.value = filter.value;
+      search.dispatchEvent(new Event('input'));
+      if (active) search.focus({ preventScroll: true });
+    }
+  }
   async function scan() {
     refresh.disabled = true;
-    clear(body).append(loading('Checking commands…'));
+    if (last) note.textContent = 'Refreshing…';
+    else clear(body).append(loading('Checking local tools…'));
     try {
-      const flags = await api.tools();
-      const count = tools.filter(([key]) => flags[key]).length;
-      const statuses = new Map();
-      clear(body).append(h('section', { class: 'card tools-list' },
-        h('h2', { text: `${count} of ${tools.length} commands found` }),
-        tools.map(([key, name, role]) => {
-          const state = h('div', { class: 'badges', 'aria-live': 'polite' }, flags[key] ? badge('Checking sign-in…') : badge('Not found', 'warn'));
-          if (flags[key]) statuses.set(key, state);
-          return h('div', { class: 'tool-row' },
-            h('div', {}, h('strong', { text: name }), ' ', h('code', { text: key }), h('p', { class: 'hint', text: role })), state);
-        })));
-      if (count < tools.length) body.append(h('p', {}, 'Install missing commands on the service’s PATH. Restart the service if PATH changes.'));
-      const report = count ? await api.toolStatus().catch(() => null) : null;
-      for (const [key, state] of statuses) {
-        const login = key === 'hermes' ? report?.hermes?.login : report?.[key];
-        clear(state).append(badge('Found'), login === true ? badge('Signed in', 'success')
-          : login === false ? badge('Signed out', 'warn') : badge('Sign-in unknown'));
-      }
-      if (flags.hermes && report?.hermes?.login) body.append(hermesCatalog(report.hermes.providers));
-      if (count && !report) body.append(h('p', { role: 'alert', text: 'Sign-in checks unavailable. Try again.' }));
-      body.append(h('p', { class: 'hint', text: 'Hermes sign-in reflects its provider credentials. Claude Code and Codex use their own logins.' }),
-        h('p', {}, 'Run ', h('code', { text: 'accord connect' }), ' in your terminal for MCP setup instructions.'));
+      last = await scanTools();
+      display(last);
+      note.textContent = '';
     } catch (err) {
-      clear(body).append(errorState('Could not check local tools', err, scan));
+      if (last) note.textContent = 'Refresh failed. Showing previous results.';
+      else clear(body).append(errorState('Could not check local tools', err, scan));
     } finally {
       refresh.disabled = false;
     }
   }
-  scan();
+  if (last) display(last);
+  const age = last && Date.now() - last.checkedAt;
+  if (!last || !(age >= 0 && age < 60_000)) scan();
 }
 
 function parseHash() {

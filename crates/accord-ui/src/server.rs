@@ -183,6 +183,7 @@ pub fn router(backend: Arc<dyn ConfigBackend>, auth: UiAuth) -> Router {
         )
         .route("/selector", get(get_selector).put(save_selector))
         .route("/selector/validate", post(validate_selector))
+        .route("/choose-folder", post(choose_folder))
         .route("/projects", get(get_projects).put(save_projects))
         .route("/projects/validate", post(validate_projects))
         .route(
@@ -622,7 +623,11 @@ async fn delete_plan(
 }
 
 async fn get_selector(State(s): State<AppState>) -> ApiResult {
-    ok(s.backend.get_selector().await?)
+    let mut doc = json!(s.backend.get_selector().await?);
+    let starter = accord_plan::SelectorSpec::from_yaml(accord_plan::builtin::SELECTOR_EXAMPLE)
+        .map_err(|_| BackendError::Internal("Invalid built-in selector".into()))?;
+    doc["starter"] = json!(starter);
+    ok(doc)
 }
 
 async fn validate_selector(State(s): State<AppState>, Json(b): Json<YamlBody>) -> ApiResult {
@@ -639,8 +644,14 @@ async fn save_selector(
         .await?)
 }
 
+async fn choose_folder() -> ApiResult {
+    ok(json!({ "path": crate::folder::choose().await? }))
+}
+
 async fn get_projects(State(s): State<AppState>) -> ApiResult {
-    ok(s.backend.get_projects().await?)
+    let mut doc = json!(s.backend.get_projects().await?);
+    doc["folder_picker"] = json!(crate::folder::available());
+    ok(doc)
 }
 
 async fn validate_projects(State(s): State<AppState>, Json(b): Json<YamlBody>) -> ApiResult {

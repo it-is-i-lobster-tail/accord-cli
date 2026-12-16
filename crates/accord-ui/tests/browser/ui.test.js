@@ -105,6 +105,9 @@ async function shot(page, name) {
     check(await page.getByText('Signed in', { exact: true }).count() === 2, 'Codex and Hermes signed in');
     check(await page.locator('.tool-row', { hasText: 'Claude Code' }).getByText('Signed out').isVisible(), 'Claude login separate from Hermes');
     await shot(page, 'tools');
+    await page.reload();
+    await filter.waitFor();
+    check(await page.getByText('Signed in', { exact: true }).count() === 2, 'fresh tool results survive reload');
     await filter.fill('mini');
     check(await page.locator('.tool-provider li').count() === 1, 'model search filters providers and models');
     await filter.fill('no-match');
@@ -113,6 +116,22 @@ async function shot(page, name) {
     await page.setViewportSize({ width: 390, height: 844 });
     await shot(page, 'tools-models-mobile');
     check(await page.locator('#main').evaluate(el => el.scrollWidth <= el.clientWidth), 'catalog fits mobile');
+    let release;
+    const pending = new Promise(resolve => { release = resolve; });
+    await page.route('**/ui/api/tools', async route => {
+      await pending;
+      await route.fulfill({ json: { claude: true, codex: true, hermes: true } });
+    }, { times: 1 });
+    await page.evaluate(() => {
+      const cache = JSON.parse(sessionStorage.getItem('accord-tools-v1'));
+      cache.checkedAt -= 60000;
+      sessionStorage.setItem('accord-tools-v1', JSON.stringify(cache));
+    });
+    await page.reload();
+    await page.getByText('Refreshing…').waitFor();
+    check(await filter.isVisible(), 'expired catalog stays visible during refresh');
+    release();
+    await page.getByText('Refreshing…').waitFor({ state: 'hidden' });
     await page.unroute('**/ui/api/tools/status');
     await page.route('**/ui/api/tools/status', route => route.fulfill({ json: { codex: null } }));
     await page.route('**/ui/api/tools', route => route.fulfill({ json: { claude: false, codex: true, hermes: false } }), { times: 1 });
@@ -369,12 +388,15 @@ async function shot(page, name) {
     await page.waitForFunction(() => /phases:\n  - id: threat-model\n    kind: threat-model\n/.test(document.querySelector('.code-text').value));
     check(true, 'the custom phase moved before implement');
     const impl = page.locator('[data-path="phases[1]"]');
+    await impl.locator('.phase-head').click();
     await impl.locator('.pgroup-summary', { hasText: 'Data' }).click();
     await page.locator('[data-path="phases[0]"] .pgroup-summary', { hasText: 'Data' }).click();
+    await impl.getByRole('radiogroup', { name: 'Author inputs' }).getByText('Custom').click();
     const chip = impl.getByRole('group', { name: 'Earlier phases' }).getByRole('button', { name: 'threat-model', exact: true });
     check(await chip.isVisible(), 'later phases offer the earlier phase as an input chip');
     check((await page.locator('[data-path="phases[0]"]').getByRole('group', { name: 'Earlier phases' }).count()) === 0, 'the first phase offers no earlier phase');
     await chip.click();
+    await impl.getByRole('group', { name: 'Built-in items' }).getByText('Include defaults').click();
     await page.waitForFunction(() => document.querySelector('.code-text').value.includes('inputs: [threat-model]'));
     check(true, 'the input chip writes the phase id');
     await page.waitForFunction(() => !document.querySelector('.page-actions .btn-primary').disabled);
@@ -428,6 +450,7 @@ async function shot(page, name) {
     await page.waitForFunction(() => document.querySelector('.problems-ok')?.textContent.includes('Valid'));
     const notes = page.locator('.phase-card', { has: page.locator('.phase-id', { hasText: /^notes$/ }) });
     const write = page.locator('.phase-card', { has: page.locator('.phase-id', { hasText: /^write$/ }) });
+    await page.locator('.phase-bulk').getByText('Expand all').click();
     await notes.locator('.pgroup-summary', { hasText: 'Data' }).click();
     await notes.locator('.nested-yaml', { hasText: 'inner' }).waitFor();
     check(await notes.locator('.nested-yaml .yaml-note').isVisible(), 'an object nested deeper than the form shows says “edit in YAML”');

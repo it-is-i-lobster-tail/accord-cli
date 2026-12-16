@@ -72,6 +72,11 @@ pub trait PlanSource: Send + Sync {
         Ok(snap.library.entry(name).map(|e| e.yaml.clone()))
     }
 
+    /// Pin any installed skills when a plan is selected.
+    fn pin_skills(&self, _plan: &accord_plan::ResolvedPlan, commit: &str) -> Result<String> {
+        Ok(commit.to_owned())
+    }
+
     /// The original skill for this objective, if this source has Git history.
     fn skill_at(&self, _name: &str, _commit: &str) -> Result<Option<String>> {
         Ok(None)
@@ -216,6 +221,18 @@ impl PlanSource for StaticPlanSource {
 }
 
 impl PlanSource for accord_config::ConfigRepo {
+    fn pin_skills(&self, plan: &accord_plan::ResolvedPlan, commit: &str) -> Result<String> {
+        let agents = plan
+            .phases
+            .iter()
+            .flat_map(|p| std::iter::once(&p.author).chain(p.check.as_ref().map(|c| &c.agent)))
+            .chain(plan.manager.agent.as_ref());
+        let names = agents
+            .flat_map(|a| a.skills.iter().map(String::as_str))
+            .collect();
+        self.pin_skills(commit, &names)
+    }
+
     fn loaded(&self) -> Result<PlanSnapshot> {
         let l = accord_config::ConfigRepo::loaded(self)?;
         Ok(PlanSnapshot {
@@ -278,6 +295,9 @@ impl PlanSource for accord_config::ConfigRepo {
 }
 
 impl<T: PlanSource + ?Sized> PlanSource for Arc<T> {
+    fn pin_skills(&self, plan: &accord_plan::ResolvedPlan, commit: &str) -> Result<String> {
+        (**self).pin_skills(plan, commit)
+    }
     fn skill_at(&self, name: &str, commit: &str) -> Result<Option<String>> {
         (**self).skill_at(name, commit)
     }

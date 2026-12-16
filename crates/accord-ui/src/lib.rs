@@ -13,6 +13,7 @@ pub mod assets;
 mod backend;
 pub mod diff;
 pub mod fields;
+mod folder;
 mod local_tools;
 mod memory;
 mod preview;
