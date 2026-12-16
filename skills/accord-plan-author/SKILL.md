@@ -19,13 +19,28 @@ Never write a plan from memory. Work through these steps with the tools.
 Call `accord_plan_guide` once. It returns this procedure, the field
 reference and the **profiles** that exist in this installation; only those
 profile names are valid. Pass `section: examples` for the built-in plans
-(`full`, `standard`, `quick`) as YAML, `section: schema` for the JSON
+(`full`, `standard`, `quick`, `planning`) as YAML, `section: schema` for the JSON
 Schemas. Call `accord_list_plans` to see what exists (and what is invalid),
 `accord_list_skills` for the skills a plan may reference and
 `accord_list_projects` for the repositories that already have defaults.
 
 To change an existing plan, read it with `accord_get_plan` (YAML and
 problems), edit that YAML and continue at step 6.
+
+### Skill selection
+
+Use `accord_list_skills` to discover names from Accord, Claude, Codex and
+Hermes. Installed skills are read-only. Set `skill_mode` on each phase agent.
+With no list, the default is `auto`. With a nonempty list, it is `only`.
+
+- `auto` lets the manager choose up to three skills per job. Omit `skills`.
+- `only` uses exactly `skills`. Use `skills: []` with this mode to disable skills.
+- `always` requires every listed skill and allows up to three additions.
+
+Selection can cost one manager turn per job when choices exist. If the
+manager is disabled or unavailable, only required skills are used. Accord
+pins required instructions at plan selection and additions per job.
+The manager itself uses its fixed list.
 
 ## 2. Interview the user (short, concrete)
 
@@ -60,8 +75,8 @@ Custom phases (below) can go between them.
 | user must sign off | `human: {approve: always}` on that phase (or `when` with conditions, step 5), or `acceptance: user` |
 | a step none of these covers | a custom kind under `kinds` (below) |
 
-Hard rules (the validator enforces them): `breakdown`, `integrate` and
-`verify` need `implement`; `acceptance: evidence` needs `verify`; `check` only
+Use `planning` for a reviewed task list. A final `breakdown` can stand alone in a plan with no code changes. Otherwise it needs `implement`.
+`integrate` and `verify` need a phase producing code changes; `acceptance: evidence` needs `verify`; `check` only
 on design, breakdown, implement and custom phases; `max_rounds` and `max_correction_rounds`
 are >= 1; every phase and check names an agent under `agents`; `name` matches
 `[a-z0-9][a-z0-9_-]*`; unknown fields are errors.

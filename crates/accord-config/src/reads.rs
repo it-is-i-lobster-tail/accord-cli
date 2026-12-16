@@ -504,6 +504,17 @@ impl ConfigRepo {
         }
     }
 
+    /// Skill names available to a manager, without copying installed instructions.
+    pub fn skill_names(&self) -> Result<Vec<String>> {
+        let state = self.read_state()?;
+        Ok(state
+            .skills
+            .keys()
+            .chain(state.installed().keys())
+            .cloned()
+            .collect())
+    }
+
     /// Installed editor choices. Listing does not read Markdown or create snapshots.
     pub fn installed_skills(&self) -> Result<Vec<crate::InstalledSkill>> {
         let (state, ev) = self.current()?;

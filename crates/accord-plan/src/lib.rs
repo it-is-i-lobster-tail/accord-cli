@@ -80,7 +80,7 @@ pub use selector::{
 };
 pub use spec::{
     AgentSpec, CheckSpec, DEFAULT_MAX_INTERFACE_REQUESTS, KindSpec, PLAN_VERSION, PROFILE_ASK,
-    PhaseSpec, PlanDefaults, PlanSpec, ProfileByDifficulty, ProfileChoice, ProfilePick,
+    PhaseSpec, PlanDefaults, PlanSpec, ProfileByDifficulty, ProfileChoice, ProfilePick, SkillMode,
 };
 pub use talk::{
     ConsultTarget, MANAGER, MAX_CONSULT_DEPTH, NoAccordChain, NoAccordStep, ResolvedTalkTo,

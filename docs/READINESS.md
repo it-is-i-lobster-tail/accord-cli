@@ -29,7 +29,7 @@ Container runs provide build evidence only for their own environment.
 ## Automated checks
 
 The workflow in [ci.yml](../.github/workflows/ci.yml) runs the locked workspace
-on macOS and Linux. The [README](../README.md#test) gives local commands.
+on macOS and Linux. The [guide](GUIDE.md#test) gives local commands.
 Playwright uses the browser from its pinned package. To use a preinstalled
 Chrome for local testing, set `E2E_CHROMIUM_PATH` to its executable. Screenshots
 go under `UI_SHOTS` when set. CI must use scripted workers and disposable

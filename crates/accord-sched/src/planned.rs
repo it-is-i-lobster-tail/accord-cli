@@ -99,6 +99,17 @@ pub(crate) fn plan_extras(
     }
     out.agent.clone_from(&agent.name);
     apply_agent(&mut out, agent, engine, b, config_dir)?;
+    if agent.skill_mode != accord_plan::SkillMode::Only
+        && let Some(r) = b.skill_request(&job.id)
+    {
+        for name in &r.data.selected_skills {
+            let content = engine
+                .skill_at(name, &r.data.skill_commit)
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| format!("Missing pinned skill {name}"))?;
+            out.skills.push((name.clone(), content));
+        }
+    }
     out.handoff = phase.and_then(|p| p.role_inputs(checker).map(<[_]>::to_vec));
     out.phase = phase.cloned();
     out.interface_off =

@@ -373,6 +373,9 @@ pub struct ResolvedAgent {
     pub profiles: Vec<String>,
     pub tools: Vec<String>,
     pub skills: Vec<String>,
+    /// Skill selection for the resolved role.
+    #[serde(default)]
+    pub skill_mode: accord_plan::SkillMode,
 }
 
 /// The check of a [`ResolvedPhase`].

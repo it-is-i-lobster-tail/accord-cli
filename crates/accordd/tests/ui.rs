@@ -54,7 +54,7 @@ async fn ui_is_served_and_guarded() {
     assert_eq!(r.status().as_u16(), 200);
     let plans: Value = r.json().await.expect("json");
     let text = plans.to_string();
-    for name in ["full", "standard", "quick"] {
+    for name in ["full", "standard", "quick", "planning"] {
         assert!(text.contains(name), "{text}");
     }
 

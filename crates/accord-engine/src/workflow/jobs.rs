@@ -1329,6 +1329,10 @@ impl Wtx<'_, '_> {
             if busy {
                 continue;
             }
+            if let Some(requested) = self.await_skills(b, &wt, &jobs)? {
+                changed |= requested;
+                continue;
+            }
             changed |= self.create_job(b, wt, cfg.limits.max_attempts_per_job)?;
         }
         Ok(changed)

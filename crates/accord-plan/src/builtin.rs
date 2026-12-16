@@ -8,9 +8,16 @@ pub const STANDARD: &str = include_str!("../plans/standard.yaml");
 /// `plans/quick.yaml`: one implementation accepted by the user.
 pub const QUICK: &str = include_str!("../plans/quick.yaml");
 
+/// A reviewed work plan for the user, with no implementation.
+pub const PLANNING: &str = include_str!("../plans/planning.yaml");
+
 /// The built-in plans as `(name, yaml)`.
-pub const BUILTIN_PLANS: &[(&str, &str)] =
-    &[("full", FULL), ("standard", STANDARD), ("quick", QUICK)];
+pub const BUILTIN_PLANS: &[(&str, &str)] = &[
+    ("full", FULL),
+    ("standard", STANDARD),
+    ("quick", QUICK),
+    ("planning", PLANNING),
+];
 
 /// The commented example `selector.yaml` written by `accord plan init`.
 /// Its mode is `fixed` and its rule for the default difficulty runs `full`

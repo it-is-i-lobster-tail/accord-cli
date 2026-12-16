@@ -124,6 +124,10 @@ function agentCard(name, agent, ctx, env) {
   const model = ctx.model;
   const base = `agents.${name}`;
   const used = usage(model, name);
+  const mode = agent.skill_mode || (agent.skills?.length ? 'only' : 'auto');
+  const modeHint = mode === 'only' ? 'Use exactly the skills you select. Leave empty for none.'
+    : model.manager?.enabled === false ? 'Manager disabled. Only required skills will run.'
+    : 'The manager may make a paid call per job to choose up to three additional skills.';
   const ui = ctx.ui;
   ui.openAgents = ui.openAgents || new Set();
   const mut = (fn, rerender) => ctx.update((m) => fn(m.agents[name], m), { rerender });
@@ -153,10 +157,25 @@ function agentCard(name, agent, ctx, env) {
     profileEditor(agent, { name, base }, ctx, env),
     h('div', { class: 'grid grid-2' },
       field('Tools', chipList(agent.tools, (v) => mut((a) => setKey(a, 'tools', v)), { label: 'Tools', mono: true, placeholder: 'Add tool, press Enter' }), { path: `${base}.tools`, hint: 'Provider tools added to what the role gets.' }),
-      field('Skills', chipList(agent.skills, (v) => mut((a) => setKey(a, 'skills', v)), { label: 'Skills', suggestions: env.skills, placeholder: 'Add skill…' }), { path: `${base}.skills` })),
+      field('Denied tools', chipList(agent.tools_deny, (v) => mut((a) => setKey(a, 'tools_deny', v)), { label: 'Denied tools', mono: true, placeholder: 'Add tool, press Enter' }), { path: `${base}.tools_deny` })),
     h('div', { class: 'grid grid-2' },
-      field('Denied tools', chipList(agent.tools_deny, (v) => mut((a) => setKey(a, 'tools_deny', v)), { label: 'Denied tools', mono: true, placeholder: 'Add tool, press Enter' }), { path: `${base}.tools_deny` }),
-      toggle('Network access', agent.network === true, (v) => mut((a) => setKey(a, 'network', v)), { path: `${base}.network`, hint: 'Codex sandbox network setting.' })),
+      field('Skill selection', select(mode, [
+        { value: 'auto', label: 'Automatic' },
+        { value: 'only', label: 'Only these' },
+        { value: 'always', label: 'Always include' },
+      ], (v) => mut((a) => {
+        a.skill_mode = v;
+        if (v === 'auto') {
+          ui.skillLists ??= new Map();
+          ui.skillLists.set(name, a.skills);
+          delete a.skills;
+        } else if (mode === 'auto' && ui.skillLists?.has(name)) {
+          setKey(a, 'skills', ui.skillLists.get(name));
+        }
+      }, true)), { path: `${base}.skill_mode`, hint: modeHint }),
+      mode === 'auto' && !agent.skills?.length ? null :
+        field(mode === 'always' ? 'Required skills' : 'Skills', chipList(agent.skills, (v) => mut((a) => { a.skill_mode = mode; setKey(a, 'skills', v); }), { label: 'Skills', suggestions: env.skills, placeholder: 'Add skill…' }), { path: `${base}.skills` })),
+      toggle('Network access', agent.network === true, (v) => mut((a) => setKey(a, 'network', v)), { path: `${base}.network`, hint: 'Codex sandbox network setting.' }),
     h('div', { class: 'card-foot' },
       button('Remove agent', () => ctx.update((m) => { delete m.agents[name]; pruneEmpty(m, 'agents'); }, { rerender: true }), { variant: 'ghost', icon: 'trash', small: true, class: 'btn-danger-text' })));
 
@@ -368,7 +387,7 @@ function phaseCard(phase, i, ctx, env) {
       h('div', { class: 'field' }, h('span', { class: 'field-label', text: 'Agent skills' }),
         button('Edit agent skills', (e) => {
           const fields = e.currentTarget.closest('.form-root').querySelectorAll('[data-path]');
-          const target = [...fields].find(el => el.dataset.path === `agents.${phase.agent}.skills`);
+          const target = [...fields].find(el => el.dataset.path === `agents.${phase.agent}.skill_mode`);
           if (target) {
             target.closest('details').open = true;
             target.scrollIntoView({ block: 'center' });

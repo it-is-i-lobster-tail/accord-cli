@@ -415,7 +415,7 @@ fn confirm_always_accept_the_proposal() {
     chk!(
         s,
         keys.first().map(String::as_str) == Some("accept")
-            && ["plan:full", "plan:quick", "plan:standard"]
+            && ["plan:full", "plan:planning", "plan:quick", "plan:standard"]
                 .iter()
                 .all(|k| keys.contains(&(*k).to_owned())),
         "options {keys:?}"
@@ -522,7 +522,7 @@ fn ask_mode_answer_picks_plan_and_difficulty() {
     let keys = Env::option_keys(&q);
     chk!(
         s,
-        ["plan:full", "plan:quick", "plan:standard"]
+        ["plan:full", "plan:planning", "plan:quick", "plan:standard"]
             .iter()
             .all(|k| keys.contains(&(*k).to_owned())),
         "options {keys:?}"

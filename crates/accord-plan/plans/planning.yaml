@@ -1,0 +1,44 @@
+version: 1
+name: planning
+description: Research the problem, review a design and break it into tasks. Stop before writing code.
+use_when: You want a reviewed plan to estimate, discuss or hand off for implementation.
+acceptance: user
+
+defaults:
+  questions: allowed
+  on_attempts_exhausted: ask_human
+
+agents:
+  researcher:
+    description: Writes the research brief.
+    profile: claude
+    network: true
+  architect:
+    description: Owns the design; checks the work plan.
+    profile: claude
+  challenger:
+    description: Challenges the design baseline, on a different provider from the architect.
+    profile: [claude, codex]
+  planner:
+    description: Breaks the design down into tasks.
+    profile: claude
+
+phases:
+  - id: research
+    kind: research
+    agent: researcher
+  - id: design
+    kind: design
+    agent: architect
+    talk_to:
+      - {phase: research, when: anytime, max: 2}
+    check:
+      agent: challenger
+      independent_provider: true
+      on_no_accord: ask_human
+  - id: breakdown
+    kind: breakdown
+    agent: planner
+    check:
+      agent: architect
+      on_no_accord: ask_human

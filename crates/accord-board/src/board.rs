@@ -339,6 +339,16 @@ impl Board {
 
     // ------------------------------------------------------------ accessors
 
+    /// Per-job skill selection for this plan decision, including retries.
+    pub fn skill_request(&self, job_id: &str) -> Option<&ManagerRequest> {
+        let decision = &self.objective_data().plan.as_ref()?.decision_id;
+        self.manager_requests().iter().find(|r| {
+            r.data.trigger == "skills"
+                && r.data.refs.first().is_some_and(|id| id == job_id)
+                && r.data.refs.get(1) == Some(decision)
+        })
+    }
+
     /// The objective record.
     pub fn objective(&self) -> &Record {
         &self.objective

@@ -25,7 +25,7 @@ Everything that configures orchestration lives in one local Git repository,
 | `projects.yaml` | per-project defaults (optional) |
 | `skills/<name>/SKILL.md` | skills that plans may reference |
 
-Built-in plans `full`, `standard` and `quick` are compiled into the service; a
+Built-in plans `full`, `standard`, `quick` and `planning` are compiled into the service; a
 user file with the same name replaces the built-in. `accord plan init` writes
 the built-ins and a commented `selector.yaml` into the repository for
 editing. Files are read when an objective is created or re-planned, never
@@ -586,8 +586,7 @@ manager:                        # optional
 - *The user answers.* The answer is routed to every agent waiting on it, as
   typed data.
 - Passing items on and routing answers is done by the service and needs no
-  model run; the thin manager uses a model only when the user asks it
-  something.
+  model run; the thin manager uses a model for user questions and dynamic skill selection.
 
 **Widening the role** — `can` lists abilities, each off unless named:
 
@@ -741,6 +740,21 @@ final report.
 
 Agents can never remove a criterion or accept an exception, in any plan.
 
+### Skill selection
+
+Use `accord_list_skills` to discover names from Accord, Claude, Codex and
+Hermes. Installed skills are read-only. Set `skill_mode` on each phase agent.
+With no list, the default is `auto`. With a nonempty list, it is `only`.
+
+- `auto` lets the manager choose up to three skills per job. Omit `skills`.
+- `only` uses exactly `skills`. Use `skills: []` with this mode to disable skills.
+- `always` requires every listed skill and allows up to three additions.
+
+Selection can cost one manager turn per job when choices exist. If the
+manager is disabled or unavailable, only required skills are used. Accord
+pins required instructions at plan selection and additions per job.
+The manager itself uses its fixed list.
+
 ### Agents, tools and skills
 
 - An agent's Accord tools come from the phase kind and its role (author or
@@ -752,7 +766,7 @@ Agents can never remove a criterion or accept an exception, in any plan.
   Codex, which has no per-tool allowlist, they are stated in the prompt and
   `network` selects the sandbox network setting.
 - `tools_deny` removes tools the role would otherwise get.
-- `skills` are resolved under `<data>/config/skills`; a missing skill is a
+- `skills` come from Accord or installed apps; a missing skill is a
   validation error. Each skill's `SKILL.md` is delivered to the agent with
   its instructions from the configuration commit recorded for the plan.
 - `profile` names entries of `profiles` in `config.json` (provider, model,
@@ -769,8 +783,8 @@ Agents can never remove a criterion or accept an exception, in any plan.
 
 A plan is rejected, with the path of every problem, when: the version is
 unknown; a field is unknown; ids or kinds repeat; a phase names an undefined
-agent; a profile does not exist; `integrate`, `verify` or `breakdown` is
-present without `implement`; phases are out of kind order (research, design,
+agent; a profile does not exist; `integrate` or `verify` lacks a source of code changes;
+`breakdown` lacks `implement` outside a planning-only final phase; phases are out of kind order (research, design,
 breakdown, implement, integrate, verify); `acceptance: evidence` has no
 `verify`; a round limit is below 1; there are no phases.
 
@@ -867,6 +881,7 @@ and limits. Workers and the board read only this.
 | `full` | research, design, breakdown, implement, integrate, verify | design (independent), breakdown, implement (independent) | evidence |
 | `standard` | design, implement, verify | design, implement (independent) | evidence |
 | `quick` | implement | none | user |
+| `planning` | research, design, breakdown | design (independent), breakdown | user |
 
 In `full` and `standard`, implement may consult design (`talk_to`, max 3)
 and disputes at implement (check) and verify (corrections) go to the

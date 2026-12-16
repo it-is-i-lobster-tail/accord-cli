@@ -131,7 +131,7 @@ async function noToast(page) {
     await page.reload();
     const cards = page.locator('.plan-card');
     await cards.first().waitFor();
-    check((await cards.count()) === 3, 'three plans (the built-ins) listed');
+    check((await cards.count()) === 4, 'four plans (the built-ins) listed');
     check(await page.locator('.plan-card', { hasText: 'standard' }).getByText('Override').isVisible(), 'standard is an override after init');
     await shot(page, 'real-plans-list');
 
@@ -299,7 +299,11 @@ async function noToast(page) {
     await research.locator('.phase-head').click();
     await research.locator('.pgroup-summary', { hasText: 'Tools and skills' }).click();
     await research.getByText('Edit agent skills').click();
+    const mode = page.locator('[data-path="agents.researcher.skill_mode"] select');
     const picker = page.locator('[data-path="agents.researcher.skills"] select');
+    check(await mode.inputValue() === 'auto', 'manager selects by default');
+    await mode.selectOption('only');
+    await page.getByRole('button', { name: 'Edit with the form', exact: true }).click();
     await picker.waitFor();
     for (const app of ['claude', 'codex', 'hermes']) {
       check(await picker.locator(`option[value="${app}-docs"]`).count() === 1, app + ' skill available on the agent');
@@ -309,6 +313,14 @@ async function noToast(page) {
     if (await confirm.isVisible()) await confirm.click();
     await page.waitForFunction(() => document.querySelector('.code-text')?.value.includes('claude-docs'));
     await page.locator('.problems-ok', { hasText: 'Valid' }).waitFor();
+    await mode.selectOption('always');
+    await page.waitForFunction(() => document.querySelector('.code-text').value.includes('skill_mode: always'));
+    await mode.selectOption('auto');
+    await picker.waitFor({ state: 'hidden' });
+    check(!(await page.locator('.code-text').inputValue()).includes('claude-docs'), 'automatic mode leaves selection to the manager');
+    await mode.selectOption('only');
+    await picker.waitFor();
+    check((await page.locator('.code-text').inputValue()).includes('claude-docs'), 'returning to a locked list restores the selection');
     check(!fs.existsSync(path.join(cfg, 'skills', 'claude-docs')), 'validating a selection does not copy the skill');
     await page.getByLabel('Sections').getByRole('link', { name: 'Plans', exact: true }).click();
     // A status request consumes outside edits. Finish the Plans refresh

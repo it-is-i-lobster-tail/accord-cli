@@ -669,6 +669,7 @@ pub fn approval_submit(
             if approve {
                 let tasks = b
                     .plan_by_id(&tr.id)
+                    .filter(|_| b.has_phase(accord_plan::PhaseKind::Implement))
                     .map(|pl| {
                         pl.data
                             .tasks

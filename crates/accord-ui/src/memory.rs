@@ -166,13 +166,14 @@ impl MemoryBackend {
         }
     }
 
-    /// Built-in plans `full`, `standard` and `quick` as shipped with this
+    /// Built-in plans `full`, `standard`, `quick` and `planning` as shipped with this
     /// crate's demo data.
     pub fn demo_builtins() -> BTreeMap<String, String> {
         [
             ("full", include_str!("demo/full.yaml")),
             ("standard", include_str!("demo/standard.yaml")),
             ("quick", include_str!("demo/quick.yaml")),
+            ("planning", accord_plan::builtin::PLANNING),
         ]
         .into_iter()
         .map(|(k, v)| (k.to_owned(), v.to_owned()))
@@ -192,6 +193,7 @@ impl MemoryBackend {
             p("claude-fast", "anthropic", "claude-haiku-4-5", "low"),
             p("claude-high", "anthropic", "claude-sonnet-4-5", "high"),
             p("claude-max", "anthropic", "claude-opus-4-5", "max"),
+            p("codex", "openai", "gpt-5-codex", "high"),
             p("codex-fast", "openai", "gpt-5-codex", "low"),
             p("codex-high", "openai", "gpt-5-codex", "high"),
         ]

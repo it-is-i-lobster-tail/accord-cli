@@ -868,7 +868,13 @@ phases:
 /// `handoff` and `questions: forbidden` all arrive in the launched worker.
 #[test]
 fn plan_tools_skills_instructions_and_handoff_reach_the_worker() {
-    let mut e = new_env(plan_scenario());
+    let mut scenario = plan_scenario();
+    // The implementer has a locked list. The reviewer needs no additions.
+    scenario.manager.push(accord_e2e::scenario::ManagerRun {
+        reply: "[]".into(),
+        ..Default::default()
+    });
+    let mut e = new_env(scenario);
     let mut s = Soft::new();
     e.skill_save(
         "greeting",
@@ -878,6 +884,7 @@ fn plan_tools_skills_instructions_and_handoff_reach_the_worker() {
     e.start_plan("tooled", Some("tooled"), None, &[]);
     e.wait_completed(LONG_WAIT);
 
+    assert_eq!(e.jobs_of("manage").len(), 1);
     let imp = e.runs(job::IMPLEMENT);
     let rev = e.runs(job::REVIEW);
     chk!(

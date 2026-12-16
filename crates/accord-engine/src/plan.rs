@@ -72,6 +72,16 @@ pub trait PlanSource: Send + Sync {
         Ok(snap.library.entry(name).map(|e| e.yaml.clone()))
     }
 
+    /// Names only. Skill bodies are loaded after a manager selection.
+    fn skill_choices(&self) -> Result<Vec<String>> {
+        Ok(Vec::new())
+    }
+
+    /// Store the job's dynamic subset separately from the plan's required list.
+    fn pin_selection(&self, _names: &[String], commit: &str) -> Result<String> {
+        Ok(commit.to_owned())
+    }
+
     /// Pin any installed skills when a plan is selected.
     fn pin_skills(&self, _plan: &accord_plan::ResolvedPlan, commit: &str) -> Result<String> {
         Ok(commit.to_owned())
@@ -221,6 +231,14 @@ impl PlanSource for StaticPlanSource {
 }
 
 impl PlanSource for accord_config::ConfigRepo {
+    fn skill_choices(&self) -> Result<Vec<String>> {
+        self.skill_names()
+    }
+
+    fn pin_selection(&self, names: &[String], commit: &str) -> Result<String> {
+        self.pin_skills(commit, &names.iter().map(String::as_str).collect())
+    }
+
     fn pin_skills(&self, plan: &accord_plan::ResolvedPlan, commit: &str) -> Result<String> {
         let agents = plan
             .phases
@@ -295,6 +313,12 @@ impl PlanSource for accord_config::ConfigRepo {
 }
 
 impl<T: PlanSource + ?Sized> PlanSource for Arc<T> {
+    fn skill_choices(&self) -> Result<Vec<String>> {
+        (**self).skill_choices()
+    }
+    fn pin_selection(&self, names: &[String], commit: &str) -> Result<String> {
+        (**self).pin_selection(names, commit)
+    }
     fn pin_skills(&self, plan: &accord_plan::ResolvedPlan, commit: &str) -> Result<String> {
         (**self).pin_skills(plan, commit)
     }

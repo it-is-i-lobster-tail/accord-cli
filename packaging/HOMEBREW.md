@@ -5,7 +5,7 @@
 The [beta formula](../Formula/accord.rb) lives in this repository.
 The explicit URL lets Homebrew use `accord-cli` as a tap. Use the full
 package name to avoid the unrelated Accord cask. See the
-[install commands](../README.md#homebrew-beta-on-apple-silicon).
+[install commands](../README.md#how-to-install).
 
 ### Migration instructions
 

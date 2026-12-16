@@ -380,7 +380,7 @@ fn hash_is_stable_and_canonical() {
         .iter()
         .map(|(_, y)| PlanSpec::from_yaml(y).unwrap().content_hash())
         .collect();
-    assert_eq!(hashes.len(), 3);
+    assert_eq!(hashes.len(), builtin::BUILTIN_PLANS.len());
 }
 
 #[test]

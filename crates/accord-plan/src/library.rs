@@ -310,7 +310,7 @@ mod tests {
     #[test]
     fn builtins_are_valid() {
         let lib = PlanLibrary::builtin(&ctx());
-        assert_eq!(lib.names(), vec!["full", "quick", "standard"]);
+        assert_eq!(lib.names(), vec!["full", "planning", "quick", "standard"]);
         for e in lib.entries() {
             assert!(e.is_valid(), "{}: {:?}", e.name, e.problems);
             assert!(e.is_builtin());
@@ -338,7 +338,10 @@ mod tests {
         );
         write(d.path(), "notes.txt", "ignored");
         let lib = PlanLibrary::load(d.path(), &ctx()).unwrap();
-        assert_eq!(lib.names(), vec!["full", "quick", "standard", "tiny"]);
+        assert_eq!(
+            lib.names(),
+            vec!["full", "planning", "quick", "standard", "tiny"]
+        );
         let q = lib.entry("quick").unwrap();
         assert!(matches!(
             q.origin,
@@ -405,7 +408,7 @@ mod tests {
     fn init_writes_and_keeps() {
         let d = tempfile::tempdir().unwrap();
         let first = write_builtins(d.path(), false).unwrap();
-        assert_eq!(first.len(), 4);
+        assert_eq!(first.len(), 5);
         assert!(first.iter().all(|f| f.action == InitAction::Written));
         assert!(d.path().join("plans/full.yaml").is_file());
         assert!(d.path().join("selector.yaml").is_file());
@@ -420,7 +423,7 @@ mod tests {
         assert!(third.iter().all(|f| f.action == InitAction::Overwritten));
         // The written files load back as the built-ins.
         let lib = PlanLibrary::load(d.path(), &ctx()).unwrap();
-        for name in ["full", "standard", "quick"] {
+        for name in ["full", "standard", "quick", "planning"] {
             assert_eq!(
                 lib.get(name),
                 PlanLibrary::builtin(&ctx()).get(name),

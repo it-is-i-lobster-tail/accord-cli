@@ -177,13 +177,13 @@ async fn journey(mut app: App, d: &Daemon, fe: &FakeEnv, sb: &Sandbox) {
     );
     assert_eq!(
         guide["built_in_plans"],
-        json!(["full", "standard", "quick"])
+        json!(["full", "standard", "quick", "planning"])
     );
     for s in ["plan", "selector", "projects"] {
         assert!(guide["schemas"][s].is_object(), "schema {s}");
     }
     let text = guide["guide"].as_str().unwrap();
-    for n in ["full", "standard", "quick"] {
+    for n in ["full", "standard", "quick", "planning"] {
         assert!(
             text.contains(&format!("### `{n}`")),
             "the guide carries the YAML of built-in {n}"
@@ -200,7 +200,7 @@ async fn journey(mut app: App, d: &Daemon, fe: &FakeEnv, sb: &Sandbox) {
     let list = app.call("accord_list_plans", json!({})).await;
     let list = list.ok("list").clone();
     let plans = list["plans"].as_array().unwrap();
-    assert_eq!(plans.len(), 3, "{list}");
+    assert_eq!(plans.len(), 4, "{list}");
     for p in plans {
         assert_eq!(p["source"], "builtin", "{p}");
         assert_eq!(p["valid"], true);
@@ -596,6 +596,45 @@ async fn journey(mut app: App, d: &Daemon, fe: &FakeEnv, sb: &Sandbox) {
         "[{t}] at large the writer's profile is codex; design runs: {design_runs:?}"
     );
 
+    // The planning preset and its editable YAML work over both MCP transports.
+    let preset = app
+        .call("accord_get_plan", json!({"name":"planning"}))
+        .await;
+    let yaml = preset.ok("planning")["yaml"]
+        .as_str()
+        .unwrap()
+        .replace("name: planning", "name: discovery");
+    for tool in [
+        "accord_validate_plan",
+        "accord_preview_plan",
+        "accord_save_plan",
+    ] {
+        let mut args = json!({"yaml": yaml});
+        if tool == "accord_save_plan" {
+            args["name"] = json!("discovery");
+        }
+        app.call(tool, args).await.ok(tool);
+    }
+    let started = app
+        .call(
+            "accord_start_objective",
+            obj_args(
+                &other_repo,
+                &format!("{t}-discovery"),
+                json!({"plan":"discovery"}),
+            ),
+        )
+        .await;
+    let id = started.ok("start planning")["objective_id"]
+        .as_str()
+        .unwrap();
+    let ov = overview_plan(&mut app, id).await;
+    assert_eq!(
+        ov["plan"]["phases"],
+        json!(["research", "design", "breakdown"])
+    );
+    wait_done(&mut app, id).await;
+
     // ---- re-plan a running objective with accord_set_plan.
     fe.set_control(&json!({"hang_kinds": ["design"], "dump_token": true}));
     let o4 = app
@@ -646,4 +685,77 @@ async fn app_authors_a_plan_over_http() {
     let (d, fe) = Daemon::start_with_fake(&sb, &[]).await;
     let api = d.api().await;
     journey(App::Http(api), &d, &fe, &sb).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn manager_selects_installed_skills_with_user_overrides() {
+    let sb = Sandbox::new();
+    let home = sb.home();
+    let fe = FakeEnv::install(&sb, &home);
+    let root = home.to_str().unwrap();
+    let d = Daemon::start_with_env(
+        &home,
+        &[],
+        &[
+            ("HOME", root),
+            ("ACCORD_HOME", root),
+            ("CLAUDE_CONFIG_DIR", root),
+            ("CODEX_HOME", root),
+            ("HERMES_HOME", root),
+        ],
+    )
+    .await;
+    let mut app = App::Http(d.api().await);
+    let repo = sb.trusted_repo(&home).await;
+    let dir = home.join("skills/notes");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("SKILL.md"), "Review case notes.").unwrap();
+    let list = app.call("accord_list_skills", json!({})).await;
+    assert_eq!(list.ok("skills")["skills"].as_array().unwrap().len(), 3);
+    let doc = app
+        .call("accord_get_skill", json!({"name":"hermes-notes"}))
+        .await;
+    assert_eq!(doc.ok("preview")["read_only"], true);
+    fe.set_control(&json!({"manager_answer": r#"["hermes-notes"]"#}));
+    for (mode, enabled, count) in [
+        ("only", true, 0),
+        ("auto", true, 1),
+        ("always", true, 2),
+        ("always", false, 2),
+    ] {
+        let name = format!("pick-{mode}-{enabled}");
+        let settings = match mode {
+            "auto" => "",
+            "only" => ", skills: [codex-notes]",
+            _ => ", skill_mode: always, skills: [codex-notes]",
+        };
+        let yaml = format!(
+            "version: 1\nname: {name}\nacceptance: none\nmanager: {{enabled: {enabled}}}\nagents:\n  writer: {{profile: claude{settings}}}\nphases:\n  - {{id: research, kind: research, agent: writer}}\n"
+        );
+        app.call("accord_save_plan", json!({"name":name,"yaml":yaml}))
+            .await
+            .ok("save");
+        let start = app
+            .call(
+                "accord_start_objective",
+                obj_args(&repo, &name, json!({"plan":name})),
+            )
+            .await;
+        wait_done(
+            &mut app,
+            start.ok("start")["objective_id"].as_str().unwrap(),
+        )
+        .await;
+        assert_eq!(fe.runs_of("manage").len(), count, "{name}");
+        let runs = fe.runs_of("research");
+        let selected = &runs.last().unwrap()["selected_skills"];
+        let has = |n: &str| selected.as_array().unwrap().iter().any(|v| v == n);
+        assert_eq!(has("codex-notes"), mode != "auto", "{name} {selected}");
+        assert_eq!(
+            has("hermes-notes"),
+            enabled && mode != "only",
+            "{name} {selected}"
+        );
+        assert!(!has("claude-notes"));
+    }
 }

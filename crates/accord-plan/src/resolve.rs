@@ -104,6 +104,9 @@ pub struct ResolvedAgent {
     /// Tools removed: agent-level, then phase- or check-level.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tools_deny: Vec<String>,
+    /// Old objectives retain their fixed lists.
+    #[serde(default)]
+    pub skill_mode: crate::SkillMode,
     /// Skill names.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub skills: Vec<String>,
@@ -590,6 +593,11 @@ fn resolve_agent(
         profile: ResolvedProfile::from_pick(agent.profile.for_difficulty(difficulty, agent_levels)),
         tools: merge_unique(&agent.tools, extra_tools),
         tools_deny: merge_unique(&agent.tools_deny, extra_deny),
+        skill_mode: agent.skill_mode.unwrap_or(if agent.skills.is_empty() {
+            crate::SkillMode::Auto
+        } else {
+            crate::SkillMode::Only
+        }),
         skills: agent.skills.clone(),
         network: agent.network,
     }
@@ -800,7 +808,7 @@ fn resolve_manager(
     if !m.enabled {
         return Ok(ResolvedManager::disabled());
     }
-    let (agent, default_agent) = match &m.agent {
+    let (mut agent, default_agent) = match &m.agent {
         Some(name) => (
             resolve_agent(
                 name,
@@ -824,6 +832,8 @@ fn resolve_manager(
             true,
         ),
     };
+    // The manager never delegates its own skill selection.
+    agent.skill_mode = crate::SkillMode::Only;
     Ok(ResolvedManager {
         enabled: true,
         agent: Some(agent),

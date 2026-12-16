@@ -211,6 +211,10 @@ impl Wtx<'_, '_> {
     ) -> Result<()> {
         self.approve_as(plan, "", per, rationale)?;
         self.set_state(&plan.id, PlanState::Approved.as_str(), COORDINATOR)?;
+        // A planning-only objective delivers planned tasks, never runnable work.
+        if !b.has_phase(PhaseKind::Implement) {
+            return Ok(());
+        }
         if let Some(p) = b.plan_by_id(&plan.id) {
             for r in &p.data.tasks {
                 if b.task_by_id(&r.id)

@@ -1691,6 +1691,15 @@ pub struct ManagerRequest {
     /// What it is about: the inbox item, the phase, the consultation.
     #[serde(default, deserialize_with = "null_default")]
     pub refs: Vec<String>,
+    /// Names offered to the manager for a single skill selection.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skill_choices: Vec<String>,
+    /// The validated subset selected for this job.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub selected_skills: Vec<String>,
+    /// Immutable revision with the selected instructions.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub skill_commit: String,
     /// The manager's reply.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub answer: String,

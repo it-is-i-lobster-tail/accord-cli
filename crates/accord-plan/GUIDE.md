@@ -62,7 +62,8 @@ Rules:
 - Built-in kinds appear in kind order (research, design, breakdown,
   implement, integrate, verify), each at most once; at least one phase.
   Custom kinds (below) may sit anywhere, and be used by several phases.
-- breakdown needs an implement phase; integrate and verify need implement
+- breakdown can end a plan without code changes. Otherwise it needs implement.
+- integrate and verify need implement
   or a custom kind that `produces: changes`; `acceptance: evidence` needs
   verify.
 - `acceptance: user`: once every phase is done the objective waits in
@@ -293,6 +294,21 @@ without asking. `max_interface_requests` bounds requests per phase (default
 author publishes just that field in a short supply job
 (`accord_supply_field`); the phase is not redone and its approvals stand.
 
+### Skill selection
+
+Use `accord_list_skills` to discover names from Accord, Claude, Codex and
+Hermes. Installed skills are read-only. Set `skill_mode` on each phase agent.
+With no list, the default is `auto`. With a nonempty list, it is `only`.
+
+- `auto` lets the manager choose up to three skills per job. Omit `skills`.
+- `only` uses exactly `skills`. Use `skills: []` with this mode to disable skills.
+- `always` requires every listed skill and allows up to three additions.
+
+Selection can cost one manager turn per job when choices exist. If the
+manager is disabled or unavailable, only required skills are used. Accord
+pins required instructions at plan selection and additions per job.
+The manager itself uses its fixed list.
+
 ## Manager
 
 Every objective has a manager between the user and the agents. By default it
@@ -411,6 +427,7 @@ projects:
 | `full` | research (optional), design, breakdown, implement, integrate, verify | design (independent), breakdown, implement (independent) | evidence |
 | `standard` | design, implement, verify | design, implement (independent) | evidence |
 | `quick` | implement | none | user |
+| `planning` | research, design, breakdown | design (independent), breakdown | user |
 
 In `full` and `standard`, implement may consult design, and disputes at
 implement and verify go to the design phase's architect before the user

@@ -33,6 +33,7 @@ pub fn default_manager_agent() -> AgentSpec {
         tools: Vec::new(),
         tools_deny: Vec::new(),
         skills: Vec::new(),
+        skill_mode: None,
         network: false,
     }
 }
@@ -274,6 +275,7 @@ impl Default for ResolvedManager {
                 profile: ResolvedProfile::Fixed(DEFAULT_MANAGER_PROFILE.to_owned()),
                 tools: Vec::new(),
                 tools_deny: Vec::new(),
+                skill_mode: crate::SkillMode::Only,
                 skills: Vec::new(),
                 network: false,
             }),

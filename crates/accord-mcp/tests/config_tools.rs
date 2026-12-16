@@ -162,7 +162,7 @@ async fn plans_validate_preview_save_delete() {
         .iter()
         .filter_map(|p| p["name"].as_str())
         .collect();
-    assert_eq!(names, ["full", "quick", "standard"]);
+    assert_eq!(names, ["full", "planning", "quick", "standard"]);
     let full = ok(&u, "accord_get_plan", json!({"name": "full"})).await;
     assert_eq!(full["source"], "builtin");
     assert!(
@@ -292,7 +292,7 @@ async fn plans_validate_preview_save_delete() {
 
     // Init (as the CLI): overrides for the built-ins, actor cli.
     let i = ok(&u, "accord_init_plans", json!({"via": "cli"})).await;
-    assert_eq!(i["files"].as_array().map(Vec::len), Some(4));
+    assert_eq!(i["files"].as_array().map(Vec::len), Some(5));
     let h = ok(&u, "accord_config_history", json!({"limit": 1})).await;
     assert_eq!(h["commits"][0]["actor"], "cli");
     assert_eq!(h["commits"].as_array().map(Vec::len), Some(1));

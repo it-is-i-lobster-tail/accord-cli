@@ -103,7 +103,7 @@ async fn plan_init_list_save_validate_history_rollback() {
     let (svc, ct) = start(h).await;
 
     let l = accord(h, &["plan", "list"]).await.json();
-    assert_eq!(names(&l), ["full", "quick", "standard"]);
+    assert_eq!(names(&l), ["full", "planning", "quick", "standard"]);
     assert!(
         l.as_array()
             .expect("plans")

@@ -41,11 +41,11 @@ fn parse_args() -> Result<Args, String> {
     Ok(args)
 }
 
-/// Built-in plans from accord-plan's directory, if it has all three.
+/// Built-in plans from accord-plan's directory, if it has all four.
 fn builtins_from_accord_plan() -> Option<BTreeMap<String, String>> {
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../accord-plan/plans");
     let mut out = BTreeMap::new();
-    for name in ["full", "standard", "quick"] {
+    for name in ["full", "standard", "quick", "planning"] {
         let yaml = std::fs::read_to_string(dir.join(format!("{name}.yaml"))).ok()?;
         out.insert(name.to_owned(), yaml);
     }

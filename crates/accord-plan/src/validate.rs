@@ -133,6 +133,12 @@ impl PlanSpec {
                     "empty profile name",
                 ));
             }
+            if agent.skill_mode == Some(crate::SkillMode::Auto) && !agent.skills.is_empty() {
+                out.push(Problem::new(
+                    format!("{base}.skill_mode"),
+                    "Use always for required skills or only for a fixed list",
+                ));
+            }
             check_tools(&format!("{base}.tools"), &agent.tools, &mut out);
             check_tools(&format!("{base}.tools_deny"), &agent.tools_deny, &mut out);
             let mut seen = BTreeSet::new();
@@ -294,7 +300,7 @@ impl PlanSpec {
 }
 
 /// Checks the set of phase kinds against each other and `acceptance`:
-/// there are phases; breakdown needs implement; integrate and verify need
+/// there are phases; breakdown can end a plan; integrate and verify need
 /// something that produces code (implement or a custom kind that produces
 /// changes); evidence needs verify. `empty_path` locates the "no phases"
 /// problem. Each phase is `(path, kind, what its custom kind produces)`.
@@ -312,14 +318,14 @@ pub(crate) fn check_composition(
     let has = |k: PhaseKind| phases.iter().any(|(_, pk, _)| *pk == k);
     let changes = phases.iter().any(|(_, _, p)| *p == Some(Produces::Changes));
     if !has(PhaseKind::Implement) {
-        for (path, kind, _) in &phases {
+        for (index, (path, kind, _)) in phases.iter().enumerate() {
             let Some(kind) = kind.builtin() else {
                 continue;
             };
-            if kind == PhaseKind::Breakdown {
+            if kind == PhaseKind::Breakdown && (index + 1 != phases.len() || changes) {
                 out.push(Problem::new(
                     format!("{path}.kind"),
-                    format!("a {kind} phase requires an implement phase"),
+                    "a breakdown phase requires an implement phase unless it ends a planning-only workflow",
                 ));
             } else if kind.requires_implement() && !changes {
                 out.push(Problem::new(
@@ -758,7 +764,7 @@ phases:
             has(&ps, "phases[2].kind", "verify phase requires"),
             "{ps:?}"
         );
-        // Breakdown still needs implement.
+        // A breakdown followed by a changes phase still needs implement.
         let y = "version: 1\nname: t\nacceptance: none\nkinds:\n  docs: {produces: changes, instructions: x}\nagents: {a: {profile: claude}}\nphases:\n  - {id: b, kind: breakdown, agent: a}\n  - {id: docs, kind: docs, agent: a}\n";
         assert!(has(
             &problems(y),

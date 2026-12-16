@@ -1900,6 +1900,11 @@ fn saving_interface_amendments_keeps_skills_at_the_approved_revision() {
         "asks",
         &format!("{THREATS}{NOTES}    max_interface_requests: 2\n{IMPLEMENT}{VERIFY}"),
     )
+    // Keep the unrelated first phase skill-free while testing the writer's pin.
+    .replace(
+        "security: {profile: claude}",
+        "security: {profile: claude, skill_mode: only}",
+    )
     .replace(
         "writer: {profile: claude}",
         "writer: {profile: claude, skills: [guide]}",

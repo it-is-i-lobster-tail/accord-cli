@@ -32,6 +32,7 @@ use crate::workflow::jobs::Want;
 use crate::wtx::{COORDINATOR, Wtx};
 
 /// Request triggers.
+const TRIGGER_SKILLS: &str = "skills";
 pub(crate) const TRIGGER_ASK: &str = "ask";
 pub(crate) const TRIGGER_INBOX: &str = "inbox";
 pub(crate) const TRIGGER_PHASE_DONE: &str = "phase_done";
@@ -237,6 +238,26 @@ impl Wtx<'_, '_> {
                 )));
             }
             let mut d = r.data.clone();
+            if d.trigger == TRIGGER_SKILLS {
+                let chosen = parse_selection(&p.answer, &d.skill_choices)?;
+                if !chosen.is_empty() {
+                    let plan = b
+                        .objective_data()
+                        .plan
+                        .as_ref()
+                        .ok_or_else(|| Error::gate("No active plan"))?;
+                    if d.refs.get(1) != Some(&plan.decision_id) {
+                        self.fail_request(&b, rid, "The plan changed")?;
+                        continue;
+                    }
+                    d.skill_commit = self
+                        .eng
+                        .plan_source()
+                        .pin_selection(&chosen, plan.skill_revision())?;
+                    d.selected_skills = chosen;
+                }
+                d.skill_choices.clear();
+            }
             d.answer = p.answer.trim().to_owned();
             d.based_on.clone_from(&p.based_on);
             d.job_id.clone_from(&j.id);
@@ -575,6 +596,64 @@ impl Wtx<'_, '_> {
 
     // ------------------------------------------------------------ triggers & job
 
+    /// None means proceed. Some(true) created a request and Some(false)
+    /// waits for the existing manager job. A failed manager cannot block work.
+    pub(crate) fn await_skills(
+        &mut self,
+        b: &Board,
+        wt: &Want,
+        jobs: &[Job],
+    ) -> Result<Option<bool>> {
+        let Some(plan) = b.plan() else {
+            return Ok(None);
+        };
+        let Some(agent) = crate::plan::job_agent(plan, wt.kind, wt.phase.as_deref()) else {
+            return Ok(None);
+        };
+        if agent.skill_mode == accord_plan::SkillMode::Only {
+            return Ok(None);
+        }
+        let Some(active) = &b.objective_data().plan else {
+            return Ok(None);
+        };
+        let id = accord_core::ids::job_id(&wt.key);
+        if let Some(r) = b.skill_request(&id) {
+            return Ok((r.state == ManagerRequestState::Pending).then_some(false));
+        }
+        if unavailable(b, jobs).is_some() {
+            return Ok(None);
+        }
+        let mut choices = self.eng.plan_source().skill_choices()?;
+        choices.retain(|name| !agent.skills.contains(name));
+        if choices.is_empty() {
+            return Ok(None);
+        }
+        let task = b
+            .task_by_id(&wt.subject)
+            .map(|t| format!("{} — {}", t.data.title, t.data.description))
+            .unwrap_or_default();
+        let data = json!({"agent":agent.name,"job":wt.kind,"phase":wt.phase,
+            "objective":b.objective_data().title,"description":b.objective_data().description,
+            "task":task,"instructions":agent.instructions,"required":agent.skills});
+        let request = ManagerRequest {
+            trigger: TRIGGER_SKILLS.into(),
+            refs: vec![id, active.decision_id.clone()],
+            question: format!("Select additional skills for {data}"),
+            skill_choices: choices,
+            ..Default::default()
+        };
+        let rid = self.derived_id(Kind::ManagerRequest.id_prefix());
+        self.create(
+            &rid,
+            Kind::ManagerRequest,
+            "",
+            ManagerRequestState::Pending.as_str(),
+            &request,
+            COORDINATOR,
+        )?;
+        Ok(Some(true))
+    }
+
     fn new_request(&mut self, trigger: &str, question: String, refs: Vec<String>) -> Result<()> {
         let id = self.derived_id(Kind::ManagerRequest.id_prefix());
         let r = ManagerRequest {
@@ -748,7 +827,7 @@ impl Wtx<'_, '_> {
         // internal triggers, or the first ask alone; later arrivals stay queued.
         let count = pending
             .iter()
-            .position(|r| r.data.trigger == TRIGGER_ASK)
+            .position(|r| matches!(r.data.trigger.as_str(), TRIGGER_ASK | TRIGGER_SKILLS))
             .unwrap_or(pending.len())
             .max(1);
         let requests: Vec<&str> = pending[..count].iter().map(|r| r.rec.id.as_str()).collect();
@@ -788,4 +867,34 @@ impl Wtx<'_, '_> {
 
 fn first_line(s: &str) -> &str {
     s.lines().next().unwrap_or_default()
+}
+
+fn parse_selection(answer: &str, choices: &[String]) -> Result<Vec<String>> {
+    let selected: Vec<String> = serde_json::from_str(answer)
+        .map_err(|_| Error::invalid("Reply with a JSON array of skill names or []"))?;
+    if selected.len() > 3
+        || selected
+            .iter()
+            .enumerate()
+            .any(|(i, name)| !choices.contains(name) || selected[..i].contains(name))
+    {
+        return Err(Error::invalid(
+            "Choose up to three different names from the offered skills",
+        ));
+    }
+    Ok(selected)
+}
+
+#[cfg(test)]
+mod skill_tests {
+    use super::*;
+    #[test]
+    fn only_offered_names_are_accepted_once() {
+        let choices = ["docs".to_string()];
+        assert_eq!(parse_selection(r#"["docs"]"#, &choices).unwrap(), choices);
+        assert!(parse_selection("[]", &choices).unwrap().is_empty());
+        for bad in [r#"["docs","docs"]"#, r#"["other"]"#, r#"["../x"]"#, "docs"] {
+            assert!(parse_selection(bad, &choices).is_err());
+        }
+    }
 }

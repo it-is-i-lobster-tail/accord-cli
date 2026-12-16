@@ -135,12 +135,9 @@ impl PhaseKind {
     }
 
     /// Whether a phase of this kind is only valid when an `implement` phase
-    /// is present: breakdown, integrate, verify.
+    /// or another source of changes is present.
     pub fn requires_implement(self) -> bool {
-        matches!(
-            self,
-            PhaseKind::Breakdown | PhaseKind::Integrate | PhaseKind::Verify
-        )
+        matches!(self, PhaseKind::Integrate | PhaseKind::Verify)
     }
 
     /// Whether phases of this kind run a correction loop

@@ -102,6 +102,19 @@ pub struct KindSpec {
     pub network: bool,
 }
 
+/// How the manager may supplement a phase agent's skills.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SkillMode {
+    /// The manager selects skills per job.
+    Auto,
+    /// Use exactly the declared list, even if empty.
+    #[default]
+    Only,
+    /// Always load the declared list and let the manager supplement it.
+    Always,
+}
+
 /// A named agent.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -128,7 +141,10 @@ pub struct AgentSpec {
         deserialize_with = "null_default"
     )]
     pub tools_deny: Vec<String>,
-    /// Skill names under `config/skills`.
+    /// Optional override for per-job skill selection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skill_mode: Option<SkillMode>,
+    /// Accord and installed skill names.
     #[serde(
         default,
         skip_serializing_if = "Vec::is_empty",

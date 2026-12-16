@@ -81,6 +81,8 @@ static SESSION: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 struct Invocation {
+    system_prompt: String,
+    prompt: String,
     session_id: String,
     resume: bool,
     work_dir: PathBuf,
@@ -182,6 +184,7 @@ async fn main() {
 
     if !ctl_path.is_empty() {
         let line = json!({
+            "selected_skills": format!("{}\n{}", inv.system_prompt, inv.prompt).lines().filter_map(|l| l.strip_prefix("### ")).collect::<Vec<_>>(),
             "kind": kind, "pid": std::process::id(),
             "provider": std::env::var("ACCORD_PROVIDER").unwrap_or_default(),
             "session": inv.session_id, "resume": inv.resume,

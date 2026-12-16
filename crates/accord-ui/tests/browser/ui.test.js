@@ -148,7 +148,7 @@ async function shot(page, name) {
     console.log('plans list');
     const cards = page.locator('.plan-card');
     await cards.first().waitFor();
-    check((await cards.count()) === 4, 'four plans listed');
+    check((await cards.count()) === 5, 'five plans listed');
     check(await page.locator('.plan-card', { hasText: 'quick' }).getByText('Override').isVisible(), 'override badge on quick');
     check(await page.locator('.plan-card', { hasText: 'docs' }).getByText('Custom').isVisible(), 'custom badge on docs');
     await shot(page, 'plans-list-light');

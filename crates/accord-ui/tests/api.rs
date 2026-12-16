@@ -337,8 +337,8 @@ async fn plans_list_get_validate_preview() {
         .iter()
         .filter_map(|p| p["name"].as_str())
         .collect();
-    assert_eq!(names, ["docs", "full", "quick", "standard"]);
-    let quick = &list[2];
+    assert_eq!(names, ["docs", "full", "planning", "quick", "standard"]);
+    let quick = &list[3];
     assert_eq!(quick["source"], "override");
     assert_eq!(quick["valid"], true);
     assert_eq!(list[1]["source"], "builtin");

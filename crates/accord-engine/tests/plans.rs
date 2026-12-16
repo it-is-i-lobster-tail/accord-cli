@@ -1372,6 +1372,36 @@ phases:
 }
 
 #[test]
+fn planning_ends_with_a_reviewed_task_list() {
+    let mut h = Harness::new("planning_only");
+    h.create_with(vec![], Some("planning"), None, None).unwrap();
+    h.run_all();
+    let kinds = kinds_of(&h);
+    assert_eq!(
+        kinds,
+        vec![
+            JobKind::Research,
+            JobKind::Design,
+            JobKind::Challenge,
+            JobKind::Plan,
+            JobKind::PlanCheck
+        ]
+    );
+    let b = h.board();
+    assert!(b.approved_plan().is_some());
+    assert!(!b.tasks().is_empty());
+    assert!(b.tasks().iter().all(|t| t.state == TaskState::Planned));
+    assert!(b.candidates().is_empty());
+    let qs = h.open_questions();
+    assert_eq!(qs.len(), 1);
+    assert_eq!(qs[0].data.escalation, Some(Escalation::Acceptance));
+    let qid = qs[0].rec.id.clone();
+    h.answer(&qid, answer_opt(accord_board::OPT_ACCEPT));
+    assert_eq!(h.obj_state().0, ObjectiveState::Completed);
+    assert_eq!(kinds_of(&h), kinds);
+}
+
+#[test]
 fn absent_implement_design_only_plan() {
     let mut h = Harness::new("absent_implement_design_only_plan");
     h.add_plan(

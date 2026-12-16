@@ -276,6 +276,10 @@
         "tools_deny": {
           "$ref": "#/$defs/tools"
         },
+        "skill_mode": {
+          "enum": ["auto", "only", "always"],
+          "description": "auto lets the manager choose per job, only locks the list, always allows additions to required skills."
+        },
         "skills": {
           "type": [
             "array",

@@ -101,6 +101,7 @@ fn agent(a: &accord_plan::ResolvedAgent) -> ResolvedAgent {
         profiles,
         tools: a.tools.clone(),
         skills: a.skills.clone(),
+        skill_mode: a.skill_mode,
     }
 }
 

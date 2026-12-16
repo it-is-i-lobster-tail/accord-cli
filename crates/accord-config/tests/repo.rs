@@ -338,7 +338,7 @@ fn deleting_an_override_brings_back_the_builtin() {
     let r = open(d.path());
     let u = by(Actor::Cli);
     let init = r.init_builtins(false, &u).unwrap();
-    assert_eq!(init.files.len(), 4);
+    assert_eq!(init.files.len(), 5);
     assert!(init.files.iter().all(|f| f.action == InitAction::Written));
     assert!(
         init.committed.problems.is_empty(),
