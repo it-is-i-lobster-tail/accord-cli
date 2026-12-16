@@ -1,9 +1,9 @@
 class Accord < Formula
   desc "Coordinate coding agents across Git repositories"
   homepage "https://github.com/it-is-i-lobster-tail/accord-cli"
-  url "https://github.com/it-is-i-lobster-tail/accord-cli/archive/5fd6dea9503db7463921fd80a5f574d49a0ffe00.tar.gz"
-  version "0.1.0-alpha.1"
-  sha256 "194276a46cf829e892fd36d9e6573a579ff3318d7b2cb9b3cf76934d9f44df78"
+  url "https://github.com/it-is-i-lobster-tail/accord-cli/archive/ef29896e71906954ce06db98a2032778f6cb2a94.tar.gz"
+  version "0.1.0-beta.1"
+  sha256 "7abfe32de7bb82f660edda63bc972d3262df5dc69fadf0417ba33528ffe42f70"
   license "MIT"
 
   depends_on "rust" => :build
