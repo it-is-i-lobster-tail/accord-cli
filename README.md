@@ -17,7 +17,11 @@ the target platforms and the evidence still needed before distribution.
 Design and behaviour: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md). What is
 unproven: [docs/GAPS.md](docs/GAPS.md).
 
-## Homebrew alpha on Apple Silicon
+## Homebrew beta on Apple Silicon
+
+The public tap follows passing builds on `staging`. Existing public alpha
+testers can [upgrade in place](packaging/HOMEBREW.md#upgrades-and-removal).
+Local builds from `main` are alpha. We reserve `prod` for stable releases.
 
 Use a disposable Git repository for your first run. Workers can modify files
 and use paid provider accounts. Review the [security guidance](SECURITY.md)
@@ -33,7 +37,7 @@ brew install it-is-i-lobster-tail/accord/accord
 brew test it-is-i-lobster-tail/accord/accord
 ```
 
-Use the full name during alpha. The short name can select an unrelated
+Use the full name during beta. The short name can select an unrelated
 [Discord client](https://formulae.brew.sh/cask/accord). If you already use
 a local Accord formula, read the [migration instructions](packaging/HOMEBREW.md)
 first. Run `accord --help` to explore or `accord status` to start the

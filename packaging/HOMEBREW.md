@@ -1,24 +1,24 @@
 # Homebrew on Apple Silicon
 
-## Public alpha
+## Public beta
 
-The [alpha formula](../Formula/accord.rb) lives in this repository.
+The [beta formula](../Formula/accord.rb) lives in this repository.
 The explicit URL lets Homebrew use `accord-cli` as a tap. Use the full
 package name to avoid the unrelated Accord cask. See the
-[install commands](../README.md#homebrew-alpha-on-apple-silicon).
+[install commands](../README.md#homebrew-beta-on-apple-silicon).
 
 ### Migration instructions
 
 If you installed `local/accord-tools/accord`, finish any active work and
 back up your Accord data before switching. Stop a foreground daemon or run
 `accord service uninstall` for a LaunchAgent. Then run
-`brew uninstall --formula local/accord-tools/accord` and follow the alpha
+`brew uninstall --formula local/accord-tools/accord` and follow the beta
 install commands. Run `accord service install` to restore the LaunchAgent.
 The two taps share a Cellar name and cannot be installed side by side.
 
 ### Upgrades and removal
 
-Check the alpha number with `brew list --versions accord`. The executables
+Check the beta number with `brew list --versions accord`. The executables
 report the base Cargo version, such as `0.1.0`. Finish active work first.
 
 ```sh
@@ -39,12 +39,38 @@ brew untap it-is-i-lobster-tail/accord
 
 ### Publishing updates
 
-Choose a reviewed commit on the public default branch. Download its GitHub
-source archive, verify the contents against that commit and compute the
-SHA-256 with `shasum -a 256`. Update the URL, digest and alpha number
-in the formula together. Preserve the pinned commit when merging. Check the
-Homebrew workflow before merging and verify the README commands from a
-clean Mac after merging. Updates to Rust sources alone leave the alpha pinned.
+Work on `main` and use local builds for alpha testing. A push to `main`
+runs CI without releasing anything. Promote a reviewed revision to
+`staging` when it is ready for public beta testing. With a clean checkout
+and a fast-forward promotion, run the following commands.
+
+```sh
+git fetch origin
+git push origin refs/remotes/origin/main:refs/heads/staging
+```
+
+If Git refuses the fast-forward, reconcile the branches before promoting.
+Never force-push a release. Every push to `staging` runs the
+[beta workflow](../.github/workflows/beta.yml). It checks macOS and Linux
+and installs a source archive pinned to that commit on Apple Silicon.
+The first beta for each Cargo version is `beta.1`. Later releases increment
+the number in the live tap. The CLI and daemon keep the base version.
+
+After the checks pass, the workflow pushes a tag such as `v0.1.0-beta.1`
+and a formula-only commit on `main` together. It then creates a GitHub
+prerelease with generated notes. The tap update uses the built-in Actions
+token and does not start another release. Keep `Formula/accord.rb` on
+`main` under workflow control. The copy on `staging` is the input template.
+
+If publication fails, inspect the failed step in Actions. Re-run failed
+jobs to finish a missing prerelease after a successful tag push. If the
+formula or version changed during testing, re-run all jobs on the latest
+staging commit. Avoid moving tags or rewriting published archives.
+
+### Stable releases
+
+Reserve `prod` for the first stable promotion from `staging`. There is no
+automatic promotion from beta to production.
 
 The stable goal is `brew install accord` on a fresh Homebrew installation.
 Prepare a stable tagged source release and submit a formula to

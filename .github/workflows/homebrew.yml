@@ -1,11 +1,17 @@
-name: Homebrew alpha
+name: Homebrew
 on:
   pull_request:
-    paths: ['Formula/accord.rb', '.github/workflows/homebrew.yml']
+    paths: ['Formula/accord.rb', '.github/workflows/homebrew.yml', '.github/workflows/beta.yml', 'scripts/beta.py']
   push:
     branches: [main]
     paths: ['Formula/accord.rb', '.github/workflows/homebrew.yml']
   workflow_dispatch:
+  workflow_call:
+    outputs:
+      formula:
+        value: ${{ jobs.install.outputs.formula }}
+      version:
+        value: ${{ jobs.install.outputs.version }}
 
 permissions:
   contents: read
@@ -14,6 +20,9 @@ jobs:
   install:
     runs-on: macos-26
     timeout-minutes: 45
+    outputs:
+      formula: ${{ steps.beta.outputs.formula }}
+      version: ${{ steps.beta.outputs.version }}
     env:
       HOMEBREW_NO_AUTO_UPDATE: "1"
       HOMEBREW_NO_ANALYTICS: "1"
@@ -22,10 +31,16 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0
+      - name: Prepare the exact candidate for installation
+        if: github.event_name == 'push' && github.ref == 'refs/heads/staging'
+        id: beta
+        run: |
+          python3 scripts/beta.py
+          git -c user.name=CI -c user.email=ci@example.invalid commit --allow-empty -m "Test beta" -- Formula/accord.rb
       - name: Install and test the proposed tap on Apple Silicon
         run: |
           test "$(uname -m)" = arm64
-          git switch -c alpha-ci
+          git switch -c tap-ci
           brew tap it-is-i-lobster-tail/accord "file://$GITHUB_WORKSPACE"
           package=it-is-i-lobster-tail/accord/accord
           brew install "$package"

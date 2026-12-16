@@ -1,0 +1,59 @@
+name: Publish beta
+on:
+  push:
+    branches: [staging]
+
+permissions:
+  contents: read
+
+jobs:
+  ci:
+    uses: ./.github/workflows/ci.yml
+  tap:
+    uses: ./.github/workflows/homebrew.yml
+  publish:
+    needs: [ci, tap]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    concurrency: accord-beta-publish
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Recreate and verify the tested formula
+        id: beta
+        run: python3 scripts/beta.py
+      - name: Publish the tap and prerelease for the current staging head
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.beta.outputs.version }}
+          CHECKSUM: ${{ needs.tap.outputs.formula }}
+          TESTED_VERSION: ${{ needs.tap.outputs.version }}
+        run: |
+          set -euo pipefail
+          test "$VERSION" = "$TESTED_VERSION"
+          test -n "$CHECKSUM"
+          echo "$CHECKSUM  Formula/accord.rb" | sha256sum --check
+          if [[ "$(git ls-remote origin refs/heads/staging | cut -f1)" != "$GITHUB_SHA" ]]; then
+            echo "Superseded by a newer staging push"
+            exit 0
+          fi
+          tag="v$VERSION"
+          cp Formula/accord.rb "$RUNNER_TEMP/accord.rb"
+          git switch --discard-changes --detach origin/main
+          cp "$RUNNER_TEMP/accord.rb" Formula/accord.rb
+          if git rev-parse --verify --quiet "refs/tags/$tag"; then
+            test "$(git rev-parse "$tag^{commit}")" = "$GITHUB_SHA"
+            git diff --exit-code -- Formula/accord.rb
+          else
+            git config user.name 'github-actions[bot]'
+            git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+            git commit -m "Publish Accord $VERSION to Homebrew" -- Formula/accord.rb
+            git tag "$tag" "$GITHUB_SHA"
+            git push --atomic origin HEAD:refs/heads/main "refs/tags/$tag"
+          fi
+          if ! gh release view "$tag" >/dev/null 2>&1; then
+            gh release create "$tag" --verify-tag --prerelease --generate-notes --title "Accord $VERSION"
+          fi

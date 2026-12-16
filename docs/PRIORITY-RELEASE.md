@@ -1,6 +1,6 @@
 # Release first on Homebrew and Ubuntu under WSL 2
 
-The first acceptance runs cover four systems. Use Apple Silicon for macOS 26 and 27, and an Intel or AMD Windows 11 host for Ubuntu 24.04 and 26.04 x86-64 under WSL 2. The public source tap is for alpha testing. Keep signing materials, test evidence and unpublished installer kits private. The [full release matrix](READINESS.md) still covers 18 configurations and 54 install routes.
+The first acceptance runs cover four systems. Use Apple Silicon for macOS 26 and 27, and an Intel or AMD Windows 11 host for Ubuntu 24.04 and 26.04 x86-64 under WSL 2. The public source tap is for beta testing. Keep signing materials, test evidence and unpublished installer kits private. The [full release matrix](READINESS.md) still covers 18 configurations and 54 install routes.
 
 ## What the owner needs to provide
 

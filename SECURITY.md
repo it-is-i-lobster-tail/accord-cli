@@ -1,6 +1,6 @@
 # Security and private reports
 
-Accord is in alpha. No release has completed production
+Accord offers local alpha builds and public betas. No release has completed production
 qualification. Before using the preview, review the
 [operating guide](docs/OPERATIONS.md) and [known gaps](docs/GAPS.md).
 
