@@ -1,18 +1,16 @@
 class Accord < Formula
   desc "Coordinate coding agents across Git repositories"
   homepage "https://github.com/it-is-i-lobster-tail/accord-cli"
-  url "https://github.com/it-is-i-lobster-tail/accord-cli/archive/ef29896e71906954ce06db98a2032778f6cb2a94.tar.gz"
-  version "0.1.0-beta.1"
-  sha256 "7abfe32de7bb82f660edda63bc972d3262df5dc69fadf0417ba33528ffe42f70"
+  url "https://github.com/it-is-i-lobster-tail/accord-cli/releases/download/v0.1.0-beta.2/accord-macos-arm64.tar.gz"
+  version "0.1.0-beta.2"
+  sha256 "2de32d5be8a6fed5e3f3b799791d2b1003d714d5a4e3f130f6b559db63a6af65"
   license "MIT"
 
-  depends_on "rust" => :build
   depends_on arch: :arm64
   depends_on :macos
 
   def install
-    system "cargo", "build", "--locked", "--release", "--bins", "-p", "accord", "-p", "accordd"
-    libexec.install "target/release/accord", "target/release/accordd"
+    libexec.install "accord", "accordd"
     bin.install_symlink libexec/"accord", libexec/"accordd"
   end
 
