@@ -1,9 +1,9 @@
 class Accord < Formula
   desc "Coordinate coding agents across Git repositories"
   homepage "https://github.com/it-is-i-lobster-tail/accord-cli"
-  url "https://github.com/it-is-i-lobster-tail/accord-cli/releases/download/v0.1.0-beta.4/accord-macos-arm64.tar.gz"
-  version "0.1.0-beta.4"
-  sha256 "b89c5b908481f3dd09c31eb0c0931413cc200117eb34995b145688f1dfc9fa43"
+  url "https://github.com/it-is-i-lobster-tail/accord-cli/releases/download/v0.1.0-beta.5/accord-macos-arm64.tar.gz"
+  version "0.1.0-beta.5"
+  sha256 "a33d81a94ac2e845e3b69ad75fdfb913b803989bf8fe8b7bb2a33094ea22f1af"
   license "MIT"
 
   depends_on arch: :arm64
