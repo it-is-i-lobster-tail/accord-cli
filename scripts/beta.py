@@ -42,7 +42,7 @@ def main():
     sha = os.environ["GITHUB_SHA"]
     if git("rev-parse", "HEAD") != sha:
         sys.exit("checkout does not match staging revision")
-    live = git("show", f"origin/main:{FORMULA}")
+    live = git("show", f"origin/staging:{FORMULA}")
     current, = re.findall(r'^  version "([^"]+)"$', live, re.M)
     base, = re.findall(r'^version = "([^"]+)"$', Path("Cargo.toml").read_text(), re.M)
     version = next_version(current, base)

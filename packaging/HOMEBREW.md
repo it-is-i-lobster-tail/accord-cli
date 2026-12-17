@@ -43,17 +43,17 @@ brew untap it-is-i-lobster-tail/accord
 
 ### Publishing updates
 
-Work on `main` and use local builds for alpha testing. A push to `main`
+Work on `devel` and use local builds for alpha testing. A push to `devel`
 runs CI without releasing anything. Promote a reviewed revision to
 `staging` when it is ready for public beta testing. With a clean checkout
 and a fast-forward promotion, run the following commands.
 
 ```sh
 git fetch origin
-git push origin refs/remotes/origin/main:refs/heads/staging
+git push origin refs/remotes/origin/devel:refs/heads/staging
 ```
 
-If Git refuses the fast-forward, reconcile the branches before promoting.
+Merge the latest `origin/staging` formula update into `devel` before each promotion.
 Never force-push a release. Every push to `staging` runs the
 [beta workflow](../.github/workflows/beta.yml). It checks macOS and Linux
 and builds both executables on Apple Silicon using the locked workspace.
@@ -66,9 +66,9 @@ the number in the live tap. The CLI and daemon keep the base version.
 After the checks pass, the workflow tags the staging commit and attaches
 `accord-macos-arm64.tar.gz` to a GitHub prerelease. It downloads the public
 asset and verifies its SHA-256 before pushing a formula-only commit to
-`main`. The [template](accord.rb.in) supplies the install and test steps.
+`staging`. The [template](accord.rb.in) supplies the install and test steps.
 The tap update uses the built-in Actions token and does not start another
-release. Keep `Formula/accord.rb` on `main` under workflow control.
+release. Keep `Formula/accord.rb` on `staging` under workflow control.
 
 If publication fails, inspect the failed step in Actions. Re-run the failed
 publish job with the original tested artifact. Never overwrite an existing

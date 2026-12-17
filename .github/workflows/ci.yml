@@ -2,7 +2,7 @@ name: Accord
 on:
   pull_request:
   push:
-    branches: [main]
+    branches: [devel]
     tags: ['v*']
   workflow_dispatch:
   workflow_call:

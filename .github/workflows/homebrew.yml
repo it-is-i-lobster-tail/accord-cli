@@ -3,7 +3,7 @@ on:
   pull_request:
     paths: ['Formula/accord.rb', '.github/workflows/homebrew.yml', '.github/workflows/beta.yml', 'scripts/beta.py', 'packaging/accord.rb.in', 'packaging/homebrew.py']
   push:
-    branches: [main]
+    branches: [devel]
     paths: ['Formula/accord.rb', '.github/workflows/homebrew.yml']
   workflow_dispatch:
   workflow_call:
@@ -55,7 +55,7 @@ jobs:
           package=it-is-i-lobster-tail/accord/accord
           if [[ -n "$VERSION" ]]; then
             formula="$(brew --repo it-is-i-lobster-tail/accord)/Formula/accord.rb"
-            git show origin/main:Formula/accord.rb > "$formula"
+            git show origin/staging:Formula/accord.rb > "$formula"
             if ! grep -Fq "version \"$VERSION\"" "$formula"; then
               brew install "$package"
               cp dist/local.rb "$formula"
