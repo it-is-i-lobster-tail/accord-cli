@@ -22,6 +22,11 @@ The upgrade from beta.1 replaces the locally built commands with prebuilt
 binaries. Previously installed build tools may still be used by other
 packages. To preview unused dependencies, run `brew autoremove --dry-run`.
 
+When you open the signed-in editor, the daemon checks public GitHub releases
+using curl and caches the result for an hour. A newer release appears above
+Sign out. Click the notice to open its GitHub release notes in a new tab.
+The editor works offline and never installs updates automatically.
+
 Check the beta number with `brew list --versions accord`. The executables
 report the base Cargo version, such as `0.1.0`. Finish active work first.
 

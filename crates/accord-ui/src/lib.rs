@@ -20,6 +20,7 @@ mod preview;
 pub mod schema;
 mod server;
 pub mod types;
+mod updates;
 pub mod validate;
 
 pub use backend::{BackendError, BackendResult, ConfigBackend};

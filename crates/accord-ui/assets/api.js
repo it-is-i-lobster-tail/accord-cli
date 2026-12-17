@@ -103,6 +103,7 @@ export async function revision(text) {
 }
 
 export const api = {
+  update: () => request('GET', '/update'),
   session: () => request('GET', '/session'),
   plans: () => request('GET', '/plans'),
   plan: (name) => request('GET', `/plans/${enc(name)}`),

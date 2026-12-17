@@ -85,8 +85,21 @@ async function shot(page, name) {
     check(true, 'a wrong token is refused');
     // The browser logs the expected 401 of the wrong token; start counting after it.
     problems.length = 0;
+    let available = '0.1.0-beta.10';
+    const releaseUrl = 'https://github.com/it-is-i-lobster-tail/accord-cli/releases/tag/v0.1.0-beta.10';
+    await page.route('**/ui/api/update', route => route.fulfill({
+      json: { available, release_url: available ? releaseUrl : null },
+    }));
+    await page.context().route(releaseUrl, route => route.fulfill({ body: 'Release notes' }));
     await page.goto(`${base}#token=${token}`);
     await page.getByRole('heading', { name: 'Plans', level: 1 }).waitFor();
+    const notice = page.getByRole('link', { name: 'New version 0.1.0-beta.10 available' });
+    const [releaseTab] = await Promise.all([page.waitForEvent('popup'), notice.click()]);
+    await releaseTab.waitForURL(releaseUrl);
+    check(await releaseTab.evaluate(() => !window.opener && !document.referrer), 'release notes open in an isolated tab');
+    await releaseTab.close();
+    check(await page.locator('#signout').isVisible(), 'update notice leaves sign out visible');
+    available = null;
     check(!page.url().includes(token), 'token removed from the address bar');
     check((await page.evaluate(() => location.hash)) === '#/plans', 'lands on #/plans');
     check((await page.evaluate(() => sessionStorage.getItem('accord-ui-token'))) === token, 'token kept in sessionStorage');
@@ -107,6 +120,7 @@ async function shot(page, name) {
     await shot(page, 'tools');
     await page.reload();
     await filter.waitFor();
+    check(await page.locator('#update').isHidden(), 'no notice when up to date');
     check(await page.getByText('Signed in', { exact: true }).count() === 2, 'fresh tool results survive reload');
     await filter.fill('mini');
     check(await page.locator('.tool-provider li').count() === 1, 'model search filters providers and models');

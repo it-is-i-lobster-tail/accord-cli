@@ -38,7 +38,7 @@ def render(version, digest, local=False):
     return Template(TEMPLATE.read_text()).substitute(url=url, version=version, digest=digest)
 
 
-def main():
+def release_version():
     sha = os.environ["GITHUB_SHA"]
     if git("rev-parse", "HEAD") != sha:
         sys.exit("checkout does not match staging revision")
@@ -52,6 +52,14 @@ def main():
         if tag not in (f"v{current}", f"v{version}"):
             sys.exit("existing tag conflicts with the live beta")
         version = tag[1:]
+    return live, current, version
+
+
+def main():
+    live, current, version = release_version()
+    if sys.argv[1:] == ["--version"]:
+        print(version)
+        return
     digest = hashlib.sha256(ASSET.read_bytes()).hexdigest()
     formula = render(version, digest)
     if version == current and formula.strip() != live:

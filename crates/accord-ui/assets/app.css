@@ -111,7 +111,7 @@ code { background: var(--surface-2); border: 1px solid var(--border); border-rad
   padding: 18px 12px 14px;
   background: var(--surface);
   border-right: 1px solid var(--border);
-  min-height: 0;
+  min-height: 0; overflow-y: auto;
 }
 .brand { display: flex; align-items: center; gap: 9px; font-weight: 650; font-size: 15px; letter-spacing: -0.01em; padding: 0 8px; }
 .brand-mark {
@@ -132,6 +132,10 @@ code { background: var(--surface-2); border: 1px solid var(--border); border-rad
 .nav-link:hover { background: var(--surface-2); color: var(--text); text-decoration: none; }
 .nav-link[aria-current="page"] { background: var(--accent-soft); color: var(--accent-text); }
 .nav-link .icon { opacity: 0.9; }
+.update { margin-top: auto; padding: 10px; font-size: 12.5px; color: var(--accent-text); overflow-wrap: anywhere; text-wrap: balance; }
+.update a { display: block; }
+.update span { display: inline-block; max-width: 100%; }
+.update:not([hidden]) + .sidebar-foot { margin-top: 0; }
 .sidebar-foot { margin-top: auto; display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 10px 4px 0 10px; border-top: 1px solid var(--border); }
 .who { color: var(--text-3); font-size: 12.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 

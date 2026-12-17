@@ -346,6 +346,16 @@ async function start() {
   document.getElementById('app').hidden = false;
   const who = document.getElementById('who');
   if (who) who.textContent = session.principal;
+  const notice = document.getElementById('update');
+  notice.hidden = true;
+  api.update().then(({ available, release_url }) => {
+    if (mine !== startSeq || !available) return;
+    notice.replaceChildren(h('a', {
+      href: release_url, target: '_blank', rel: 'noopener noreferrer',
+      title: 'View release notes on GitHub (opens in a new tab)',
+    }, 'New version ', h('span', {}, available), ' available'));
+    notice.hidden = false;
+  }).catch(() => { /* The editor works offline. */ });
   if (!location.hash || location.hash === '#' || location.hash === '#/') history.replaceState(null, '', '#/plans');
   currentHash = '';
   await route();

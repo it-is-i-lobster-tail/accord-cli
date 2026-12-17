@@ -155,6 +155,7 @@ struct Principal(String);
 
 #[derive(Clone)]
 struct AppState {
+    updates: Arc<crate::updates::Updates>,
     backend: Arc<dyn ConfigBackend>,
     auth: UiAuth,
 }
@@ -170,9 +171,14 @@ pub fn router(backend: Arc<dyn ConfigBackend>, auth: UiAuth) -> Router {
     if auth.session_issuer.is_some() {
         session_route = session_route.post(issue_session);
     }
-    let state = AppState { backend, auth };
+    let state = AppState {
+        backend,
+        auth,
+        updates: Arc::default(),
+    };
     let api = Router::new()
         .route("/session", session_route)
+        .route("/update", get(update))
         .route("/port/{port}", post(change_port))
         .route("/plans", get(list_plans))
         .route("/plans/validate", post(validate_plan))
@@ -531,6 +537,14 @@ struct RollbackBody {
 
 async fn session(Extension(p): Extension<Principal>) -> ApiResult {
     ok(json!({ "principal": p.0 }))
+}
+
+async fn update(State(s): State<AppState>) -> ApiResult {
+    let available = s.updates.available().await;
+    let release_url = available.as_ref().map(|version| {
+        format!("https://github.com/it-is-i-lobster-tail/accord-cli/releases/tag/v{version}")
+    });
+    ok(json!({ "available": available, "release_url": release_url }))
 }
 
 async fn change_port(

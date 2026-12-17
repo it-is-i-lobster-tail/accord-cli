@@ -36,6 +36,8 @@ jobs:
         id: beta
         run: |
           test "$(uname -m)" = arm64
+          export ACCORD_RELEASE_VERSION
+          ACCORD_RELEASE_VERSION=$(python3 scripts/beta.py --version)
           cargo build --locked --release --bins -p accord -p accordd
           for tool in target/release/accord target/release/accordd; do
             codesign --verify "$tool"
@@ -44,6 +46,7 @@ jobs:
           python3 -B packaging/homebrew.py --bin-dir target/release --out dist/bundle
           mv dist/bundle/*.tar.gz dist/accord-macos-arm64.tar.gz
           python3 scripts/beta.py
+          grep -Fq "version \"$ACCORD_RELEASE_VERSION\"" Formula/accord.rb
           git restore Formula/accord.rb
       - name: Exercise the tap on Apple Silicon
         env:
