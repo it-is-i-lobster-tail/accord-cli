@@ -8,6 +8,8 @@
 //! same shape as the file), and plans carry `agent_order`, the order of
 //! `agents` in the YAML.
 
+mod usage;
+
 use std::{
     collections::VecDeque,
     sync::{Arc, Mutex, PoisonError},
@@ -88,19 +90,17 @@ impl EditorSessions {
     }
 }
 
-/// The web editor's router for `repo`, authenticated with `user_token`
+/// The web editor's router for `backend`, authenticated with `user_token`
 /// (constant-time comparison) and accepting the extra Host and Origin
 /// values the MCP endpoint accepts.
 pub fn router(
-    repo: ConfigRepo,
-    config: &Config,
+    backend: RepoBackend,
     user_token: String,
     allowed_hosts: &[String],
     allowed_origins: &[String],
-    start_sync: Option<SyncReport>,
     ports: std::sync::Weak<dyn accord_ui::EditorPort>,
 ) -> axum::Router {
-    let backend = Arc::new(RepoBackend::new(repo, config, start_sync));
+    let backend = Arc::new(backend);
     let owner_hash = ids::token_hash(&user_token);
     let sessions = Arc::new(Mutex::new(EditorSessions::default()));
     let mut auth = UiAuth::new({
@@ -136,6 +136,7 @@ pub fn router(
 
 /// [`ConfigBackend`] over a [`ConfigRepo`].
 pub struct RepoBackend {
+    store: accord_store::Store,
     repo: ConfigRepo,
     /// Service round limits, shown where a check has no `max_rounds`:
     /// design, plan, review cycles, corrections.
@@ -230,9 +231,15 @@ fn saved(c: &accord_config::Committed) -> Saved {
 impl RepoBackend {
     /// A backend over `repo`; `start_sync` is what the start-up sync
     /// committed, reported by [`ConfigBackend::status`].
-    pub fn new(repo: ConfigRepo, config: &Config, start_sync: Option<SyncReport>) -> Self {
+    pub fn new(
+        repo: ConfigRepo,
+        config: &Config,
+        start_sync: Option<SyncReport>,
+        store: accord_store::Store,
+    ) -> Self {
         let l = &config.limits;
         RepoBackend {
+            store,
             repo,
             limits: PreviewLimits {
                 design: limit(l.max_design_rounds),
@@ -285,6 +292,21 @@ impl RepoBackend {
 
 #[async_trait]
 impl ConfigBackend for RepoBackend {
+    async fn usage(&self, objective: Option<String>, after: i64) -> BackendResult<Value> {
+        let store = self.store.clone();
+        tokio::task::spawn_blocking(move || {
+            store.read(|tx| usage::read(tx, objective.as_deref(), after))
+        })
+        .await
+        .map_err(|e| BackendError::Internal(e.to_string()))?
+        .map_err(|e| match e {
+            accord_store::StoreError::NotFound(_) => {
+                BackendError::NotFound("Objective not found".into())
+            }
+            _ => BackendError::Internal("Could not read activity".into()),
+        })
+    }
+
     async fn list_plans(&self) -> BackendResult<Vec<PlanSummary>> {
         let plans = self.run(None, |r| r.list_plans()).await?;
         Ok(plans

@@ -129,6 +129,7 @@ export const api = {
   deleteSkill: (name, expected_sha256) => request('DELETE', `/skills/${enc(name)}${expected_sha256 === undefined ? '' : `?expected_sha256=${enc(expected_sha256)}`}`),
   profiles: () => request('GET', '/profiles'),
   schema: () => request('GET', '/schema'),
+  usage: (objective, after) => request('GET', `/usage${q({ objective, after })}`),
   history: (file) => request('GET', `/history${q({ file })}`),
   diff: (commit, file) => request('GET', `/history/${enc(commit)}/diff${q({ file })}`),
   rollback: (commit, file, message) => request('POST', `/history/${enc(commit)}/rollback`, { file: file || null, message }),

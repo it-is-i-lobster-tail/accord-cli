@@ -6,6 +6,7 @@ import { plansList, planEditor } from './plans.js';
 import { selectorPage } from './selector.js';
 import { projectsPage } from './projects.js';
 import { skillsPage } from './skills.js';
+import { usagePage } from './usage.js';
 import { historyPage } from './history.js';
 
 const main = () => document.getElementById('main');
@@ -282,6 +283,7 @@ async function route() {
     else if (section === 'projects') page = await projectsPage(el, parts[1], params);
     else if (section === 'skills') page = await skillsPage(el, parts[1], params);
     else if (section === 'tools') toolsPage(el);
+    else if (section === 'usage') page = usagePage(el, params);
     else if (section === 'history') page = await historyPage(el, params);
     else {
       clear(el).append(pageHead('Not found', 'There is no page at this address.'),

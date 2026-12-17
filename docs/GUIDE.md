@@ -224,10 +224,30 @@ phases:
 **Web editor.** `accord ui` prints `http://127.0.0.1:<port>/ui/#token=…`;
 `accord ui --open` opens it. The link carries a private editor credential
 that expires within an hour or when the service restarts. Anyone with the
-link can change configuration while it is valid. Open a new link to sign
-in again. The editor has form and YAML views kept in
-step, live validation, a per-difficulty preview, per-project editing and
+link can read objective history and change configuration while it is valid.
+Open a new link to sign in again. The editor has form and YAML views kept
+in step, live validation, a per-difficulty preview, per-project editing and
 History with one-click rollback.
+
+Open **Usage** and choose an objective. **Agent lanes** shows time flowing
+downward. Each agent assignment has its own column. Follow the colored dot
+to the arrowhead to see who sent a message and where it went. Review arrows
+point to the author of the reviewed revision. A lone dot marks activity
+without a separate recipient. Select a message to read the exchange and
+highlight its upstream sources and downstream uses across all lanes. The
+trace follows recorded references, revisions, replies and job handoffs,
+including links outside your filters. Select the same message again, press
+Escape or choose **Clear trace** to restore the filtered timeline. Switch
+to **List** for expanded messages. Select a phase
+to see messages sent or received there. Search or filter by agent, verdict
+or handoff. Switch to **All activity** for scheduler events and state changes.
+Select a record or job on an event to trace its revisions and related activity.
+**Event details** shows the saved data.
+Approval counts include historical verdicts, even if later reopened.
+Costs include only USD amounts providers report. Codex reports no USD cost,
+so a missing amount does not establish that a run was free.
+Refresh to see new activity. This view covers
+exchanges recorded by Accord and excludes private provider sessions and raw logs.
 
 **Plan setup.** In **Projects**, choose a repository folder on supported
 desktops or enter its absolute path. Saving a path does not grant trust.

@@ -212,6 +212,7 @@ pub fn router(backend: Arc<dyn ConfigBackend>, auth: UiAuth) -> Router {
         )
         .route("/profiles", get(list_profiles))
         .route("/schema", get(schema))
+        .route("/usage", get(usage))
         .route("/history", get(history))
         .route("/history/{commit}/diff", get(diff))
         .route("/history/{commit}/rollback", post(rollback))
@@ -753,6 +754,20 @@ async fn list_profiles(State(s): State<AppState>) -> ApiResult {
 
 async fn schema(State(s): State<AppState>) -> ApiResult {
     ok(s.backend.schema().await?)
+}
+
+#[derive(Deserialize)]
+struct UsageQuery {
+    objective: Option<String>,
+    #[serde(default)]
+    after: i64,
+}
+
+async fn usage(State(s): State<AppState>, Query(q): Query<UsageQuery>) -> ApiResult {
+    if q.after < 0 || q.objective.as_deref() == Some("") {
+        return Err(BackendError::BadRequest("Invalid activity query".into()).into());
+    }
+    ok(s.backend.usage(q.objective, q.after).await?)
 }
 
 async fn history(State(s): State<AppState>, Query(q): Query<FileQuery>) -> ApiResult {

@@ -82,6 +82,34 @@ async fn call(app: &Router, method: Method, uri: &str, body: Option<Value>) -> R
 }
 
 #[tokio::test]
+async fn usage_is_private_and_scoped() {
+    let app = app();
+    for path in ["/ui/api/usage", "/ui/api/usage?objective=sample"] {
+        let request = req(Method::GET, path, None)
+            .body(Body::empty())
+            .expect("request");
+        assert_eq!(send(&app, request).await.status, StatusCode::UNAUTHORIZED);
+    }
+    let index = call(&app, Method::GET, "/ui/api/usage", None).await;
+    assert_eq!(index.json(), json!([]));
+    for path in [
+        "/ui/api/usage?objective=",
+        "/ui/api/usage?objective=sample&after=-1",
+    ] {
+        assert_eq!(
+            call(&app, Method::GET, path, None).await.status,
+            StatusCode::BAD_REQUEST
+        );
+    }
+    assert_eq!(
+        call(&app, Method::GET, "/ui/api/usage?objective=missing", None)
+            .await
+            .status,
+        StatusCode::NOT_FOUND
+    );
+}
+
+#[tokio::test]
 async fn api_requires_bearer_token() {
     let app = app();
     let r = send(

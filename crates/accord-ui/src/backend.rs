@@ -54,6 +54,18 @@ pub type BackendResult<T> = Result<T, BackendError>;
 /// Object-safe (`Arc<dyn ConfigBackend>`) through `async_trait`.
 #[async_trait]
 pub trait ConfigBackend: Send + Sync + 'static {
+    /// Objective index or an ordered page of its recorded activity.
+    async fn usage(
+        &self,
+        objective: Option<String>,
+        _after: i64,
+    ) -> BackendResult<serde_json::Value> {
+        if objective.is_some() {
+            return Err(BackendError::NotFound("Objective not found".into()));
+        }
+        Ok(serde_json::json!([]))
+    }
+
     // ---- plans ----
     /// Every plan: built-ins, user plans and overrides, valid or not.
     async fn list_plans(&self) -> BackendResult<Vec<PlanSummary>>;

@@ -881,3 +881,157 @@ button.problem:hover { background: var(--surface-2); }
 @media (max-width: 600px) {
   .phase-owner { flex-basis: 100%; }
 }
+
+/* Objective activity */
+.usage .master-pane > input { margin-bottom: 10px; }
+.usage .detail-pane { overflow-wrap: anywhere; }
+.usage .detail-pane > * { flex: none; }
+.usage-summary { display: grid; gap: 8px; }
+.usage-summary h2 { font-size: 18px; }
+.usage-row { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 10px; }
+.usage summary { color: var(--accent-text); cursor: pointer; }
+.usage-summary details .usage-row { font-size: 13px; margin-top: 8px; }
+.usage-controls input { flex: 2 1 180px; }
+.usage-controls select { flex: 1 1 140px; min-width: 0; }
+.usage { --phase-lightness: 36%; }
+@media (prefers-color-scheme: dark) {
+  .usage { --phase-lightness: 76%; }
+}
+.usage :is(.phase-tag, .phase-filter, .activity-item) {
+  --phase: hsl(var(--phase-hue, 251) 64% var(--phase-lightness));
+  --tint: color-mix(in srgb, var(--phase) 9%, var(--surface));
+}
+.phase-filters { gap: 6px; }
+.phase-filter, .phase-tag {
+  display: inline-flex; align-items: center; gap: 6px; color: var(--phase);
+  font-size: 12px; font-weight: 600; border-radius: 6px; background: var(--tint);
+  padding: 3px 8px; max-width: 100%; overflow-wrap: anywhere;
+}
+.phase-filter { border: 1px solid transparent; cursor: pointer; padding: 5px 10px; }
+.phase-filter:first-child { color: var(--text-2); background: var(--surface); }
+.phase-filter:not(:first-child)::before { content: ''; width: 8px; height: 8px; flex: none; background: var(--phase); border-radius: 50%; }
+.phase-filter:is(:hover, [aria-pressed=true]) { border-color: currentColor; }
+.phase-route { margin-left: auto; gap: 6px; color: var(--text-3); }
+.activity-list { padding-left: 94px; }
+.activity-day { margin: 0 0 14px -94px; font-size: 13px; font-weight: 600; color: var(--text-2); }
+.activity-item {
+  position: relative; padding: 13px 16px; margin-bottom: 12px; border: 1px solid var(--border);
+  border-left: 3px solid var(--phase); border-radius: var(--radius); background: var(--surface);
+}
+.activity-item:has(+ .activity-item)::before { content: ''; position: absolute; top: 25px; height: calc(100% + 14px); left: -22px; border-left: 2px solid color-mix(in srgb, var(--phase) 40%, var(--border)); }
+.activity-item::after { content: ''; position: absolute; top: 19px; left: -26px; width: 10px; height: 10px; border-radius: 50%; background: var(--phase); box-shadow: 0 0 0 4px var(--bg); }
+.activity-item time { position: absolute; left: -97px; top: 15px; display: grid; font-size: 12px; font-variant-numeric: tabular-nums; color: var(--text-3); }
+.activity-item time strong { color: var(--phase); }
+.activity-head strong { font-size: 15px; }
+.activity-item .badge { text-transform: capitalize; }
+.activity-item p, .activity-item pre { white-space: pre-wrap; max-height: 24rem; overflow: auto; margin-top: 8px; }
+.activity-item pre { background: var(--surface-2); padding: 10px; font-size: 12px; }
+.activity-item > .usage-row:last-child { margin-top: 10px; }
+.activity-item details { margin-left: auto; min-width: 0; }
+.activity-item details[open] { flex-basis: 100%; }
+@media (max-width: 840px) {
+  .app:has(.usage) { display: flex; flex-direction: column; height: 100dvh; }
+  .app:has(.usage) .sidebar { flex: none; padding: 8px; }
+  .app:has(.usage) .nav { flex-flow: row wrap; }
+  .app:has(.usage) .nav-link { padding: 5px 7px; }
+  .app:has(.usage) :is(.brand-sub, .who, .page-sub) { display: none; }
+  .app:has(.usage) .sidebar-foot { position: absolute; top: 0; right: 10px; padding: 4px; border: none; }
+  .main:has(.usage) { flex: 1; overflow: auto; display: block; }
+  .main:has(.usage) .page-head { padding: 12px; align-items: center; }
+  .main:has(.usage) .page-head { flex-wrap: nowrap; }
+  .main:has(.usage) .page-actions { flex: none; }
+  .usage { display: block; }
+  .usage .master-pane { max-height: 165px; border-bottom: 1px solid var(--border); }
+  .usage .detail-pane { padding: 16px 12px; overflow: visible; }
+}
+@media (max-width: 1080px) {
+  .activity-list { padding-left: 24px; }
+  .activity-day { margin-left: -24px; }
+  .activity-item time { position: static; display: flex; gap: 8px; margin-bottom: 6px; }
+  .phase-route { margin-left: 0; }
+  .activity-item { padding: 12px; }
+}
+
+/* Sequence diagram. Keep the lane names in view as messages scroll past. */
+.lane-toolbar { justify-content: space-between; }
+.lane-toolbar .seg { border: 0; background: transparent; }
+.lane-toolbar .seg[aria-pressed=true] { background: var(--surface); color: var(--text); box-shadow: var(--shadow-sm); }
+.usage .detail-pane > :not(.timeline-window) { position: sticky; left: 28px; }
+.lane-diagram {
+  --clock: 82px; --message: clamp(245px, 21vw, 360px); --track: 124px;
+  min-width: calc(var(--clock) + var(--message) + var(--lanes) * var(--track));
+  border: 1px solid var(--border); background: var(--surface); border-radius: var(--radius);
+}
+.lane-header, .lane-summary {
+  display: grid; grid-template-columns: var(--clock) repeat(var(--lanes), minmax(0, 1fr)) var(--message);
+  align-items: center;
+}
+.lane-header {
+  position: sticky; top: -22px; z-index: 2; font-size: 12px; color: var(--text-3);
+  background: var(--surface); border-radius: var(--radius) var(--radius) 0 0; box-shadow: 0 1px var(--border);
+}
+.lane-header > span { padding: 14px; }
+@media (min-width: 1181px) {
+  .lane-message-title, .lane-summary .lane-message {
+    position: sticky; right: -28px; background: var(--surface); border-left: 1px solid var(--border);
+  }
+}
+.lane-name { text-align: center; padding: 12px 5px; font-size: 13px; color: var(--text); }
+.lane-diagram .activity-day { margin: 0; padding: 5px 14px; font-size: 12px; background: var(--surface-2); }
+.lane-event, .lane-tip { --phase: hsl(var(--phase-hue) 64% var(--phase-lightness)); }
+.lane-event + .lane-event { border-top: 1px solid var(--border); }
+.usage .lane-summary { list-style: none; color: var(--text); }
+.lane-summary::-webkit-details-marker { display: none; }
+.lane-summary:hover, .lane-event > details[open] > .lane-summary { background: color-mix(in srgb, var(--phase) 5%, var(--surface)); }
+.lane-summary time { padding-left: 13px; font-size: 12px; color: var(--phase); font-weight: 600; font-variant-numeric: tabular-nums; }
+.lane-summary time small { display: block; font-size: 11px; color: var(--text-3); font-weight: 400; }
+.lane-tracks {
+  position: relative; grid-column: 2 / span var(--lanes); align-self: stretch; min-height: 76px;
+  background: linear-gradient(to right, transparent calc(50% - 0.5px), var(--border-strong) calc(50% - 0.5px) calc(50% + 0.5px), transparent calc(50% + 0.5px)) 0 0 / calc(100% / var(--lanes)) 100%;
+}
+.lane-caption .badge { max-width: 100%; overflow: hidden; }
+.lane-caption { max-width: calc(100% / var(--lanes)); position: absolute; top: calc(50% - 22px); transform: translateX(-50%); background: var(--surface); border-radius: 8px; text-transform: capitalize; }
+.lane-link { position: absolute; top: calc(50% + 10px); height: 2px; background: var(--phase); }
+.lane-link.backward { transform: rotate(180deg); }
+.lane-point { position: absolute; left: -5px; top: -4px; width: 10px; height: 10px; border-radius: 50%; background: var(--phase); box-shadow: 0 0 0 3px var(--surface); }
+.lane-tip { position: absolute; right: 0; top: -5px; border-left: 11px solid var(--phase); border-block: 6px solid transparent; }
+.lane-message { padding: 11px 26px 11px 14px; position: relative; font-size: 13px; }
+.lane-message::after { position: absolute; right: 12px; top: 50%; content: ''; width: 6px; height: 6px; border: solid var(--text-3); border-width: 0 1.5px 1.5px 0; transform: rotate(45deg); }
+details[open] > .lane-summary .lane-message::after { transform: rotate(225deg); }
+.lane-phases { gap: 4px; color: var(--text-3); }
+.lane-phases .phase-tag { font-size: 11px; padding: 1px 6px; }
+.lane-route { display: block; font-weight: 600; margin: 3px 0 1px; }
+.lane-preview { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; color: var(--text-2); }
+.lane-event .activity-item { margin: 0 12px 12px; }
+.lane-event .activity-item::after, .lane-event .activity-item time { display: none; }
+@media (max-width: 1180px) {
+  .lane-diagram { --message: 0px; --track: 110px; }
+  .lane-message-title { display: none; }
+  .lane-message { grid-column: 2 / -1; padding-top: 0; }
+  .lane-message::after { top: 5px; }
+}
+@media (max-width: 840px) {
+  .timeline-window:has(.lane-diagram) { overflow: auto; max-height: 74dvh; }
+  .lane-diagram { --clock: 68px; --track: 98px; }
+  .lane-header { top: 0; }
+  .lane-summary time { padding-left: 7px; }
+  .lane-caption .badge { font-size: 11px; }
+  .usage .detail-pane > :not(.timeline-window) { position: static; }
+}
+
+/* Retain phase colors while marking the direction of the selected trace. */
+.lane-event[data-chain="other"]:not(:hover, :focus-within) { opacity: .42; }
+.lane-event:is([data-chain="before"], [data-chain="after"], [data-chain="selected"]) {
+  background: color-mix(in srgb, var(--phase) 7%, var(--surface));
+  box-shadow: inset 4px 0 var(--phase);
+}
+.lane-event[data-chain="selected"] {
+  background: color-mix(in srgb, var(--phase) 13%, var(--surface));
+  outline: 2px solid var(--phase); outline-offset: -2px;
+}
+.lane-event[data-chain]:not([data-chain="other"]) .lane-message { background: inherit; }
+.lane-event[data-chain]:not([data-chain="other"]) .lane-link { height: 3px; }
+.chain-tag { display: block; font-size: 10px; margin-top: 3px; }
+@media (max-width: 840px) {
+  .chain-tag { font-size: 9px; }
+}

@@ -28,6 +28,9 @@ assets! {
     "selector.js" => "text/javascript; charset=utf-8",
     "projects.js" => "text/javascript; charset=utf-8",
     "skills.js" => "text/javascript; charset=utf-8",
+    "trace.js" => "text/javascript; charset=utf-8",
+    "lanes.js" => "text/javascript; charset=utf-8",
+    "usage.js" => "text/javascript; charset=utf-8",
     "history.js" => "text/javascript; charset=utf-8",
 }
 

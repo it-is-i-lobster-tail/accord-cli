@@ -347,12 +347,15 @@ impl Service {
         let shutdown = shutdown.child_token();
         let ports = ports::Ports::new(&data_dir, &ui_token, shutdown.clone());
         let ui = ui::router(
-            config_repo.clone(),
-            &ui_cfg,
+            ui::RepoBackend::new(
+                config_repo.clone(),
+                &ui_cfg,
+                start_sync,
+                engine.store().clone(),
+            ),
             ui_token,
             &args.allow_host,
             &args.allow_origin,
-            start_sync,
             Arc::downgrade(&(ports.clone() as Arc<dyn EditorPort>)),
         );
         let ui = ports.shared_router(ui);

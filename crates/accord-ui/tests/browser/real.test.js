@@ -106,6 +106,132 @@ async function noToast(page) {
     check(!page.url().includes(editorToken) && !page.url().includes(token), 'address bar has no token');
     check(await page.evaluate((session) => sessionStorage.getItem('accord-ui-token') === session, editorToken),
       'the editor runs with the session token');
+    await page.getByRole('link', { name: 'Usage', exact: true }).click();
+    await page.getByText('No activity yet').waitFor();
+    const work = path.join(home, 'sample');
+    fs.mkdirSync(work);
+    execFileSync('git', ['init', '-q', work]);
+    execFileSync('git', ['-C', work, '-c', 'user.name=Test', '-c', 'user.email=test@example.org', 'commit', '--allow-empty', '-qm', 'Initial']);
+    accord('trust', 'grant', work);
+    accord('objective', 'create', '--title', 'Export orders', '--description', 'Make order exports available to analysts.',
+      '--repo', work, '--criterion', 'Export all orders', '--plan', 'quick', '--difficulty', 'small');
+    await page.getByRole('button', { name: 'Refresh', exact: true }).click();
+    await page.getByText('Export all orders', { exact: true }).waitFor();
+    check(page.url().endsWith('#/usage') && (await page.title()).includes('Usage history'), 'real objective activity in Usage');
+    await shot(page, 'usage-real');
+
+    // Exercise both sides of a consultation and a reopened verdict without running providers.
+    const agent = { id: 'asg_writer', agent: 'Writer', provider: 'local', attempts: 1, cost: 0 };
+    const reviewer = { ...agent, id: 'asg_editor', agent: 'Reviewer' };
+    const events = [];
+    function revision(kind, id, rev, state, actor, data) {
+      events.push({ seq: events.length + 1, type: rev === 1 ? 'record.created' : 'record.updated',
+        record_id: id, record_rev: rev, actor, data, payload: { kind, state }, at: '2026-12-16T18:10:00Z' });
+    }
+    const ask = { asker_phase: 'design', asker: 'author:asg_writer', target: 'review', question: 'How should we handle cancelled orders?' };
+    revision('consultation', 'con_orders', 1, 'open', ask.asker, ask);
+    revision('consultation', 'con_orders', 2, 'answered', 'checker:asg_editor',
+      { ...ask, answer: 'Include them with their status.', answered_by: 'checker:asg_editor' });
+    revision('task', 'task_export', 1, 'submitted', ask.asker, { phase: 'implement', title: 'Write the CSV export' });
+    const verdict = { verdict: 'challenge', rationale: 'The status column is missing.', target_kind: 'task', target: { id: 'task_export', rev: 1 } };
+    revision('approval', 'app_status', 1, 'recorded', 'checker:asg_editor', verdict);
+    revision('approval', 'app_status', 2, 'reopened', 'coordinator', verdict);
+    revision('task', 'task_export', 2, 'submitted', ask.asker, { title: 'Add the status column' });
+    revision('approval', 'app_second', 1, 'recorded', 'checker:asg_editor',
+      { ...verdict, verdict: 'approve', rationale: 'All statuses are present.', target: { id: 'task_export', rev: 2 } });
+    await page.route('**/ui/api/usage?objective=*', r => r.fulfill({ json: { events, agents: [agent, reviewer], jobs: [], attempts: 2, cost: 0 } }), { times: 1 });
+    await page.getByRole('button', { name: 'Refresh', exact: true }).click();
+    await page.getByText('Reviewer → Writer').first().waitFor();
+    check(await page.getByText('1 challenged').isVisible(), 'reopening a verdict does not double-count it');
+    check(await page.getByText('No USD cost recorded', { exact: false }).first().isVisible(), 'missing cost does not claim a free run');
+    await shot(page, 'usage-conversation');
+    const laneRows = page.locator('.lane-event');
+    check((await page.locator('.lane-name').allTextContents()).join() === 'Writer,Reviewer,coordinator', 'one lane per participant');
+    const direction = async i => laneRows.nth(i).evaluate(row => {
+      const tip = row.querySelector('.lane-tip');
+      const dot = row.querySelector('.lane-point');
+      if (!tip) return 0;
+      return Math.sign(tip.getBoundingClientRect().x - dot.getBoundingClientRect().x);
+    });
+    check(await direction(0) === 1 && await direction(1) === -1, 'consultation and answer have opposite arrows');
+    check(await direction(2) === 0 && await direction(3) === -1, 'standalone task stays on its lane and review points to the author');
+    await laneRows.nth(1).locator('.lane-summary').click();
+    await laneRows.nth(1).locator('.activity-item').waitFor();
+    check((await laneRows.nth(1).locator('.activity-item').innerText()).includes(ask.question), 'expand a message for the original exchange');
+    await laneRows.nth(1).locator('.lane-summary').click();
+    await laneRows.nth(3).locator('.lane-summary').click();
+    await page.locator('[data-chain="selected"] .activity-item').waitFor();
+    const chain = role => page.locator(`.lane-event[data-chain="${role}"]`).evaluateAll(nodes => nodes.map(n => n.dataset.seq).join());
+    check(await chain('before') === '3' && await chain('after') === '5,6,7' && await chain('other') === '1,2',
+      'challenge traces the submission, reopening, revision and approval without unrelated messages');
+    await shot(page, 'usage-trace');
+    await page.keyboard.press('Escape');
+    check(!await page.locator('[data-chain]').count(), 'Escape clears the trace');
+    const tags = page.locator('.lane-phases .phase-tag');
+    const colors = await tags.evaluateAll(nodes => nodes.map(n => getComputedStyle(n).color));
+    check(colors[0] !== colors[1] && colors[0] === colors[3] && colors[1] === colors[2], 'phase colors follow the reply back to the asker');
+    await page.getByRole('button', { name: 'design', exact: true }).click();
+    check(await laneRows.count() === 2, 'filtering by phase preserves both sides of an exchange');
+    await page.getByRole('button', { name: 'All phases' }).click();
+    await page.getByLabel('Agent', { exact: true }).selectOption('asg_editor');
+    check(await page.getByText('Writer → Reviewer', { exact: true }).isVisible(), 'reviewer filter keeps the question they answered');
+    await page.getByLabel('Agent', { exact: true }).selectOption('');
+    await page.getByLabel('Activity type').selectOption('Challenged');
+    check(await direction(0) === -1, 'filtering to a single verdict preserves the lane order');
+    await laneRows.first().locator('.lane-summary').click();
+    check(await chain('after') === '5,6,7' && await chain('before') === '3', 'trace includes messages beyond the active filter');
+    await page.getByRole('button', { name: 'Clear trace' }).click();
+    check(await laneRows.count() === 1, 'clearing the trace restores the active filter');
+    await page.getByRole('button', { name: 'List', exact: true }).click();
+    await page.getByLabel('Activity type').selectOption('Reviews');
+    check(await page.locator('.activity-item').count() === 3, 'reviews include reopened verdicts');
+    await page.getByRole('button', { name: 'task · export v1' }).first().click();
+    check(await page.locator('.activity-item').count() === 5, 'trace includes both task revisions and their reviews');
+    await page.getByLabel('Search activity').fill('All statuses');
+    await page.getByText('Event details').click();
+    check((await page.locator('.activity-item pre').innerText()).includes('app_second'), 'search and inspect the approval record');
+    await page.getByRole('button', { name: 'Clear filters' }).click();
+    await page.getByRole('button', { name: 'Agent lanes' }).click();
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.locator('.timeline-window').scrollIntoViewIfNeeded();
+    await shot(page, 'usage-mobile');
+    check(await page.evaluate(() => document.querySelector('.detail-pane').scrollWidth <= innerWidth), 'mobile activity fits the viewport');
+    await page.setViewportSize({ width: 1440, height: 900 });
+    const extra = Array.from({ length: 5 }, (_, i) => ({ ...reviewer, id: 'asg_other' + i }));
+    const jobs = extra.map((a, i) => {
+      const id = 'con_wait' + i;
+      revision('consultation', id, 1, 'open', ask.asker, { ...ask, question: 'Pending review ' + i });
+      return { id: 'job_' + i, kind: 'consult', subject_id: id, assignment_id: a.id };
+    });
+    await page.route('**/ui/api/usage?objective=*', r => r.fulfill({
+      json: { events, agents: [agent, reviewer, ...extra], jobs, attempts: 2, cost: 0 },
+    }), { times: 1 });
+    await page.getByRole('button', { name: 'Refresh', exact: true }).click();
+    await page.getByText('Pending review 4').waitFor();
+    const names = await page.locator('.lane-name').allTextContents();
+    check(names.length === 8 && new Set(names).size === 8, 'same-name reviewers have distinct lanes');
+    const lastTip = laneRows.last().locator('.lane-tip');
+    await lastTip.scrollIntoViewIfNeeded();
+    const x = await lastTip.evaluate(tip => tip.getBoundingClientRect().right);
+    const center = await page.locator('.lane-name').last().evaluate(el => el.getBoundingClientRect().x + el.offsetWidth / 2);
+    check(Math.abs(center - x) < 1, 'pending consultation points at its assigned reviewer on a wide timeline');
+    const child = { asker: 'checker:asg_other0', asker_phase: 'review', parent: 'con_wait0',
+      target: 'design', question: 'What is the source of the status field?' };
+    revision('consultation', 'con_child', 1, 'open', child.asker, child);
+    revision('consultation', 'con_child', 2, 'answered', 'author:asg_editor',
+      { ...child, answer: 'The order record.', answered_by: 'author:asg_editor' });
+    revision('consultation', 'con_wait0', 2, 'answered', child.asker,
+      { ...ask, answer: 'Use order.status.', answered_by: child.asker });
+    revision('manager_note', 'note_export', 1, 'recorded', 'coordinator',
+      { kind: 'guidance', text: 'Include status in the export.', based_on: ['con_wait0'] });
+    await page.route('**/ui/api/usage?objective=*', r => r.fulfill({
+      json: { events, agents: [agent, reviewer, ...extra], jobs, attempts: 2, cost: 1.25 },
+    }), { times: 1 });
+    await page.getByRole('button', { name: 'Refresh', exact: true }).click();
+    await page.getByText('The order record.', { exact: true }).click();
+    check(await chain('before') === '8,13' && await chain('after') === '15,16',
+      'nested reply traces the parent request, return path and manager citation across lanes');
+    check(await page.getByText(/Provider cost \$1\.25/).first().isVisible(), 'nonzero provider cost is shown');
     await page.goto(`${base}#/selector`);
     await page.getByRole('radiogroup', { name: 'Mode' }).getByText('Agent decides').click();
     const instructions = page.getByLabel('Instructions', { exact: true });
@@ -128,6 +254,8 @@ async function noToast(page) {
     check(!fs.existsSync(path.join(cfg, 'selector.yaml')), 'preview leaves configuration untouched');
     accord('plan', 'init');
     check(git('log', '-1', '--format=%s').includes('built-in plans'), 'accord plan init committed the built-ins');
+    // Let the Plans status request finish before replacing the document.
+    await page.waitForLoadState('networkidle');
     await page.reload();
     const cards = page.locator('.plan-card');
     await cards.first().waitFor();
